@@ -1,0 +1,707 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\Models;
+
+use Generator;
+use Strands\Exceptions\ContextWindowOverflowError;
+use Strands\Exceptions\MaxTokensException;
+use Strands\Exceptions\ModelException;
+use Strands\Exceptions\ModelThrottledError;
+use Strands\Messages\ContentBlock;
+use Strands\Messages\JsonBlock;
+use Strands\Messages\Message;
+use Strands\Messages\ReasoningBlock;
+use Strands\Messages\Role;
+use Strands\Messages\StopReason;
+use Strands\Messages\TextBlock;
+use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
+use Strands\Support\Json;
+
+abstract class Model
+{
+    /** @var list<string> */
+    private const CONTEXT_ERROR_PATTERNS = [
+        "maximum context length",
+        "context_length_exceeded",
+        "context window",
+        "context limit",
+        "too many tokens",
+        "prompt is too long",
+        "input too long",
+        "input is too long",
+        "input length exceeds",
+        "input length and `max_tokens` exceed context limit",
+        "too many total text bytes",
+        "exceeds the maximum number of tokens",
+        "request too large",
+        "max_tokens exceeded",
+    ];
+
+    /** @var list<string> */
+    private const THROTTLING_ERROR_PATTERNS = [
+        "rate_limit_exceeded",
+        "rate limit",
+        "too many requests",
+        "resource_exhausted",
+        "quota exceeded",
+        "throttl",
+        "overloaded",
+    ];
+
+    /** @param array<string, mixed> $config */
+    public function __construct(protected array $config = [])
+    {
+    }
+
+    /** @param array<string, mixed> $config */
+    public function updateConfig(array $config): void
+    {
+        $this->config = array_replace($this->config, $config);
+    }
+
+    /** @return array<string, mixed> */
+    public function getConfig(): array
+    {
+        return $this->config;
+    }
+
+    protected function configValue(
+        string $primaryKey,
+        ?string $secondaryKey = null,
+        mixed $default = null,
+    ): mixed {
+        if (array_key_exists($primaryKey, $this->config)) {
+            return $this->config[$primaryKey];
+        }
+
+        if (
+            $secondaryKey !== null &&
+            array_key_exists($secondaryKey, $this->config)
+        ) {
+            return $this->config[$secondaryKey];
+        }
+
+        return $default;
+    }
+
+    /** @return array<string, mixed> */
+    protected function configArray(
+        string $primaryKey,
+        ?string $secondaryKey = null,
+    ): array {
+        $value = $this->configValue($primaryKey, $secondaryKey, []);
+        if ($value instanceof \JsonSerializable) {
+            $value = $value->jsonSerialize();
+        }
+
+        return is_array($value) ? $value : [];
+    }
+
+    protected function configBool(
+        string $primaryKey,
+        ?string $secondaryKey = null,
+        bool $default = false,
+    ): bool {
+        $value = $this->configValue($primaryKey, $secondaryKey, $default);
+
+        return is_bool($value) ? $value : $default;
+    }
+
+    protected function streamingEnabled(bool $default = true): bool
+    {
+        return $this->configBool("streaming", "stream", $default);
+    }
+
+    /** @return array<string, mixed> */
+    protected function params(): array
+    {
+        return $this->configArray("params");
+    }
+
+    /** @return array<string, mixed> */
+    protected function additionalRequestFields(): array
+    {
+        return $this->configArray(
+            "additionalRequestFields",
+            "additional_request_fields",
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    protected function mergeProviderRequestFields(array $request): array
+    {
+        return array_replace(
+            $request,
+            $this->params(),
+            $this->additionalRequestFields(),
+        );
+    }
+
+    public function modelId(): ?string
+    {
+        return isset($this->config["modelId"])
+            ? (string) $this->config["modelId"]
+            : null;
+    }
+
+    public function isStateful(): bool
+    {
+        return false;
+    }
+
+    public function supportsStructuredOutput(): bool
+    {
+        return false;
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return iterable<ModelStreamEvent>
+     */
+    abstract public function stream(
+        array $messages,
+        ?StreamOptions $options = null,
+    ): iterable;
+
+    /** @param list<Message> $messages */
+    public function countTokens(
+        array $messages,
+        ?StreamOptions $options = null,
+    ): int {
+        $total = 0;
+        if (is_string($options?->systemPrompt)) {
+            $total += (int) ceil(strlen($options->systemPrompt) / 4);
+        }
+
+        foreach ($messages as $message) {
+            foreach ($message->content as $block) {
+                $total += $this->estimateBlockTokens($block);
+            }
+        }
+
+        $toolSpecs = $options === null ? [] : $options->toolSpecs;
+        foreach ($toolSpecs as $toolSpec) {
+            $total += (int) ceil(
+                strlen(Json::encode($toolSpec->toArray())) / 2,
+            );
+        }
+
+        return $total;
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return Generator<int, ModelStreamEvent|ContentBlock, mixed, StreamResult>
+     */
+    public function streamAggregated(
+        array $messages,
+        ?StreamOptions $options = null,
+    ): Generator {
+        $messageRole = null;
+        $contentBlocks = [];
+        $accumulatedText = "";
+        $accumulatedToolInput = "";
+        $toolName = "";
+        $toolUseId = "";
+        $toolReasoningSignature = null;
+        $reasoningText = null;
+        $reasoningSignature = null;
+        $reasoningRedacted = null;
+        $stoppedMessage = null;
+        $finalStopReason = null;
+        $metadata = null;
+        $redactionMessage = null;
+
+        try {
+            foreach ($this->stream($messages, $options) as $event) {
+                yield $event;
+
+                if ($event instanceof ModelMessageStartEvent) {
+                    $messageRole = $event->role;
+                    $contentBlocks = [];
+                    continue;
+                }
+
+                if ($event instanceof ModelContentBlockStartEvent) {
+                    $start = $event->start;
+                    $toolName = "";
+                    $toolUseId = "";
+                    $toolReasoningSignature = null;
+                    if (($start["type"] ?? null) === "toolUseStart") {
+                        $toolName = (string) $start["name"];
+                        $toolUseId = (string) $start["toolUseId"];
+                        $toolReasoningSignature = isset(
+                            $start["reasoningSignature"],
+                        )
+                            ? (string) $start["reasoningSignature"]
+                            : null;
+                    }
+                    $accumulatedToolInput = "";
+                    $accumulatedText = "";
+                    $reasoningText = null;
+                    $reasoningSignature = null;
+                    $reasoningRedacted = null;
+                    continue;
+                }
+
+                if ($event instanceof ModelContentBlockDeltaEvent) {
+                    $delta = $event->delta;
+                    $type = $delta["type"] ?? null;
+                    if ($type === "textDelta") {
+                        $accumulatedText .= (string) ($delta["text"] ?? "");
+                    } elseif ($type === "toolUseInputDelta") {
+                        $accumulatedToolInput .=
+                            (string) ($delta["input"] ?? "");
+                    } elseif ($type === "reasoningContentDelta") {
+                        $reasoningText =
+                            ($reasoningText ?? "") .
+                            (string) ($delta["text"] ?? "");
+                        $reasoningSignature = isset($delta["signature"])
+                            ? (string) $delta["signature"]
+                            : $reasoningSignature;
+                        $reasoningRedacted = isset($delta["redactedContent"])
+                            ? (string) $delta["redactedContent"]
+                            : $reasoningRedacted;
+                    }
+                    continue;
+                }
+
+                if ($event instanceof ModelContentBlockStopEvent) {
+                    $block = null;
+                    if ($toolUseId !== "") {
+                        $input =
+                            $accumulatedToolInput === ""
+                                ? []
+                                : json_decode(
+                                    $accumulatedToolInput,
+                                    true,
+                                    512,
+                                    JSON_THROW_ON_ERROR,
+                                );
+                        $block = new ToolUseBlock(
+                            $toolName,
+                            $toolUseId,
+                            $input,
+                            $toolReasoningSignature,
+                        );
+                    } elseif (
+                        $reasoningText !== null ||
+                        $reasoningSignature !== null ||
+                        $reasoningRedacted !== null
+                    ) {
+                        $block = new ReasoningBlock(
+                            $reasoningText,
+                            $reasoningSignature,
+                            $reasoningRedacted,
+                        );
+                    } else {
+                        $block = new TextBlock($accumulatedText);
+                    }
+
+                    $contentBlocks[] = $block;
+                    yield $block;
+                    continue;
+                }
+
+                if ($event instanceof ModelMessageStopEvent) {
+                    if ($messageRole instanceof Role) {
+                        $stoppedMessage = new Message(
+                            $messageRole,
+                            $contentBlocks,
+                        );
+                        $finalStopReason = $event->stopReason;
+                    }
+                    continue;
+                }
+
+                if ($event instanceof ModelMetadataEvent) {
+                    $metadata = $event;
+                    continue;
+                }
+
+                if ($event instanceof ModelRedactionEvent) {
+                    if ($event->inputRedaction !== null) {
+                        $redactionMessage =
+                            $event->inputRedaction["replaceContent"];
+                    }
+                    if ($event->outputRedaction !== null) {
+                        $stoppedMessage = Message::assistant(
+                            $event->outputRedaction["replaceContent"],
+                        );
+                    }
+                }
+            }
+        } catch (\JsonException $exception) {
+            throw new ModelException(
+                "Unable to parse tool use JSON: " . $exception->getMessage(),
+                0,
+                $exception,
+            );
+        } catch (ModelException $exception) {
+            throw $exception;
+        } catch (\Throwable $exception) {
+            throw new ModelException($exception->getMessage(), 0, $exception);
+        }
+
+        if (
+            !$stoppedMessage instanceof Message ||
+            !$finalStopReason instanceof StopReason
+        ) {
+            throw new ModelException(
+                "Stream ended without completing a model message.",
+            );
+        }
+
+        if (
+            $metadata !== null &&
+            ($metadata->usage !== null || $metadata->metrics !== null)
+        ) {
+            $stoppedMessage = new Message(
+                role: $stoppedMessage->role,
+                content: $stoppedMessage->content,
+                metadata: [
+                    "usage" => $metadata->usage?->toArray(),
+                    "metrics" => $metadata->metrics?->toArray(),
+                ],
+            );
+        }
+
+        if ($finalStopReason === StopReason::MaxTokens) {
+            throw new MaxTokensException(
+                "Model reached maximum token limit.",
+                $stoppedMessage,
+            );
+        }
+
+        return new StreamResult(
+            message: $stoppedMessage,
+            stopReason: $finalStopReason,
+            metadata: $metadata,
+            redaction: $redactionMessage !== null
+                ? ["userMessage" => $redactionMessage]
+                : null,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $schema
+     * @return array<string, mixed>
+     */
+    protected function strictJsonSchema(array $schema): array
+    {
+        if (
+            ($schema["type"] ?? null) === "object" ||
+            isset($schema["properties"])
+        ) {
+            $schema["additionalProperties"] ??= false;
+        }
+
+        foreach (["properties", "definitions", "\$defs"] as $mapKey) {
+            if (!is_array($schema[$mapKey] ?? null)) {
+                continue;
+            }
+
+            foreach ($schema[$mapKey] as $key => $subSchema) {
+                if (is_array($subSchema)) {
+                    /** @var array<string, mixed> $subSchema */
+                    $schema[$mapKey][$key] = $this->strictJsonSchema(
+                        $subSchema,
+                    );
+                }
+            }
+        }
+
+        if (is_array($schema["items"] ?? null)) {
+            /** @var array<string, mixed> $items */
+            $items = $schema["items"];
+            $schema["items"] = $this->strictJsonSchema($items);
+        }
+
+        foreach (["anyOf", "oneOf", "allOf"] as $listKey) {
+            if (!is_array($schema[$listKey] ?? null)) {
+                continue;
+            }
+
+            foreach ($schema[$listKey] as $index => $subSchema) {
+                if (is_array($subSchema)) {
+                    /** @var array<string, mixed> $subSchema */
+                    $schema[$listKey][$index] = $this->strictJsonSchema(
+                        $subSchema,
+                    );
+                }
+            }
+        }
+
+        return $schema;
+    }
+
+    protected function strictToolsEnabled(): bool
+    {
+        return $this->configBool("strictTools", "strict_tools", false);
+    }
+
+    protected function mapProviderException(
+        \Throwable $exception,
+        string $provider,
+    ): ModelException {
+        if ($exception instanceof ModelException) {
+            return $exception;
+        }
+
+        $statusCode = null;
+        $body = null;
+        if ($exception instanceof \GuzzleHttp\Exception\RequestException) {
+            $response = $exception->getResponse();
+            if ($response !== null) {
+                $statusCode = $response->getStatusCode();
+                $body = (string) $response->getBody();
+            }
+        }
+
+        return $this->providerExceptionFor(
+            $provider,
+            $this->providerErrorMessage($exception->getMessage(), $body),
+            $statusCode,
+            $body,
+            $exception,
+        );
+    }
+
+    /** @param array<string, mixed> $data */
+    protected function throwIfProviderErrorResponse(
+        array $data,
+        string $provider,
+    ): void {
+        if (!array_key_exists("error", $data)) {
+            return;
+        }
+
+        $encoded = json_encode($data);
+        $body = is_string($encoded) ? $encoded : null;
+
+        throw $this->providerExceptionFor(
+            $provider,
+            $this->providerErrorMessage(
+                "Model provider returned an error.",
+                $body,
+            ),
+            null,
+            $body,
+            null,
+        );
+    }
+
+    private function providerExceptionFor(
+        string $provider,
+        string $message,
+        ?int $statusCode,
+        ?string $body,
+        ?\Throwable $previous,
+    ): ModelException {
+        $message =
+            trim($message) === "" ? "Model provider request failed." : $message;
+        $kind = $this->classifyProviderError(
+            $provider,
+            $message,
+            $statusCode,
+            $body,
+        );
+
+        return match ($kind) {
+            "contextOverflow" => new ContextWindowOverflowError(
+                $message,
+                0,
+                $previous,
+            ),
+            "throttling" => new ModelThrottledError($message, 0, $previous),
+            default => new ModelException($message, 0, $previous),
+        };
+    }
+
+    private function classifyProviderError(
+        string $provider,
+        string $message,
+        ?int $statusCode,
+        ?string $body,
+    ): ?string {
+        $provider = strtolower($provider);
+        $status = $this->providerErrorStatus($body);
+        $text = strtolower($provider . " " . $message . " " . ($body ?? ""));
+
+        if (
+            $statusCode === 429 ||
+            in_array($status, ["RESOURCE_EXHAUSTED", "UNAVAILABLE"], true) ||
+            ($provider === "anthropic" && $statusCode === 529)
+        ) {
+            return "throttling";
+        }
+
+        if ($this->matchesAny($text, self::CONTEXT_ERROR_PATTERNS)) {
+            return "contextOverflow";
+        }
+
+        if ($this->matchesAny($text, self::THROTTLING_ERROR_PATTERNS)) {
+            return "throttling";
+        }
+
+        return null;
+    }
+
+    private function providerErrorMessage(
+        string $fallback,
+        ?string $body,
+    ): string {
+        $details = $this->providerErrorDetails($body);
+        $message = $details["message"] ?? null;
+        if (is_string($message) && $message !== "") {
+            return $message;
+        }
+
+        return $fallback;
+    }
+
+    private function providerErrorStatus(?string $body): ?string
+    {
+        $details = $this->providerErrorDetails($body);
+        $status = $details["status"] ?? null;
+
+        return is_string($status) ? strtoupper($status) : null;
+    }
+
+    /** @return array<string, mixed> */
+    private function providerErrorDetails(?string $body): array
+    {
+        if ($body === null || trim($body) === "") {
+            return [];
+        }
+
+        $decoded = json_decode($body, true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+
+        $error = $decoded["error"] ?? $decoded;
+        if (is_array($error)) {
+            /** @var array<string, mixed> $error */
+            return $error;
+        }
+
+        if (is_string($error)) {
+            return ["message" => $error];
+        }
+
+        return [];
+    }
+
+    /** @param list<string> $patterns */
+    private function matchesAny(string $text, array $patterns): bool
+    {
+        foreach ($patterns as $pattern) {
+            if (str_contains($text, strtolower($pattern))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<string, mixed> $response
+     * @return array<string, mixed>|null
+     */
+    protected function extractAdditionalResponseFields(array $response): ?array
+    {
+        $paths = $this->configValue(
+            "additionalResponseFieldPaths",
+            "additional_response_field_paths",
+            [],
+        );
+        if (!is_array($paths) || $paths === []) {
+            $paths = $this->configValue(
+                "additionalResponseFields",
+                "additional_response_fields",
+                [],
+            );
+        }
+
+        if (!is_array($paths) || $paths === []) {
+            return null;
+        }
+
+        $fields = [];
+        foreach ($paths as $path) {
+            if (!is_string($path)) {
+                continue;
+            }
+
+            $found = false;
+            $value = $this->valueAtPath($response, $path, $found);
+            if ($found) {
+                $fields[$path] = $value;
+            }
+        }
+
+        return $fields === [] ? null : $fields;
+    }
+
+    /** @param array<string, mixed> $data */
+    private function valueAtPath(array $data, string $path, bool &$found): mixed
+    {
+        $segments = array_values(
+            array_filter(
+                explode(".", trim($path, "$.")),
+                static fn(string $segment): bool => $segment !== "",
+            ),
+        );
+        $current = $data;
+        foreach ($segments as $segment) {
+            if (is_array($current) && array_key_exists($segment, $current)) {
+                $current = $current[$segment];
+                continue;
+            }
+
+            $found = false;
+
+            return null;
+        }
+
+        $found = true;
+
+        return $current;
+    }
+
+    private function estimateBlockTokens(ContentBlock $block): int
+    {
+        if ($block instanceof TextBlock) {
+            return (int) ceil(strlen($block->text) / 4);
+        }
+
+        if ($block instanceof ToolUseBlock) {
+            return (int) ceil(
+                (strlen($block->name) + strlen(Json::encode($block->input))) /
+                    2,
+            );
+        }
+
+        if ($block instanceof ToolResultBlock) {
+            $total = 0;
+            foreach ($block->content as $item) {
+                $total += $this->estimateBlockTokens($item);
+            }
+
+            return $total;
+        }
+
+        if ($block instanceof JsonBlock) {
+            return (int) ceil(strlen(Json::encode($block->json)) / 2);
+        }
+
+        return (int) ceil(strlen(Json::encode($block->toArray())) / 4);
+    }
+}

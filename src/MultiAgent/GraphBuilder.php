@@ -1,0 +1,227 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\MultiAgent;
+
+use Strands\Agent\Agent;
+
+final class GraphBuilder
+{
+    /** @var array<string, Agent|MultiAgentOrchestrator> */
+    private array $nodes = [];
+
+    /** @var list<GraphEdge> */
+    private array $edges = [];
+
+    private ?string $startNodeId = null;
+
+    private int $maxSteps = 50;
+
+    private string $id = "graph";
+
+    private string $name = "Graph";
+
+    private ?string $description = null;
+
+    private ?float $nodeTimeout = null;
+
+    private ?float $overallTimeout = null;
+
+    private bool $resetOnRevisit = false;
+
+    private ?SharedContext $sharedContext = null;
+
+    public static function create(): self
+    {
+        return new self();
+    }
+
+    public function addNode(
+        string $id,
+        Agent|MultiAgentOrchestrator $agent,
+    ): self {
+        if ($id === "") {
+            throw new \InvalidArgumentException(
+                "Graph node id must be a non-empty string.",
+            );
+        }
+
+        if (isset($this->nodes[$id])) {
+            throw new \InvalidArgumentException(
+                sprintf('Graph node "%s" is already registered.', $id),
+            );
+        }
+
+        $this->nodes[$id] = $agent;
+        $this->startNodeId ??= $id;
+
+        return $this;
+    }
+
+    public function startAt(string $id): self
+    {
+        if ($id === "") {
+            throw new \InvalidArgumentException(
+                "Graph start node id must be a non-empty string.",
+            );
+        }
+
+        $this->startNodeId = $id;
+
+        return $this;
+    }
+
+    /**
+     * @param (callable(GraphNodeResult, list<GraphNodeResult>): bool)|null $condition
+     */
+    public function addEdge(
+        string $from,
+        string $to,
+        ?callable $condition = null,
+    ): self {
+        $this->edges[] = new GraphEdge($from, $to, $condition);
+
+        return $this;
+    }
+
+    public function maxSteps(int $maxSteps): self
+    {
+        if ($maxSteps < 1) {
+            throw new \InvalidArgumentException(
+                "Graph max steps must be greater than zero.",
+            );
+        }
+
+        $this->maxSteps = $maxSteps;
+
+        return $this;
+    }
+
+    public function nodeTimeout(float $seconds): self
+    {
+        $this->assertTimeout($seconds, "Graph node timeout");
+        $this->nodeTimeout = $seconds;
+
+        return $this;
+    }
+
+    public function overallTimeout(float $seconds): self
+    {
+        $this->assertTimeout($seconds, "Graph overall timeout");
+        $this->overallTimeout = $seconds;
+
+        return $this;
+    }
+
+    public function executionTimeout(float $seconds): self
+    {
+        return $this->overallTimeout($seconds);
+    }
+
+    public function resetOnRevisit(bool $enabled = true): self
+    {
+        $this->resetOnRevisit = $enabled;
+
+        return $this;
+    }
+
+    public function sharedContext(SharedContext $sharedContext): self
+    {
+        $this->sharedContext = $sharedContext;
+
+        return $this;
+    }
+
+    public function setNodeTimeout(float $seconds): self
+    {
+        return $this->nodeTimeout($seconds);
+    }
+
+    public function setExecutionTimeout(float $seconds): self
+    {
+        return $this->executionTimeout($seconds);
+    }
+
+    public function maxNodeExecutions(int $maxExecutions): self
+    {
+        return $this->maxSteps($maxExecutions);
+    }
+
+    public function setMaxNodeExecutions(int $maxExecutions): self
+    {
+        return $this->maxNodeExecutions($maxExecutions);
+    }
+
+    public function id(string $id): self
+    {
+        if ($id === "") {
+            throw new \InvalidArgumentException(
+                "Graph id must be a non-empty string.",
+            );
+        }
+
+        $this->id = $id;
+
+        return $this;
+    }
+
+    public function name(string $name): self
+    {
+        if ($name === "") {
+            throw new \InvalidArgumentException(
+                "Graph name must be a non-empty string.",
+            );
+        }
+
+        $this->name = $name;
+
+        return $this;
+    }
+
+    public function description(?string $description): self
+    {
+        $this->description = $description;
+
+        return $this;
+    }
+
+    public function build(): Graph
+    {
+        if ($this->nodes === []) {
+            throw new \InvalidArgumentException(
+                "Graph requires at least one node.",
+            );
+        }
+
+        $startNodeId = $this->startNodeId;
+        if ($startNodeId === null) {
+            throw new \LogicException(
+                "Graph start node id could not be determined.",
+            );
+        }
+
+        return new Graph(
+            nodes: $this->nodes,
+            edges: $this->edges,
+            startNodeId: $startNodeId,
+            maxSteps: $this->maxSteps,
+            graphId: $this->id,
+            graphName: $this->name,
+            graphDescription: $this->description,
+            nodeTimeout: $this->nodeTimeout,
+            overallTimeout: $this->overallTimeout,
+            resetOnRevisit: $this->resetOnRevisit,
+            sharedContext: $this->sharedContext,
+        );
+    }
+
+    private function assertTimeout(float $seconds, string $label): void
+    {
+        if ($seconds <= 0.0) {
+            throw new \InvalidArgumentException(
+                sprintf("%s must be greater than zero.", $label),
+            );
+        }
+    }
+}

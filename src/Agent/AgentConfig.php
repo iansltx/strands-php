@@ -1,0 +1,54 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\Agent;
+
+use Strands\Conversation\ConversationManager;
+use Strands\Handlers\CallbackHandler;
+use Strands\Hooks\HookProvider;
+use Strands\Messages\ContentBlock;
+use Strands\Messages\Message;
+use Strands\Models\Model;
+use Strands\Plugins\Plugin;
+use Strands\Retry\DefaultModelRetryStrategy;
+use Strands\Retry\ModelRetryStrategy;
+use Strands\Session\SessionManager;
+use Strands\Tools\Tool;
+
+final readonly class AgentConfig
+{
+    /**
+     * @param list<Message> $messages
+     * @param list<Tool|callable|AgentBase|iterable<mixed>> $tools
+     * @param string|list<ContentBlock>|null $systemPrompt
+     * @param array<string, mixed> $appState
+     * @param array<string, mixed> $modelState
+     * @param list<Plugin> $plugins
+     * @param list<HookProvider>|array<class-string, callable(object): void> $hooks
+     */
+    public function __construct(
+        public Model $model,
+        public array $messages = [],
+        public array $tools = [],
+        public string|array|null $systemPrompt = null,
+        public array $appState = [],
+        public array $modelState = [],
+        public ?ConversationManager $conversationManager = null,
+        public bool $displayOutput = false,
+        public string $name = "Strands Agent",
+        public string $id = "agent",
+        public ?string $description = null,
+        public int $maxIterations = 20,
+        public ?SessionManager $sessionManager = null,
+        public array $plugins = [],
+        public bool $autoLoadSession = true,
+        public bool $autoSaveSession = true,
+        public string $autoSessionSnapshotId = "__latest__",
+        public ?CallbackHandler $callbackHandler = null,
+        public array $hooks = [],
+        public ?ModelRetryStrategy $retryStrategy = new DefaultModelRetryStrategy(),
+        public ?ToolExecutor $toolExecutor = null,
+    ) {
+    }
+}

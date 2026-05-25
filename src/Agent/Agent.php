@@ -1,0 +1,1712 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\Agent;
+
+use Generator;
+use Strands\Conversation\ConversationManager;
+use Strands\Conversation\NullConversationManager;
+use Strands\Conversation\SlidingWindowConversationManager;
+use Strands\Exceptions\ConcurrentInvocationException;
+use Strands\Exceptions\ConfigurationException;
+use Strands\Exceptions\ContextWindowOverflowException;
+use Strands\Exceptions\JsonValidationError;
+use Strands\Exceptions\StructuredOutputError;
+use Strands\Exceptions\ToolException;
+use Strands\Handlers\CallbackHandler;
+use Strands\Handlers\NullCallbackHandler;
+use Strands\Handlers\PrintingCallbackHandler;
+use Strands\Hooks\AfterInvocationEvent;
+use Strands\Hooks\AfterModelCallEvent;
+use Strands\Hooks\AfterToolCallEvent;
+use Strands\Hooks\AgentInitializedEvent;
+use Strands\Hooks\BeforeInvocationEvent;
+use Strands\Hooks\BeforeModelCallEvent;
+use Strands\Hooks\BeforeToolCallEvent;
+use Strands\Hooks\HookProvider;
+use Strands\Hooks\HookRegistry;
+use Strands\Hooks\MessageAddedEvent;
+use Strands\Interrupt\Interrupt;
+use Strands\Interrupt\InterruptException;
+use Strands\Interrupt\InterruptState;
+use Strands\Messages\ContentBlock;
+use Strands\Messages\JsonBlock;
+use Strands\Messages\Message;
+use Strands\Messages\Role;
+use Strands\Messages\StopReason;
+use Strands\Messages\TextBlock;
+use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
+use Strands\Models\Model;
+use Strands\Models\StreamOptions;
+use Strands\Models\StreamResult;
+use Strands\Models\StructuredOutputRequest;
+use Strands\Models\StructuredOutputSchema;
+use Strands\Models\StructuredOutputValidationResult;
+use Strands\Plugins\PluginRegistry;
+use Strands\Support\Json;
+use Strands\Telemetry\EventLoopMetrics;
+use Strands\Telemetry\Trace;
+use Strands\Tools\FunctionTool;
+use Strands\Tools\StructuredOutputTool;
+use Strands\Tools\Tool;
+use Strands\Tools\ToolContext;
+use Strands\Tools\ToolRegistry;
+use Strands\Tools\ToolStreamEvent;
+
+final class Agent implements AgentBase
+{
+    /** @var list<Message> */
+    private array $messages;
+
+    private ToolRegistry $toolRegistry;
+
+    private ConversationManager $conversationManager;
+
+    private HookRegistry $hooks;
+
+    private CallbackHandler $callbackHandler;
+
+    private ToolExecutor $toolExecutor;
+
+    private PluginRegistry $pluginRegistry;
+
+    private Model $model;
+
+    private EventLoopMetrics $eventLoopMetrics;
+
+    private bool $isInvoking = false;
+
+    private bool $cancelled = false;
+
+    /** @var string|list<ContentBlock>|null */
+    private string|array|null $systemPrompt;
+
+    private InterruptState $interruptState;
+
+    private ?PendingInvocation $pendingInvocation = null;
+
+    /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>>|null */
+    private string|ContentBlock|array|null $resumeInput = null;
+
+    public readonly StateStore $appState;
+
+    public readonly StateStore $modelState;
+
+    public function __construct(private readonly AgentConfig $config)
+    {
+        $this->pluginRegistry = new PluginRegistry($config->plugins);
+        $this->model = $this->pluginRegistry->decorateModel($config->model);
+        $this->eventLoopMetrics = new EventLoopMetrics();
+        $this->messages = array_values($config->messages);
+        $this->toolRegistry = new ToolRegistry($config->tools);
+        $this->appState = new StateStore($config->appState);
+        $this->modelState = new StateStore($config->modelState);
+        $this->systemPrompt = $config->systemPrompt;
+        $this->conversationManager =
+            $config->conversationManager ??
+            ($this->model->isStateful()
+                ? new NullConversationManager()
+                : new SlidingWindowConversationManager());
+        $this->hooks = new HookRegistry();
+        $this->registerConfiguredHooks($config->hooks);
+        if ($config->retryStrategy !== null) {
+            $this->hooks->addProvider($config->retryStrategy);
+        }
+        $this->callbackHandler = $config->callbackHandler ??
+            ($config->displayOutput
+                ? new PrintingCallbackHandler()
+                : new NullCallbackHandler());
+        $this->toolExecutor = $config->toolExecutor ?? new SequentialToolExecutor();
+        $this->interruptState = new InterruptState();
+
+        $this->pluginRegistry->initialize($this);
+        $initializedInterrupts = $this->hooks->dispatch(
+            new AgentInitializedEvent($this),
+        );
+        $this->assertNoUnexpectedInterrupts(
+            $initializedInterrupts,
+            'agentInitialized',
+        );
+        $this->autoRestoreSession();
+    }
+
+    public function model(): Model
+    {
+        return $this->model;
+    }
+
+    public function name(): string
+    {
+        return $this->config->name;
+    }
+
+    public function id(): string
+    {
+        return $this->config->id;
+    }
+
+    public function description(): ?string
+    {
+        return $this->config->description;
+    }
+
+    /** @return string|list<ContentBlock>|null */
+    public function systemPrompt(): string|array|null
+    {
+        return $this->systemPrompt;
+    }
+
+    /** @param string|list<ContentBlock>|null $systemPrompt */
+    public function setSystemPrompt(string|array|null $systemPrompt): void
+    {
+        $this->systemPrompt = $systemPrompt;
+        $this->autoSyncSession();
+    }
+
+    /** @return list<Message> */
+    public function messages(): array
+    {
+        return $this->messages;
+    }
+
+    /** @param list<Message> $messages */
+    public function setMessages(array $messages): void
+    {
+        $this->messages = array_values($messages);
+        $this->autoSyncSession();
+    }
+
+    public function toolRegistry(): ToolRegistry
+    {
+        return $this->toolRegistry;
+    }
+
+    public function pluginRegistry(): PluginRegistry
+    {
+        return $this->pluginRegistry;
+    }
+
+    public function tools(bool $recordDirectCalls = false): AgentToolProxy
+    {
+        return new AgentToolProxy($this, $recordDirectCalls);
+    }
+
+    public function tool(bool $recordDirectCalls = false): AgentToolProxy
+    {
+        return $this->tools($recordDirectCalls);
+    }
+
+    /** @param callable(object): void $callback */
+    public function addHook(
+        string $eventClass,
+        callable $callback,
+        int $order = \Strands\Hooks\HookOrder::DEFAULT,
+    ): callable {
+        return $this->hooks->add($eventClass, $callback, $order);
+    }
+
+    public function addHookProvider(HookProvider $provider): void
+    {
+        $this->hooks->addProvider($provider);
+    }
+
+    /** @param array<int|string, mixed> $configuredHooks */
+    private function registerConfiguredHooks(array $configuredHooks): void
+    {
+        foreach ($configuredHooks as $eventClass => $configuredHook) {
+            if ($configuredHook instanceof HookProvider) {
+                $this->hooks->addProvider($configuredHook);
+                continue;
+            }
+
+            if (!is_string($eventClass)) {
+                throw new \InvalidArgumentException(
+                    "Configured hook callbacks must be keyed by event class.",
+                );
+            }
+
+            if (is_callable($configuredHook)) {
+                $this->hooks->add($eventClass, $configuredHook);
+                continue;
+            }
+
+            if (is_array($configuredHook)) {
+                foreach ($configuredHook as $callback) {
+                    if (!is_callable($callback)) {
+                        throw new \InvalidArgumentException(
+                            "Configured hook entries must be callables.",
+                        );
+                    }
+
+                    $this->hooks->add($eventClass, $callback);
+                }
+                continue;
+            }
+
+            throw new \InvalidArgumentException(
+                "Configured hooks must be hook providers, callables, or callable lists.",
+            );
+        }
+    }
+
+    public function isInterrupted(): bool
+    {
+        return $this->interruptState->isActivated();
+    }
+
+    /** @return list<Interrupt> */
+    public function interrupts(): array
+    {
+        return $this->interruptState->all();
+    }
+
+    public function eventLoopMetrics(): EventLoopMetrics
+    {
+        return $this->eventLoopMetrics;
+    }
+
+    /** @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input */
+    public function invoke(
+        string|ContentBlock|array $input,
+        ?InvokeOptions $options = null,
+    ): AgentResult {
+        $stream = $this->stream($input, $options);
+        foreach ($stream as $_) {
+        }
+
+        return $stream->getReturn();
+    }
+
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @return Generator<int, object, mixed, AgentResult>
+     */
+    public function stream(
+        string|ContentBlock|array $input,
+        ?InvokeOptions $options = null,
+    ): Generator {
+        if ($this->interruptState->isActivated()) {
+            throw new ConfigurationException(
+                'Agent is waiting for interrupt responses. Call resume() to continue.',
+            );
+        }
+
+        if ($this->isInvoking) {
+            throw new ConcurrentInvocationException(
+                'Agent is already processing an invocation.',
+            );
+        }
+
+        $this->isInvoking = true;
+        $this->cancelled = false;
+
+        try {
+            $this->eventLoopMetrics->resetUsageMetrics();
+            $currentInput = $input;
+
+            while (true) {
+                $this->resumeInput = null;
+                $invocation = $this->runFreshInvocation(
+                    $currentInput,
+                    $options,
+                );
+                foreach ($invocation as $event) {
+                    yield $this->emit($event);
+                }
+
+                $result = $invocation->getReturn();
+                if ($this->resumeInput === null) {
+                    return $result;
+                }
+
+                $currentInput = $this->resumeInput;
+            }
+        } finally {
+            $this->isInvoking = false;
+        }
+    }
+
+    /**
+     * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
+     */
+    public function resume(array $responses): AgentResult
+    {
+        $stream = $this->streamResume($responses);
+        foreach ($stream as $_) {
+        }
+
+        return $stream->getReturn();
+    }
+
+    /**
+     * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
+     * @return Generator<int, object, mixed, AgentResult>
+     */
+    public function streamResume(array $responses): Generator
+    {
+        if (!$this->interruptState->isActivated() || !$this->pendingInvocation instanceof PendingInvocation) {
+            throw new ConfigurationException('Agent is not waiting for interrupt responses.');
+        }
+
+        if ($this->isInvoking) {
+            throw new ConcurrentInvocationException(
+                'Agent is already processing an invocation.',
+            );
+        }
+
+        $this->isInvoking = true;
+        $this->cancelled = false;
+
+        try {
+            $this->interruptState->resume($responses);
+            $this->eventLoopMetrics->resetUsageMetrics();
+            yield $this->emit(
+                new AgentEvent(
+                    'interruptResumed',
+                    array_map(
+                        static fn (Interrupt $interrupt): array => $interrupt->toArray(),
+                        $this->interruptState->all(),
+                    ),
+                ),
+            );
+
+            $invocation = $this->resumePendingInvocation(
+                $this->pendingInvocation,
+            );
+            foreach ($invocation as $event) {
+                yield $this->emit($event);
+            }
+
+            $result = $invocation->getReturn();
+            while ($this->resumeInput !== null) {
+                $currentInput = $this->resumeInput;
+                $this->resumeInput = null;
+                $freshInvocation = $this->runFreshInvocation(
+                    $currentInput,
+                    null,
+                );
+                foreach ($freshInvocation as $event) {
+                    yield $this->emit($event);
+                }
+                $result = $freshInvocation->getReturn();
+            }
+
+            return $result;
+        } finally {
+            $this->isInvoking = false;
+        }
+    }
+
+    private function emit(object $event): object
+    {
+        ($this->callbackHandler)($event);
+
+        return $event;
+    }
+
+    /**
+     * @param list<Message> $messages
+     */
+    private function projectedInputTokens(array $messages, StreamOptions $options): ?int
+    {
+        try {
+            return $this->model->countTokens($messages, $options);
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function reduceContext(ContextWindowOverflowException $exception): bool
+    {
+        /** @var callable(list<Message>, \Throwable|null): list<Message> $reducer */
+        $reducer = [$this->conversationManager, 'reduceContext'];
+        $reduced = $reducer($this->messages, $exception);
+        if ($reduced === $this->messages) {
+            return false;
+        }
+
+        $this->messages = $reduced;
+
+        return true;
+    }
+
+    public function cancel(): void
+    {
+        if ($this->isInvoking) {
+            $this->cancelled = true;
+        }
+    }
+
+    public function isCancelled(): bool
+    {
+        return $this->cancelled;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function callTool(
+        string $name,
+        array $input = [],
+        bool $record = false,
+    ): mixed {
+        $result = $this->callToolResult($name, $input, $record);
+        if ($result->status === 'error') {
+            $message = $result->content[0] ?? new TextBlock('Tool call failed.');
+            if ($message instanceof TextBlock) {
+                throw new ToolException($message->text, 0, $result->error);
+            }
+            throw new ToolException('Tool call failed.', 0, $result->error);
+        }
+
+        return $this->unwrapToolResult($result);
+    }
+
+    /** @param array<string, mixed> $input */
+    public function callToolResult(
+        string $name,
+        array $input = [],
+        bool $record = false,
+    ): ToolResultBlock {
+        $stream = $this->streamTool($name, $input, $record);
+        foreach ($stream as $_event) {
+        }
+
+        return $stream->getReturn();
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return Generator<int, ToolStreamEvent, mixed, ToolResultBlock>
+     */
+    public function streamTool(
+        string $name,
+        array $input = [],
+        bool $record = false,
+    ): Generator {
+        if ($record) {
+            $this->assertCanRecordDirectToolCall();
+        }
+
+        $normalizedName = $this->normalizeDirectToolName($name);
+        $tool = $this->toolRegistry->get($normalizedName);
+        if (!$tool instanceof Tool) {
+            throw new ToolException(
+                sprintf('Unknown tool "%s".', $normalizedName),
+            );
+        }
+
+        $toolUse = new ToolUseBlock(
+            $normalizedName,
+            bin2hex(random_bytes(8)),
+            $input,
+        );
+        $generator = $tool->stream(
+            new ToolContext($toolUse, $this, new StateStore()),
+        );
+        foreach ($generator as $event) {
+            if ($event instanceof ToolStreamEvent) {
+                yield $event;
+            }
+        }
+        $result = $generator->getReturn();
+
+        if ($record) {
+            $this->messages[] = new Message(Role::Assistant, [$toolUse]);
+            $this->messages[] = new Message(Role::User, [$result]);
+            $this->autoSyncSession();
+        }
+
+        return $result;
+    }
+
+    public function takeSnapshot(): Snapshot
+    {
+        return new Snapshot(
+            messages: $this->messages,
+            appState: $this->appState->all(),
+            modelState: $this->modelState->all(),
+            systemPrompt: $this->systemPrompt,
+            conversationManagerClass: $this->conversationManager::class,
+            conversationManagerState: $this->conversationManager->exportState(),
+            interruptState: $this->interruptState->toArray(),
+        );
+    }
+
+    public function loadSnapshot(Snapshot $snapshot): void
+    {
+        if ($snapshot->conversationManagerClass !== $this->conversationManager::class) {
+            throw new ConfigurationException(
+                sprintf(
+                    'Cannot load snapshot for conversation manager %s into %s.',
+                    $snapshot->conversationManagerClass,
+                    $this->conversationManager::class,
+                ),
+            );
+        }
+
+        $this->messages = array_values($snapshot->messages);
+        $this->appState->replace($snapshot->appState);
+        $this->modelState->replace($snapshot->modelState);
+        $this->systemPrompt = $snapshot->systemPrompt;
+        $this->conversationManager->importState(
+            $snapshot->conversationManagerState,
+        );
+        $this->interruptState = InterruptState::fromArray($snapshot->interruptState);
+        $this->pendingInvocation = null;
+    }
+
+    public function saveSession(?string $snapshotId = null): string
+    {
+        return $this->sessionManager()->save(
+            $this->id(),
+            $this->takeSnapshot(),
+            $snapshotId,
+        );
+    }
+
+    public function syncSession(?string $snapshotId = null): string
+    {
+        return $this->saveSession(
+            $snapshotId ?? $this->config->autoSessionSnapshotId,
+        );
+    }
+
+    public function loadSession(string $snapshotId): void
+    {
+        $this->loadSnapshot($this->sessionManager()->load($this->id(), $snapshotId));
+    }
+
+    public function loadLatestSession(): bool
+    {
+        $sessionManager = $this->sessionManager();
+        $snapshots = $this->visibleSnapshotIds($sessionManager->list($this->id()));
+        if ($snapshots === []) {
+            return false;
+        }
+
+        $this->loadSnapshot($sessionManager->load($this->id(), $snapshots[0]));
+
+        return true;
+    }
+
+    /** @return list<string> */
+    public function listSnapshots(): array
+    {
+        return array_values($this->visibleSnapshotIds(
+            $this->sessionManager()->list($this->id()),
+        ));
+    }
+
+    public function deleteSession(): void
+    {
+        $this->sessionManager()->delete($this->id());
+    }
+
+    public function asTool(
+        ?string $name = null,
+        ?string $description = null,
+        bool $preserveContext = false,
+    ): FunctionTool {
+        if (!$preserveContext && $this->config->sessionManager !== null) {
+            throw new ConfigurationException(
+                'preserveContext=false cannot be used when a session manager is configured.',
+            );
+        }
+
+        $toolName =
+            $name ??
+            preg_replace('/[^a-zA-Z0-9_-]+/', '_', strtolower($this->name()));
+        if (!is_string($toolName) || $toolName === '') {
+            $toolName = 'agent';
+        }
+
+        return new FunctionTool(
+            name: $toolName,
+            description: $description ??
+                ($this->description() ?? 'Invoke the child Strands agent.'),
+            inputSchema: [
+                'type' => 'object',
+                'required' => ['input'],
+                'properties' => ['input' => ['type' => 'string']],
+            ],
+            handler: function (
+                array $input,
+                ToolContext $context,
+            ) use ($preserveContext): string {
+                $snapshot = $this->takeSnapshot();
+                try {
+                    $result = $this->invoke(
+                        (string) $input['input'],
+                        new InvokeOptions(
+                            invocationState: $context->invocationState->all(),
+                        ),
+                    );
+                    $context->invocationState->replace($result->invocationState);
+
+                    return $result->text();
+                } finally {
+                    if (!$preserveContext) {
+                        $this->loadSnapshot($snapshot);
+                    }
+                }
+            },
+        );
+    }
+
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @return Generator<int, object, mixed, AgentResult>
+     * @phpstan-impure
+     */
+    private function runFreshInvocation(
+        string|ContentBlock|array $input,
+        ?InvokeOptions $options,
+        ?StateStore $invocationState = null,
+    ): Generator {
+        $invocationState ??= new StateStore(
+            $options !== null ? $options->invocationState : [],
+        );
+        $beforeInvocation = new BeforeInvocationEvent(
+            $this,
+            $invocationState,
+        );
+        $interrupts = $this->hooks->dispatch($beforeInvocation);
+        if ($interrupts !== []) {
+            $this->registerInterrupts(
+                $interrupts,
+                new PendingInvocation(
+                    stage: 'before_invocation',
+                    snapshot: $this->takeSnapshot(),
+                    input: $input,
+                    options: $options,
+                    invocationState: $invocationState->all(),
+                ),
+            );
+            yield $this->interruptEvent();
+
+            return $this->finalizeResult(
+                $this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage(),
+                StopReason::Interrupt,
+                $invocationState,
+            );
+        }
+
+        if ($beforeInvocation->cancel !== false) {
+            $cancelText = is_string($beforeInvocation->cancel)
+                ? $beforeInvocation->cancel
+                : 'invocation denied by hook';
+            $cancelMessage = Message::assistant($cancelText);
+            yield $this->appendMessageEvent($cancelMessage, $invocationState);
+
+            return $this->finalizeResult(
+                $cancelMessage,
+                StopReason::EndTurn,
+                $invocationState,
+            );
+        }
+
+        $userMessage = Message::user($input);
+        yield $this->appendMessageEvent($userMessage, $invocationState);
+
+        $structuredOutputRequest = $this->resolveStructuredOutputRequest($options);
+
+        return yield from $this->continueModelLoop(
+            startIteration: 1,
+            options: $options,
+            structuredOutputRequest: $structuredOutputRequest,
+            invocationState: $invocationState,
+            lastMessage: $userMessage,
+            structuredOutput: null,
+        );
+    }
+
+    /** @return Generator<int, object, mixed, AgentResult> */
+    private function resumePendingInvocation(
+        PendingInvocation $pendingInvocation,
+    ): Generator {
+        $interruptState = $this->interruptState;
+        $this->loadSnapshot($pendingInvocation->snapshot);
+        $this->interruptState = $interruptState;
+
+        return match ($pendingInvocation->stage) {
+            'before_invocation' => yield from $this->runFreshInvocation(
+                $pendingInvocation->input ?? '',
+                $pendingInvocation->options,
+                new StateStore($pendingInvocation->invocationState),
+            ),
+            'before_model_call' => yield from $this->continueModelLoop(
+                startIteration: $pendingInvocation->iteration,
+                options: $pendingInvocation->options,
+                structuredOutputRequest: $pendingInvocation->structuredOutputRequest,
+                invocationState: new StateStore($pendingInvocation->invocationState),
+                lastMessage: $pendingInvocation->lastMessage ??
+                    ($this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage()),
+                structuredOutput: $pendingInvocation->structuredOutput,
+            ),
+            'before_tool_call' => yield from $this->resumePendingToolCalls(
+                $pendingInvocation,
+            ),
+            default => throw new ConfigurationException(
+                sprintf(
+                    'Unsupported pending invocation stage "%s".',
+                    $pendingInvocation->stage,
+                ),
+            ),
+        };
+    }
+
+    /** @return Generator<int, object, mixed, AgentResult> */
+    private function resumePendingToolCalls(
+        PendingInvocation $pendingInvocation,
+    ): Generator {
+        $assistantMessage = $this->messages[count($this->messages) - 1] ?? null;
+        if (!$assistantMessage instanceof Message) {
+            throw new ConfigurationException(
+                'Cannot resume tool execution without the assistant tool-use message.',
+            );
+        }
+
+        $invocationState = new StateStore($pendingInvocation->invocationState);
+        $registry = $this->buildInvocationToolRegistry(
+            $pendingInvocation->options,
+            $pendingInvocation->structuredOutputRequest,
+        );
+
+        $toolResults = yield from $this->executeToolUses(
+            assistantMessage: $assistantMessage,
+            toolUses: $pendingInvocation->remainingToolUses,
+            registry: $registry,
+            invocationState: $invocationState,
+            options: $pendingInvocation->options,
+            structuredOutputRequest: $pendingInvocation->structuredOutputRequest,
+            iteration: $pendingInvocation->iteration,
+            lastMessage: $pendingInvocation->lastMessage ?? $assistantMessage,
+            structuredOutput: $pendingInvocation->structuredOutput,
+            toolResults: $pendingInvocation->toolResults,
+        );
+
+        if ($toolResults instanceof AgentResult) {
+            return $toolResults;
+        }
+
+        $toolResultMessage = new Message(Role::User, $toolResults);
+        yield $this->appendMessageEvent($toolResultMessage, $invocationState);
+
+        $structuredMessage = $this->structuredOutputMessage(
+            $assistantMessage,
+            $toolResults,
+        );
+        if ($structuredMessage instanceof Message) {
+            yield $this->appendMessageEvent($structuredMessage, $invocationState);
+            $parseResult = $this->extractStructuredOutput(
+                $structuredMessage,
+                $pendingInvocation->structuredOutputRequest,
+            );
+
+            return $this->finalizeResult(
+                $structuredMessage,
+                StopReason::EndTurn,
+                $invocationState,
+                $parseResult->valid ? $parseResult->value : null,
+            );
+        }
+
+        return yield from $this->continueModelLoop(
+            startIteration: $pendingInvocation->iteration + 1,
+            options: $pendingInvocation->options,
+            structuredOutputRequest: $pendingInvocation->structuredOutputRequest,
+            invocationState: $invocationState,
+            lastMessage: $toolResultMessage,
+            structuredOutput: $pendingInvocation->structuredOutput,
+        );
+    }
+
+    /** @return Generator<int, object, mixed, AgentResult> */
+    private function continueModelLoop(
+        int $startIteration,
+        ?InvokeOptions $options,
+        ?StructuredOutputRequest $structuredOutputRequest,
+        StateStore $invocationState,
+        Message $lastMessage,
+        mixed $structuredOutput,
+    ): Generator {
+        $useNativeStructuredOutput = $this->useNativeStructuredOutput(
+            $options,
+            $structuredOutputRequest,
+        );
+        $registry = $this->buildInvocationToolRegistry(
+            $options,
+            $useNativeStructuredOutput ? null : $structuredOutputRequest,
+        );
+        $stopReason = StopReason::EndTurn;
+
+        for ($iteration = $startIteration; $iteration <= $this->config->maxIterations; $iteration++) {
+            if ($this->cancelled) {
+                $stopReason = StopReason::Cancelled;
+                break;
+            }
+
+            $cycleAttributes = [
+                'event_loop_cycle_id' => sprintf(
+                    'cycle-%d',
+                    $this->eventLoopMetrics->cycleCount + 1,
+                ),
+            ];
+            [$cycleStartTime, $cycleTrace] = $this->eventLoopMetrics->startCycle(
+                $cycleAttributes,
+            );
+
+            $modelAttempt = 1;
+            while (true) {
+                $messagesForModel = $this->messagesForModel();
+                $streamOptions = new StreamOptions(
+                    systemPrompt: $this->systemPrompt,
+                    toolSpecs: $registry->specs(),
+                    toolChoice: $options?->toolChoice,
+                    modelState: $this->modelState,
+                    structuredOutput: $useNativeStructuredOutput ? $structuredOutputRequest : null,
+                );
+                $beforeModelCall = new BeforeModelCallEvent(
+                    $this,
+                    $messagesForModel,
+                    $invocationState,
+                    $this->model,
+                    $this->projectedInputTokens(
+                        $messagesForModel,
+                        $streamOptions,
+                    ),
+                );
+                $interrupts = $this->hooks->dispatch($beforeModelCall);
+                if ($interrupts !== []) {
+                    $this->registerInterrupts(
+                        $interrupts,
+                        new PendingInvocation(
+                            stage: 'before_model_call',
+                            snapshot: $this->takeSnapshot(),
+                            options: $options,
+                            invocationState: $invocationState->all(),
+                            iteration: $iteration,
+                            structuredOutputRequest: $structuredOutputRequest,
+                            lastMessage: $lastMessage,
+                            structuredOutput: $structuredOutput,
+                        ),
+                    );
+                    $this->eventLoopMetrics->endCycle(
+                        $cycleStartTime,
+                        $cycleTrace,
+                        $cycleAttributes,
+                    );
+                    yield $this->interruptEvent();
+
+                    return $this->finalizeResult(
+                        $lastMessage,
+                        StopReason::Interrupt,
+                        $invocationState,
+                        $structuredOutput,
+                    );
+                }
+
+                if ($beforeModelCall->cancel !== false) {
+                    $cancelText = is_string($beforeModelCall->cancel)
+                        ? $beforeModelCall->cancel
+                        : 'model call denied by hook';
+                    $result = new StreamResult(
+                        Message::assistant($cancelText),
+                        StopReason::EndTurn,
+                    );
+                    $afterModelCall = new AfterModelCallEvent(
+                        $this,
+                        $result->message,
+                        $result->stopReason,
+                        $invocationState,
+                        result: $result,
+                        attemptCount: $modelAttempt,
+                    );
+                    $afterModelInterrupts = $this->hooks->dispatch($afterModelCall);
+                    $this->assertNoUnexpectedInterrupts(
+                        $afterModelInterrupts,
+                        'afterModelCall',
+                    );
+                    if ($afterModelCall->retry) {
+                        $modelAttempt++;
+                        continue;
+                    }
+
+                    $result = $afterModelCall->result ?? $result;
+                    break;
+                }
+
+                try {
+                    $aggregator = $this->model->streamAggregated(
+                        $beforeModelCall->messages,
+                        $streamOptions,
+                    );
+
+                    foreach ($aggregator as $event) {
+                        if ($this->cancelled) {
+                            $stopReason = StopReason::Cancelled;
+                            $this->eventLoopMetrics->endCycle(
+                                $cycleStartTime,
+                                $cycleTrace,
+                                $cycleAttributes,
+                            );
+                            break 3;
+                        }
+                        yield $event;
+                    }
+
+                    $result = $aggregator->getReturn();
+                } catch (\Throwable $exception) {
+                    $afterModelCall = new AfterModelCallEvent(
+                        $this,
+                        invocationState: $invocationState,
+                        error: $exception,
+                        attemptCount: $modelAttempt,
+                    );
+                    $afterModelInterrupts = $this->hooks->dispatch($afterModelCall);
+                    $this->assertNoUnexpectedInterrupts(
+                        $afterModelInterrupts,
+                        'afterModelCall',
+                    );
+
+                    if ($afterModelCall->retry) {
+                        $modelAttempt++;
+                        continue;
+                    }
+
+                    if (
+                        $exception instanceof ContextWindowOverflowException &&
+                        $this->reduceContext($exception)
+                    ) {
+                        $modelAttempt++;
+                        continue;
+                    }
+
+                    $this->eventLoopMetrics->endCycle(
+                        $cycleStartTime,
+                        $cycleTrace,
+                        $cycleAttributes,
+                    );
+                    throw $exception;
+                }
+
+                $afterModelCall = new AfterModelCallEvent(
+                    $this,
+                    $result->message,
+                    $result->stopReason,
+                    $invocationState,
+                    attemptCount: $modelAttempt,
+                    result: $result,
+                );
+                $afterModelInterrupts = $this->hooks->dispatch($afterModelCall);
+                $this->assertNoUnexpectedInterrupts(
+                    $afterModelInterrupts,
+                    'afterModelCall',
+                );
+
+                if ($afterModelCall->retry) {
+                    $modelAttempt++;
+                    continue;
+                }
+
+                if ($afterModelCall->result instanceof StreamResult) {
+                    $result = $afterModelCall->result;
+                } elseif ($afterModelCall->message instanceof Message) {
+                    $result = new StreamResult(
+                        $afterModelCall->message,
+                        $afterModelCall->stopReason ?? $result->stopReason,
+                        $result->metadata,
+                        $result->redaction,
+                    );
+                }
+
+                break;
+            }
+
+            $assistantMessage = $result->message;
+            $lastMessage = $assistantMessage;
+            $stopReason = $result->stopReason;
+
+            if ($result->redaction !== null) {
+                $messages = $this->messages;
+                $messages[count($messages) - 1] = Message::user(
+                    $result->redaction['userMessage'],
+                );
+                $this->messages = array_values($messages);
+                $this->autoSyncSession();
+            }
+
+            if ($result->metadata?->usage !== null) {
+                $this->eventLoopMetrics->updateUsage($result->metadata->usage);
+            }
+            if ($result->metadata?->metrics !== null) {
+                $this->eventLoopMetrics->updateMetrics($result->metadata->metrics);
+            }
+
+            if (
+                $stopReason !== StopReason::ToolUse ||
+                $assistantMessage->toolUses() === []
+            ) {
+                yield $this->appendMessageEvent($assistantMessage, $invocationState);
+                $parseResult = $this->extractStructuredOutput(
+                    $assistantMessage,
+                    $structuredOutputRequest,
+                );
+                if ($parseResult->valid) {
+                    $structuredOutput = $parseResult->value;
+                } elseif ($this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration)) {
+                    $retryMessage = $this->structuredOutputRetryMessage(
+                        $structuredOutputRequest,
+                        $parseResult,
+                    );
+                    yield $this->appendMessageEvent($retryMessage, $invocationState);
+                    $lastMessage = $retryMessage;
+                    $this->eventLoopMetrics->endCycle(
+                        $cycleStartTime,
+                        $cycleTrace,
+                        $cycleAttributes,
+                    );
+                    continue;
+                }
+                if (!$parseResult->valid) {
+                    throw new StructuredOutputError(
+                        $parseResult->error ?? "Structured output did not match the schema.",
+                    );
+                }
+                $lastMessage = $assistantMessage;
+                $this->eventLoopMetrics->endCycle(
+                    $cycleStartTime,
+                    $cycleTrace,
+                    $cycleAttributes,
+                );
+                break;
+            }
+
+            yield $this->appendMessageEvent($assistantMessage, $invocationState);
+
+            $toolResults = yield from $this->executeToolUses(
+                assistantMessage: $assistantMessage,
+                toolUses: $assistantMessage->toolUses(),
+                registry: $registry,
+                invocationState: $invocationState,
+                options: $options,
+                structuredOutputRequest: $structuredOutputRequest,
+                iteration: $iteration,
+                lastMessage: $lastMessage,
+                structuredOutput: $structuredOutput,
+            );
+
+            if ($toolResults instanceof AgentResult) {
+                $this->eventLoopMetrics->endCycle(
+                    $cycleStartTime,
+                    $cycleTrace,
+                    $cycleAttributes,
+                );
+
+                return $toolResults;
+            }
+
+            $toolResultMessage = new Message(Role::User, $toolResults);
+            yield $this->appendMessageEvent($toolResultMessage, $invocationState);
+            $lastMessage = $toolResultMessage;
+
+            $structuredMessage = $this->structuredOutputMessage(
+                $assistantMessage,
+                $toolResults,
+            );
+            if ($structuredMessage instanceof Message) {
+                yield $this->appendMessageEvent($structuredMessage, $invocationState);
+                $lastMessage = $structuredMessage;
+                $stopReason = StopReason::EndTurn;
+                $parseResult = $this->extractStructuredOutput(
+                    $structuredMessage,
+                    $structuredOutputRequest,
+                );
+                if ($parseResult->valid) {
+                    $structuredOutput = $parseResult->value;
+                } elseif ($this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration)) {
+                    $retryMessage = $this->structuredOutputRetryMessage(
+                        $structuredOutputRequest,
+                        $parseResult,
+                    );
+                    yield $this->appendMessageEvent($retryMessage, $invocationState);
+                    $lastMessage = $retryMessage;
+                    $this->eventLoopMetrics->endCycle(
+                        $cycleStartTime,
+                        $cycleTrace,
+                        $cycleAttributes,
+                    );
+                    continue;
+                }
+                if (!$parseResult->valid) {
+                    throw new StructuredOutputError(
+                        $parseResult->error ?? "Structured output did not match the schema.",
+                    );
+                }
+                $this->eventLoopMetrics->endCycle(
+                    $cycleStartTime,
+                    $cycleTrace,
+                    $cycleAttributes,
+                );
+                break;
+            }
+
+            $this->eventLoopMetrics->endCycle(
+                $cycleStartTime,
+                $cycleTrace,
+                $cycleAttributes,
+            );
+        }
+
+        return $this->finalizeResult(
+            $lastMessage,
+            $stopReason,
+            $invocationState,
+            $structuredOutput,
+        );
+    }
+
+    /**
+     * @param list<ToolUseBlock> $toolUses
+     * @param list<ToolResultBlock> $toolResults
+     * @return Generator<int, object, mixed, list<ToolResultBlock>|AgentResult>
+     */
+    private function executeToolUses(
+        Message $assistantMessage,
+        array $toolUses,
+        ToolRegistry $registry,
+        StateStore $invocationState,
+        ?InvokeOptions $options,
+        ?StructuredOutputRequest $structuredOutputRequest,
+        int $iteration,
+        Message $lastMessage,
+        mixed $structuredOutput,
+        array $toolResults = [],
+    ): Generator {
+        unset($lastMessage);
+
+        $execute = function (
+            ToolUseBlock $toolUse,
+            int $index,
+            array $completedToolResults,
+        ) use (
+            $assistantMessage,
+            $toolUses,
+            $registry,
+            $invocationState,
+            $options,
+            $structuredOutputRequest,
+            $iteration,
+            $structuredOutput,
+        ): Generator {
+            while (true) {
+                $selectedTool = $registry->get($toolUse->name);
+                $beforeToolCall = new BeforeToolCallEvent(
+                    $this,
+                    $toolUse,
+                    $selectedTool,
+                    $invocationState,
+                );
+                $interrupts = $this->hooks->dispatch($beforeToolCall);
+                if ($interrupts !== []) {
+                    $this->registerInterrupts(
+                        $interrupts,
+                        new PendingInvocation(
+                            stage: 'before_tool_call',
+                            snapshot: $this->takeSnapshot(),
+                            options: $options,
+                            invocationState: $invocationState->all(),
+                            iteration: $iteration,
+                            structuredOutputRequest: $structuredOutputRequest,
+                            lastMessage: $assistantMessage,
+                            structuredOutput: $structuredOutput,
+                            toolResults: array_values($completedToolResults),
+                            remainingToolUses: array_values(array_slice($toolUses, $index)),
+                        ),
+                    );
+                    yield $this->interruptEvent();
+
+                    return $this->finalizeResult(
+                        $assistantMessage,
+                        StopReason::Interrupt,
+                        $invocationState,
+                        $structuredOutput,
+                    );
+                }
+
+                $effectiveToolUse = $beforeToolCall->toolUse;
+                $effectiveTool = $beforeToolCall->selectedTool;
+                if (!$effectiveTool instanceof Tool) {
+                    $effectiveTool = $effectiveToolUse->name !== $toolUse->name
+                        ? $registry->get($effectiveToolUse->name)
+                        : $selectedTool;
+                }
+
+                $cancel = $beforeToolCall->cancel !== false
+                    ? $beforeToolCall->cancel
+                    : $beforeToolCall->cancelTool;
+                $cancelMessage = null;
+                $toolStartedAt = $this->eventLoopMetrics->now();
+                $toolTrace = new Trace(
+                    sprintf('Tool %s', $effectiveToolUse->name),
+                    startTime: $toolStartedAt,
+                );
+
+                try {
+                    if ($cancel !== false) {
+                        $cancelMessage = is_string($cancel)
+                            ? $cancel
+                            : 'tool cancelled by hook';
+                        $result = new ToolResultBlock(
+                            toolUseId: $effectiveToolUse->toolUseId,
+                            status: 'error',
+                            content: [new TextBlock($cancelMessage)],
+                        );
+                    } else {
+                        $result = yield from $this->executeResolvedTool(
+                            $effectiveToolUse,
+                            $effectiveTool,
+                            $invocationState,
+                        );
+                    }
+                } catch (InterruptException $exception) {
+                    $this->registerInterrupts(
+                        [$exception->interrupt],
+                        new PendingInvocation(
+                            stage: 'before_tool_call',
+                            snapshot: $this->takeSnapshot(),
+                            options: $options,
+                            invocationState: $invocationState->all(),
+                            iteration: $iteration,
+                            structuredOutputRequest: $structuredOutputRequest,
+                            lastMessage: $assistantMessage,
+                            structuredOutput: $structuredOutput,
+                            toolResults: array_values($completedToolResults),
+                            remainingToolUses: array_values(array_slice($toolUses, $index)),
+                        ),
+                    );
+                    yield $this->interruptEvent();
+
+                    return $this->finalizeResult(
+                        $assistantMessage,
+                        StopReason::Interrupt,
+                        $invocationState,
+                        $structuredOutput,
+                    );
+                }
+
+                $afterToolCall = new AfterToolCallEvent(
+                    $this,
+                    $effectiveToolUse,
+                    $result,
+                    $effectiveTool,
+                    $invocationState,
+                    $result->error,
+                    $cancelMessage,
+                );
+                $afterToolInterrupts = $this->hooks->dispatch($afterToolCall);
+                $this->assertNoUnexpectedInterrupts(
+                    $afterToolInterrupts,
+                    'afterToolCall',
+                );
+                $result = $afterToolCall->result;
+                $this->eventLoopMetrics->addToolUsage(
+                    $effectiveToolUse,
+                    $this->eventLoopMetrics->now() - $toolStartedAt,
+                    $toolTrace,
+                    $result->status === 'success',
+                    new Message(Role::User, [$result]),
+                );
+
+                if ($afterToolCall->retry) {
+                    $toolUse = $effectiveToolUse;
+                    continue;
+                }
+
+                yield new AgentEvent('toolResult', $result->toArray());
+
+                return $result;
+            }
+        };
+
+        return yield from $this->toolExecutor->execute(
+            $toolUses,
+            $toolResults,
+            $execute,
+        );
+    }
+
+    /**
+     * @return Generator<int, object, mixed, ToolResultBlock>
+     */
+    private function executeResolvedTool(
+        ToolUseBlock $toolUse,
+        ?Tool $tool,
+        StateStore $invocationState,
+    ): Generator {
+        if (!$tool instanceof Tool) {
+            return new ToolResultBlock(
+                toolUseId: $toolUse->toolUseId,
+                status: 'error',
+                content: [
+                    new TextBlock('Error: Unknown tool ' . $toolUse->name),
+                ],
+                error: new ToolException('Unknown tool ' . $toolUse->name),
+            );
+        }
+
+        $generator = $tool->stream(
+            new ToolContext($toolUse, $this, $invocationState),
+        );
+        foreach ($generator as $toolEvent) {
+            if ($toolEvent instanceof ToolStreamEvent) {
+                yield new AgentEvent(
+                    'toolStreamUpdate',
+                    $toolEvent->toArray(),
+                );
+            }
+        }
+
+        return $generator->getReturn();
+    }
+
+    private function finalizeResult(
+        Message $lastMessage,
+        StopReason $stopReason,
+        StateStore $invocationState,
+        mixed $structuredOutput = null,
+    ): AgentResult {
+        $state = $invocationState->all();
+        $agentResult = new AgentResult(
+            lastMessage: $lastMessage,
+            stopReason: $stopReason,
+            messages: $this->messages,
+            invocationState: $state,
+            structuredOutput: $structuredOutput,
+            interrupts: $stopReason === StopReason::Interrupt
+                ? $this->interruptState->all()
+                : [],
+            metrics: $this->eventLoopMetrics,
+            state: $state,
+        );
+        $afterInvocation = new AfterInvocationEvent(
+            $this,
+            $lastMessage,
+            $agentResult,
+            $invocationState,
+        );
+        $afterInvocationInterrupts = $this->hooks->dispatch($afterInvocation);
+        $this->assertNoUnexpectedInterrupts(
+            $afterInvocationInterrupts,
+            'afterInvocation',
+        );
+        if ($afterInvocation->resume !== null) {
+            $this->resumeInput = $afterInvocation->resume;
+        }
+
+        if ($stopReason !== StopReason::Interrupt) {
+            $this->interruptState->clear();
+            $this->pendingInvocation = null;
+
+            if ($this->model->isStateful()) {
+                $this->messages = [];
+            }
+        }
+
+        $this->autoSyncSession();
+
+        return $afterInvocation->result ?? $agentResult;
+    }
+
+    private function interruptEvent(): AgentEvent
+    {
+        return new AgentEvent(
+            'interrupt',
+            array_map(
+                static fn (Interrupt $interrupt): array => $interrupt->toArray(),
+                $this->interruptState->all(),
+            ),
+        );
+    }
+
+    /** @param list<Interrupt> $interrupts */
+    private function registerInterrupts(
+        array $interrupts,
+        PendingInvocation $pendingInvocation,
+    ): void {
+        $this->interruptState->activate($interrupts);
+        $this->pendingInvocation = $pendingInvocation;
+        $this->autoSyncSession();
+    }
+
+    private function appendMessageEvent(
+        Message $message,
+        ?StateStore $invocationState = null,
+    ): AgentEvent {
+        $this->messages[] = $message;
+        $this->autoSyncSession();
+        $messageAddedInterrupts = $this->hooks->dispatch(
+            new MessageAddedEvent($this, $message, $invocationState),
+        );
+        $this->assertNoUnexpectedInterrupts(
+            $messageAddedInterrupts,
+            'messageAdded',
+        );
+
+        return new AgentEvent('messageAdded', $message->toArray());
+    }
+
+    private function emptyAssistantMessage(): Message
+    {
+        return Message::assistant('');
+    }
+
+    private function buildInvocationToolRegistry(
+        ?InvokeOptions $options,
+        ?StructuredOutputRequest $structuredOutputRequest,
+    ): ToolRegistry {
+        $tools = $options === null || $options->tools === null
+            ? $this->toolRegistry->all()
+            : $options->tools;
+        $registry = new ToolRegistry($tools);
+        if ($structuredOutputRequest !== null) {
+            $registry->add(new StructuredOutputTool($structuredOutputRequest->schema));
+        }
+
+        return $registry;
+    }
+
+    /** @return list<Message> */
+    private function messagesForModel(): array
+    {
+        if ($this->model->isStateful()) {
+            $message = $this->messages[count($this->messages) - 1] ?? null;
+
+            return $message instanceof Message ? [$message] : [];
+        }
+
+        return $this->conversationManager->prepareMessages($this->messages);
+    }
+
+    private function resolveStructuredOutputRequest(
+        ?InvokeOptions $options,
+    ): ?StructuredOutputRequest {
+        return StructuredOutputSchema::from(
+            $options?->structuredOutputSchema,
+            $options?->structuredOutputPrompt,
+        );
+    }
+
+    private function useNativeStructuredOutput(
+        ?InvokeOptions $options,
+        ?StructuredOutputRequest $structuredOutputRequest,
+    ): bool {
+        return $structuredOutputRequest !== null &&
+            (($options === null ? true : $options->useNativeStructuredOutput)) &&
+            $this->model->supportsStructuredOutput();
+    }
+
+    /**
+     * @param list<ToolResultBlock> $toolResults
+     */
+    private function structuredOutputMessage(
+        Message $assistantMessage,
+        array $toolResults,
+    ): ?Message {
+        $toolUses = $assistantMessage->toolUses();
+        if (count($toolUses) !== 1 || count($toolResults) !== 1) {
+            return null;
+        }
+
+        if ($toolUses[0]->name !== StructuredOutputTool::NAME || $toolResults[0]->status !== 'success') {
+            return null;
+        }
+
+        return new Message(Role::Assistant, $toolResults[0]->content);
+    }
+
+    private function extractStructuredOutput(
+        Message $message,
+        ?StructuredOutputRequest $request,
+    ): StructuredOutputValidationResult {
+        if ($request === null) {
+            return StructuredOutputValidationResult::valid(null);
+        }
+
+        foreach ($message->content as $block) {
+            if ($block instanceof JsonBlock) {
+                return $this->validateStructuredOutputValue(
+                    $block->json,
+                    $request,
+                );
+            }
+        }
+
+        $text = trim($message->text());
+        if ($text === '') {
+            return StructuredOutputValidationResult::invalid(
+                'Structured output was not found in the model response.',
+            );
+        }
+
+        try {
+            $decoded = Json::decodeObject($text);
+        } catch (JsonValidationError $exception) {
+            return StructuredOutputValidationResult::invalid(
+                "Structured output must be a JSON object: " . $exception->getMessage(),
+            );
+        }
+
+        return $this->validateStructuredOutputValue($decoded, $request);
+    }
+
+    private function validateStructuredOutputValue(
+        mixed $value,
+        StructuredOutputRequest $request,
+    ): StructuredOutputValidationResult {
+        $validationError = $request->validate($value);
+        if ($validationError !== null) {
+            return StructuredOutputValidationResult::invalid($validationError);
+        }
+
+        try {
+            return StructuredOutputValidationResult::valid($request->hydrate($value));
+        } catch (\Throwable $exception) {
+            return StructuredOutputValidationResult::invalid(
+                'Structured output could not be hydrated: ' . $exception->getMessage(),
+            );
+        }
+    }
+
+    private function shouldRetryStructuredOutput(
+        ?StructuredOutputRequest $request,
+        StructuredOutputValidationResult $result,
+        int $iteration,
+    ): bool {
+        return $request !== null && !$result->valid && $iteration < $this->config->maxIterations;
+    }
+
+    private function structuredOutputRetryMessage(
+        ?StructuredOutputRequest $request,
+        StructuredOutputValidationResult $result,
+    ): Message {
+        if ($request === null) {
+            throw new \LogicException('Structured output retry requires a request.');
+        }
+
+        $error = $result->error ?? 'Unknown structured output validation error.';
+
+        return Message::user(
+            $request->prompt .
+                "\n\nThe previous response did not match the structured output schema: " .
+                $error .
+                "\nReturn only valid JSON that conforms to this JSON Schema:\n" .
+                Json::encode($request->schema),
+        );
+    }
+
+    private function normalizeDirectToolName(string $name): string
+    {
+        $tool = $this->toolRegistry->get($name);
+        if ($tool instanceof Tool) {
+            return $tool->name();
+        }
+
+        $alternate = str_replace('_', '-', $name);
+        $tool = $this->toolRegistry->get($alternate);
+        if ($tool instanceof Tool) {
+            return $tool->name();
+        }
+
+        return $name;
+    }
+
+    private function assertCanRecordDirectToolCall(): void
+    {
+        if (!$this->isInvoking) {
+            return;
+        }
+
+        throw new ConcurrentInvocationException(
+            'Cannot record a direct tool call while the agent is processing an invocation.',
+        );
+    }
+
+    private function unwrapToolResult(ToolResultBlock $result): mixed
+    {
+        if (count($result->content) !== 1) {
+            return $result->content;
+        }
+
+        $block = $result->content[0];
+        if ($block instanceof TextBlock) {
+            return $block->text;
+        }
+        if ($block instanceof JsonBlock) {
+            return $block->json;
+        }
+
+        return $block;
+    }
+
+    private function sessionManager(): \Strands\Session\SessionManager
+    {
+        $sessionManager = $this->config->sessionManager;
+        if ($sessionManager === null) {
+            throw new ConfigurationException('No session manager is configured.');
+        }
+
+        return $sessionManager;
+    }
+
+    private function autoRestoreSession(): void
+    {
+        if (!$this->config->autoLoadSession || $this->config->sessionManager === null) {
+            return;
+        }
+
+        try {
+            $this->loadSession($this->config->autoSessionSnapshotId);
+        } catch (\RuntimeException) {
+        }
+    }
+
+    private function autoSyncSession(): void
+    {
+        if (!$this->config->autoSaveSession || $this->config->sessionManager === null) {
+            return;
+        }
+
+        $this->syncSession($this->config->autoSessionSnapshotId);
+    }
+
+    /**
+     * @param list<string> $snapshots
+     * @return list<string>
+     */
+    private function visibleSnapshotIds(array $snapshots): array
+    {
+        return array_values(array_filter(
+            $snapshots,
+            fn (string $snapshotId): bool => $snapshotId !== $this->config->autoSessionSnapshotId,
+        ));
+    }
+
+    /** @param list<Interrupt> $interrupts */
+    private function assertNoUnexpectedInterrupts(
+        array $interrupts,
+        string $phase,
+    ): void {
+        if ($interrupts === []) {
+            return;
+        }
+
+        throw new ConfigurationException(
+            sprintf(
+                'Interrupts raised during %s are not supported by this runtime.',
+                $phase,
+            ),
+        );
+    }
+}

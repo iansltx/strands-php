@@ -1,0 +1,44 @@
+{
+  "name": "iansltx/strands-sdk",
+  "description": "PHP SDK for building Strands agents.",
+  "type": "library",
+  "license": "Apache-2.0",
+  "minimum-stability": "stable",
+  "require": {
+    "php": ">=8.5",
+    "guzzlehttp/guzzle": "^7.9",
+    "psr/http-client": "^1.0",
+    "psr/http-message": "^2.0"
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^12.0",
+    "phpstan/phpstan": "^2.1",
+    "squizlabs/php_codesniffer": "^4.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "Strands\\": "src/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Strands\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit",
+    "analyse": "phpstan analyse --memory-limit=1G",
+    "cs": "phpcs",
+    "check": [
+      "@cs",
+      "@analyse",
+      "@test"
+    ]
+  },
+  "config": {
+    "allow-plugins": {
+      "php-http/discovery": true
+    },
+    "sort-packages": true
+  }
+}

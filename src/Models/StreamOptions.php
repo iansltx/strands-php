@@ -1,0 +1,25 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\Models;
+
+use Strands\Agent\StateStore;
+use Strands\Tools\ToolChoice;
+use Strands\Tools\ToolSpec;
+
+final readonly class StreamOptions
+{
+    /**
+     * @param string|list<\Strands\Messages\ContentBlock>|null $systemPrompt
+     * @param list<ToolSpec> $toolSpecs
+     */
+    public function __construct(
+        public string|array|null $systemPrompt = null,
+        public array $toolSpecs = [],
+        public ?ToolChoice $toolChoice = null,
+        public ?StateStore $modelState = null,
+        public ?StructuredOutputRequest $structuredOutput = null,
+    ) {
+    }
+}

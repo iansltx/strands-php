@@ -1,0 +1,143 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\Telemetry;
+
+final readonly class Telemetry
+{
+    public function __construct(
+        public TelemetryConfig $config,
+        public Tracer $tracer,
+        public Meter $meter,
+    ) {
+    }
+
+    public static function create(
+        ?TelemetryConfig $config = null,
+        ?Tracer $tracer = null,
+        ?Meter $meter = null,
+    ): self {
+        return new self(
+            config: $config ?? new TelemetryConfig(),
+            tracer: $tracer ?? new InMemoryTracer(),
+            meter: $meter ?? new InMemoryMeter(),
+        );
+    }
+
+    /**
+     * @param array<string, bool|int|float|string|null> $attributes
+     */
+    public static function forService(
+        string $serviceName,
+        array $attributes = [],
+        ?Tracer $tracer = null,
+        ?Meter $meter = null,
+    ): self {
+        return self::create(
+            new TelemetryConfig(
+                serviceName: $serviceName,
+                attributes: $attributes,
+            ),
+            $tracer,
+            $meter,
+        );
+    }
+
+    /**
+     * @param array<string, bool|int|float|string|null> $attributes
+     */
+    public static function disabled(
+        string $serviceName = "strands-php",
+        array $attributes = [],
+        ?Tracer $tracer = null,
+        ?Meter $meter = null,
+    ): self {
+        return self::create(
+            new TelemetryConfig(
+                enabled: false,
+                serviceName: $serviceName,
+                attributes: $attributes,
+            ),
+            $tracer,
+            $meter,
+        );
+    }
+
+    /** @param callable(): int|null $clock */
+    public static function inMemory(
+        ?TelemetryConfig $config = null,
+        ?callable $clock = null,
+    ): self {
+        return new self(
+            config: $config ?? new TelemetryConfig(),
+            tracer: new InMemoryTracer($clock),
+            meter: new InMemoryMeter(),
+        );
+    }
+
+    public static function setGlobal(self $telemetry): void
+    {
+        StrandsTelemetry::setTelemetry($telemetry);
+    }
+
+    public static function current(): self
+    {
+        return StrandsTelemetry::telemetry();
+    }
+
+    public static function getTracer(): Tracer
+    {
+        return StrandsTelemetry::getTracer();
+    }
+
+    public static function getMeter(): Meter
+    {
+        return StrandsTelemetry::getMeter();
+    }
+
+    public static function metricsClient(): MetricsClient
+    {
+        return StrandsTelemetry::metricsClient();
+    }
+
+    public function plugin(string $pluginName = "telemetry"): TelemetryPlugin
+    {
+        return new TelemetryPlugin($this, $pluginName);
+    }
+
+    public function resource(): TelemetryResource
+    {
+        return $this->config->resource();
+    }
+
+    public function withConfig(TelemetryConfig $config): self
+    {
+        return new self($config, $this->tracer, $this->meter);
+    }
+
+    public function withServiceName(string $serviceName): self
+    {
+        return $this->withConfig(
+            new TelemetryConfig(
+                enabled: $this->config->enabled,
+                serviceName: $serviceName,
+                attributes: $this->config->attributes,
+            ),
+        );
+    }
+
+    /**
+     * @param array<string, bool|int|float|string|null> $attributes
+     */
+    public function withAttributes(array $attributes): self
+    {
+        return $this->withConfig(
+            new TelemetryConfig(
+                enabled: $this->config->enabled,
+                serviceName: $this->config->serviceName,
+                attributes: $attributes,
+            ),
+        );
+    }
+}

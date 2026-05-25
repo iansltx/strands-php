@@ -1,0 +1,24 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\Hooks;
+
+use Strands\Agent\Agent;
+use Strands\Agent\StateStore;
+use Strands\Messages\Message;
+use Strands\Models\Model;
+
+final class BeforeModelCallEvent extends HookEvent
+{
+    /** @param list<Message> $messages */
+    public function __construct(
+        public Agent $agent,
+        public array $messages,
+        public ?StateStore $invocationState = null,
+        public ?Model $model = null,
+        public ?int $projectedInputTokens = null,
+        public bool|string $cancel = false,
+    ) {
+    }
+}
