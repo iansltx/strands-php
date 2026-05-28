@@ -1,0 +1,15 @@
+# Normalize line endings — store as LF in the repo, check out as LF on every platform
+*                   text=auto eol=lf
+
+# HTTP request files use CRLF per RFC 7230 (see also .editorconfig)
+*.http              text eol=crlf
+
+# Exclude all files from generated archives by default, then explicitly include
+# only the files needed to be shipped as part of the Composer package.
+*                   export-ignore
+/src                -export-ignore
+/src/**             -export-ignore
+/.env.dist          -export-ignore
+/composer.json      -export-ignore
+/LICENSE            -export-ignore
+/README.md          -export-ignore
