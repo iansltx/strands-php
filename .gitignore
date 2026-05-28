@@ -23,7 +23,7 @@ Thumbs.db
 /*.cache
 /*reference-sdk-*/
 /coverage/
-/phpcs.xml
+/.phpcs.xml
 /phpstan-*.neon
 /phpstan-*.php
 /phpstan.neon
