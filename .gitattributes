@@ -12,4 +12,5 @@
 /.env.dist          -export-ignore
 /composer.json      -export-ignore
 /LICENSE            -export-ignore
+/NOTICE             -export-ignore
 /README.md          -export-ignore
