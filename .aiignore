@@ -1,0 +1,25 @@
+# An .aiignore file follows the same syntax as a .gitignore file.
+
+# IDE/Editor/OS Directories Ignored Relative to Project Root
+/.idea/
+/.vscode/
+/.zed/
+
+# IDE/Editor/OS Patterns Ignored Globally Under Project Root
+*.swo
+*.swp
+*~
+.DS_Store*
+._*
+.phpstorm.meta.php
+Thumbs.db
+
+# Sensitive File/Directory Patterns Ignored Globally Under Project Root
+*.env
+*.env.*
+*.private.env.json
+!*.env.dist
+
+# Exclude Cache and Generated Files
+/phpstan-*.php
+/*.cache

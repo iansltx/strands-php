@@ -1,7 +1,37 @@
-/vendor/
-/.phpunit.cache/
-/.phpunit.result.cache
-/coverage/
+# .gitignore documentation: https://git-scm.com/docs/gitignore
 
-/reference-sdk-*/
-/.reference-sdk-*/
+# IDE/Editor/OS/AI/Local Directories Ignored Relative to Project Root
+/.idea/
+/.local/
+/.playwright-mcp/
+/.remember/
+/.vscode/
+/.zed/
+
+# IDE/Editor/OS/AI/Local File Patterns Ignored Globally Under Project Root
+*.local.json
+*.swo
+*.swp
+*.tmp
+*~
+.DS_Store*
+._*
+.phpstorm.meta.php
+Thumbs.db
+
+# Project Files and Directories Ignored Relative to Project Root
+/*.cache
+/*reference-sdk-*/
+/coverage/
+/phpcs.xml
+/phpstan-*.neon
+/phpstan-*.php
+/phpstan.neon
+/phpunit.xml
+/vendor/
+
+# Sensitive File/Directory Patterns Ignored Globally Under Project Root
+*.env
+*.env.*
+*.private.env.json
+!*.env.dist
