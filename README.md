@@ -51,4 +51,62 @@ composer analyse
 composer test
 ```
 
+Automatic fixes for code style issues can be applied via the PHP_CodeSniffer `phpcbf` utility:
+
+```sh
+composer cbf
+```
+
 The CI workflow runs the same gates on PHP 8.5.
+
+## Contributing
+
+### Docker Development Image
+
+This repository ships a standardized Dockerfile for a development image, based on the official `composer:latest` image (Alpine), which provides:
+
+- PHP 8.5 with Xdebug (required for test code coverage)
+- Composer
+- Prettier (for non-PHP code formatting)
+
+Build the Docker image, tagging with `strands-php`:
+
+```sh
+docker buildx build --pull --load --tag strands-php .
+```
+
+By default, the container entrypoint is `composer`. Install vendor dependencies with
+
+```sh
+docker run --rm -it -v $(pwd):/app strands-php install
+```
+
+The quality gate scripts can also be run directly:
+
+```sh
+docker run --rm -it -v $(pwd):/app strands-php test
+docker run --rm -it -v $(pwd):/app strands-php cs
+docker run --rm -it -v $(pwd):/app strands-php analyse
+```
+
+The entrypoint supports pass-through functionality to run other executables:
+
+```sh
+docker run --rm -it -v $(pwd):/app strands-php php -v
+docker run --rm -it -v $(pwd):/app strands-php prettier check .
+docker run --rm -it -v $(pwd):/app strands-php bash
+```
+
+### Code Coverage
+
+1. Run the test suite, creating an HTML code coverage report in the "coverage/" directory:
+
+```shell
+docker run --rm --volume $(pwd):/app strands-php test-coverage
+```
+
+2. Serve the HTML code coverage report locally from http://localhost:8000.
+
+```shell
+docker run --rm --volume $(pwd):/app --publish 8000:80 strands-php php -S 0.0.0.0:80 -t coverage
+```
