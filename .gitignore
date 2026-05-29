@@ -29,6 +29,8 @@ Thumbs.db
 /phpstan.neon
 /phpunit.xml
 /vendor/
+!/phpstan-*.dist.neon
+!/phpstan-*.dist.php
 
 # Sensitive File/Directory Patterns Ignored Globally Under Project Root
 *.env

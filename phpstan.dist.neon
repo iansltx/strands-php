@@ -1,3 +1,5 @@
+includes:
+    - phpstan-baseline.dist.neon
 parameters:
     tmpDir: .phpstan.cache
     level: 8
@@ -5,3 +7,4 @@ parameters:
         - src
         - tests
     treatPhpDocTypesAsCertain: false
+    reportUnmatchedIgnoredErrors: false

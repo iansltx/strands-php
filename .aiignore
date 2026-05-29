@@ -22,4 +22,5 @@ Thumbs.db
 
 # Exclude Cache and Generated Files
 /phpstan-*.php
+/phpstan-*.neon
 /*.cache

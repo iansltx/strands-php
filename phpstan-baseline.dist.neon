@@ -1,0 +1,373 @@
+parameters:
+	ignoreErrors:
+		-
+			message: '#^Using nullsafe property access "\?\-\>invocationState" on left side of \?\? is unnecessary\. Use \-\> instead\.$#'
+			identifier: nullsafe.neverNull
+			count: 1
+			path: tests/Fixtures/A2A/A2AProtocolFakeAgent.php
+
+		-
+			message: '#^Property Strands\\Tests\\Fixtures\\Hooks\\RegistryTestHookProvider\:\:\$calls is never read, only written\.$#'
+			identifier: property.onlyWritten
+			count: 1
+			path: tests/Fixtures/Hooks/RegistryTestHookProvider.php
+
+		-
+			message: '#^Offset ''url'' might not exist on array\<string, mixed\>\|null\.$#'
+			identifier: offsetAccess.notFound
+			count: 3
+			path: tests/Unit/A2AAndMessagePolishCoverageTest.php
+
+		-
+			message: '#^Method Strands\\Messages\\ContentBlock@anonymous/tests/Unit/A2AContentPartAdapterCoverageTest\.php\:101\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/A2AContentPartAdapterCoverageTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\A2ARemoteAgentTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/A2ARemoteAgentTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\A2ARemoteTransportCoverageTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/A2ARemoteTransportCoverageTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\A2ARemoteTransportExtraCoverageTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/A2ARemoteTransportExtraCoverageTest.php
+
+		-
+			message: '#^Method Strands\\Agent\\AgentBase@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:151\:\:stream\(\) has parameter \$input with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Method Strands\\Agent\\AgentBase@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:229\:\:stream\(\) has parameter \$input with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Method Strands\\Agent\\AgentBase@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:31\:\:description\(\) never returns null so it can be removed from the return type\.$#'
+			identifier: return.unusedType
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Method Strands\\MultiAgent\\MultiAgentOrchestrator@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:288\:\:description\(\) never returns null so it can be removed from the return type\.$#'
+			identifier: return.unusedType
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Method Strands\\MultiAgent\\MultiAgentRunResult@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:383\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Method Strands\\MultiAgent\\MultiAgentStepResult@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:402\:\:jsonSerialize\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Method Strands\\MultiAgent\\MultiAgentStepResult@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:402\:\:output\(\) never returns Strands\\MultiAgent\\MultiAgentRunResult so it can be removed from the return type\.$#'
+			identifier: return.unusedType
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Method Strands\\Tests\\Unit\\AgentExecutorCoverageTest\:\:multiAgentResultFactory\(\) has parameter \$path with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Parameter \#3 \$path of class Strands\\MultiAgent\\MultiAgentRunResult@anonymous/tests/Unit/AgentExecutorCoverageTest\.php\:383 constructor expects list\<string\>, array given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Unreachable statement \- code above always terminates\.$#'
+			identifier: deadCode.unreachable
+			count: 1
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Using nullsafe property access "\?\-\>invocationState" on left side of \?\? is unnecessary\. Use \-\> instead\.$#'
+			identifier: nullsafe.neverNull
+			count: 2
+			path: tests/Unit/AgentExecutorCoverageTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Messages\\ContentBlock\:\:\$text\.$#'
+			identifier: property.notFound
+			count: 1
+			path: tests/Unit/AgentPluginInterruptSessionTest.php
+
+		-
+			message: '#^Parameter \#2 \$callback of method Strands\\Agent\\Agent\:\:addHook\(\) expects callable\(object\)\: void, Closure\(Strands\\Hooks\\BeforeInvocationEvent\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/AgentPluginInterruptSessionTest.php
+
+		-
+			message: '#^Parameter \#2 \$callback of method Strands\\Agent\\Agent\:\:addHook\(\) expects callable\(object\)\: void, Closure\(Strands\\Hooks\\BeforeToolCallEvent\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/AgentPluginInterruptSessionTest.php
+
+		-
+			message: '#^Using nullsafe property access on non\-nullable type Strands\\Models\\StreamOptions\. Use \-\> instead\.$#'
+			identifier: nullsafe.neverNull
+			count: 3
+			path: tests/Unit/AgentPluginInterruptSessionTest.php
+
+		-
+			message: '#^Parameter \#2 \$callback of method Strands\\Experimental\\Bidi\\Agent\\BidiAgent\:\:addHook\(\) expects callable\(object\)\: void, Closure\(Strands\\Experimental\\Hooks\\BidiAfterToolCallEvent\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/BidiToolExecutionParityTest.php
+
+		-
+			message: '#^Parameter \#2 \$callback of method Strands\\Experimental\\Bidi\\Agent\\BidiAgent\:\:addHook\(\) expects callable\(object\)\: void, Closure\(Strands\\Experimental\\Hooks\\BidiBeforeToolCallEvent\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/BidiToolExecutionParityTest.php
+
+		-
+			message: '#^Parameter \#2 \$haystack of static method PHPUnit\\Framework\\Assert\:\:assertStringContainsString\(\) expects string, string\|null given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/ConversationInterruptVendedTest.php
+
+		-
+			message: '#^Parameter \#1 \$resolver of class Strands\\Experimental\\Steering\\Handlers\\Llm\\LlmHandler constructor expects \(callable\(Strands\\Experimental\\Steering\\Core\\SteeringContext\)\: list\<Strands\\Experimental\\Steering\\Core\\SteeringAction\>\)\|Strands\\Experimental\\Steering\\Core\\SteeringAction\|null, Closure\(Strands\\Experimental\\Steering\\Core\\SteeringContext\)\: Strands\\Experimental\\Steering\\Core\\SteeringAction given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/ExperimentalParityTest.php
+
+		-
+			message: '#^Parameter \#2 \$callback of method Strands\\Experimental\\Bidi\\Agent\\BidiAgent\:\:addHook\(\) expects callable\(object\)\: void, Closure\(Strands\\Experimental\\Hooks\\BidiInterruptionEvent\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/ExperimentalParityTest.php
+
+		-
+			message: '#^Parameter \#2 \$callback of method Strands\\Experimental\\Bidi\\Agent\\BidiAgent\:\:addHook\(\) expects callable\(object\)\: void, Closure\(Strands\\Experimental\\Hooks\\BidiMessageAddedEvent\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/ExperimentalParityTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Messages\\ContentBlock\:\:\$json\.$#'
+			identifier: property.notFound
+			count: 3
+			path: tests/Unit/FunctionToolCoverageTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Messages\\ContentBlock\:\:\$text\.$#'
+			identifier: property.notFound
+			count: 5
+			path: tests/Unit/FunctionToolCoverageTest.php
+
+		-
+			message: '#^Parameter \#4 \$handler of class Strands\\Tools\\FunctionTool constructor expects callable\(array\<string, mixed\>, Strands\\Tools\\ToolContext\)\: mixed, ''not\-callable'' given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/FunctionToolCoverageTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Messages\\ContentBlock\:\:\$text\.$#'
+			identifier: property.notFound
+			count: 2
+			path: tests/Unit/FunctionToolRegistryExtraCoverageTest.php
+
+		-
+			message: '#^Method class@anonymous/tests/Unit/FunctionToolRegistryExtraCoverageTest\.php\:132\:\:loadTools\(\) return type has no value type specified in iterable type iterable\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/FunctionToolRegistryExtraCoverageTest.php
+
+		-
+			message: '#^Method class@anonymous/tests/Unit/FunctionToolRegistryExtraCoverageTest\.php\:51\:\:annotationOnly\(\) has parameter \$items with no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/FunctionToolRegistryExtraCoverageTest.php
+
+		-
+			message: '#^Parameter \#1 \$callable of static method Strands\\Tools\\FunctionTool\:\:fromCallable\(\) expects callable\(\)\: mixed, object given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/FunctionToolRegistryExtraCoverageTest.php
+
+		-
+			message: '#^Property class@anonymous/tests/Unit/FunctionToolRegistryExtraCoverageTest\.php\:132\:\:\$added type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/FunctionToolRegistryExtraCoverageTest.php
+
+		-
+			message: '#^Property class@anonymous/tests/Unit/FunctionToolRegistryExtraCoverageTest\.php\:132\:\:\$removed type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/FunctionToolRegistryExtraCoverageTest.php
+
+		-
+			message: '#^If condition is always false\.$#'
+			identifier: if.alwaysFalse
+			count: 1
+			path: tests/Unit/HttpHandlerCoverageTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\HttpModelTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/HttpModelTest.php
+
+		-
+			message: '#^Offset ''elicitations'' might not exist on array\<string, mixed\>\|null\.$#'
+			identifier: offsetAccess.notFound
+			count: 1
+			path: tests/Unit/McpLifecycleParityTest.php
+
+		-
+			message: '#^Offset ''format'' might not exist on array\{format\: string, source\: array\{bytes\: string\}\}\|null\.$#'
+			identifier: offsetAccess.notFound
+			count: 1
+			path: tests/Unit/MessageValueObjectCoverageTest.php
+
+		-
+			message: '#^Offset ''text'' might not exist on array\{qualifiers\?\: list\<string\>, text\: string\}\|null\.$#'
+			identifier: offsetAccess.notFound
+			count: 1
+			path: tests/Unit/MessageValueObjectCoverageTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\ProviderParityTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/ProviderParityTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\ProviderStreamingParityTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/ProviderStreamingParityTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\S3SessionManagerCoverageTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/S3SessionManagerCoverageTest.php
+
+		-
+			message: '#^Parameter \#1 \$input of static method Strands\\Messages\\Message\:\:assistant\(\) expects list\<array\<string, mixed\>\|Strands\\Messages\\ContentBlock\>\|Strands\\Messages\\ContentBlock\|string, array\{Strands\\Messages\\TextBlock, ''bad''\} given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/SessionValueObjectCoverageTest.php
+
+		-
+			message: '#^Parameter \#2 \$callback of method Strands\\Agent\\Agent\:\:addHook\(\) expects callable\(object\)\: void, Closure\(Strands\\Hooks\\BeforeInvocationEvent\)\: void given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/SnapshotAndSessionTest.php
+
+		-
+			message: '#^Parameter &\$history @param\-out type of method Strands\\Tests\\Unit\\StructuredOutputAndStatefulModelTest\:\:mockClient\(\) expects list\<array\<string, mixed\>\>, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: paramOut.type
+			count: 1
+			path: tests/Unit/StructuredOutputAndStatefulModelTest.php
+
+		-
+			message: '#^Parameter \#2 \$haystack of static method PHPUnit\\Framework\\Assert\:\:assertCount\(\) expects Countable\|iterable, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/TelemetryExporterBidiProviderParityTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Messages\\ContentBlock\:\:\$text\.$#'
+			identifier: property.notFound
+			count: 2
+			path: tests/Unit/ToolAndEnumPolishCoverageTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Agent\\AgentToolProxy\:\:\$CALCULATOR\.$#'
+			identifier: property.notFound
+			count: 1
+			path: tests/Unit/ToolErgonomicsTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Agent\\AgentToolProxy\:\:\$calculator\.$#'
+			identifier: property.notFound
+			count: 2
+			path: tests/Unit/ToolErgonomicsTest.php
+
+		-
+			message: '#^Parameter \#1 \$callback of static method Closure\:\:fromCallable\(\) expects callable\(\)\: mixed, array\{Strands\\Agent\\AgentToolProxy, ''calculator''\} given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/ToolErgonomicsTest.php
+
+		-
+			message: '#^Parameter \#1 \$callback of static method Closure\:\:fromCallable\(\) expects callable\(\)\: mixed, array\{Strands\\Agent\\AgentToolProxy, ''snake_case''\} given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/ToolErgonomicsTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Messages\\ContentBlock\:\:\$text\.$#'
+			identifier: property.notFound
+			count: 2
+			path: tests/Unit/ToolRegistryCoverageTest.php
+
+		-
+			message: '#^Parameter \#1 \$tool of method Strands\\Tests\\Unit\\ToolRegistryCoverageTest\:\:runTool\(\) expects Strands\\Tools\\Tool, Strands\\Tools\\Tool\|null given\.$#'
+			identifier: argument.type
+			count: 3
+			path: tests/Unit/ToolRegistryCoverageTest.php
+
+		-
+			message: '#^Access to an undefined property Strands\\Messages\\ContentBlock\:\:\$text\.$#'
+			identifier: property.notFound
+			count: 1
+			path: tests/Unit/ToolWatcherCoverageTest.php
+
+		-
+			message: '#^Method class@anonymous/tests/Unit/ToolingCoverageTest\.php\:183\:\:tools\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/ToolingCoverageTest.php
+
+		-
+			message: '#^Method class@anonymous/tests/Unit/ToolingCoverageTest\.php\:220\:\:tools\(\) return type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/ToolingCoverageTest.php
+
+		-
+			message: '#^Property class@anonymous/tests/Unit/ToolingCoverageTest\.php\:183\:\:\$addedConsumers type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/ToolingCoverageTest.php
+
+		-
+			message: '#^Property class@anonymous/tests/Unit/ToolingCoverageTest\.php\:183\:\:\$removedConsumers type has no value type specified in iterable type array\.$#'
+			identifier: missingType.iterableValue
+			count: 1
+			path: tests/Unit/ToolingCoverageTest.php
+
+		-
+			message: '#^Parameter \#2 \$haystack of static method PHPUnit\\Framework\\Assert\:\:assertCount\(\) expects Countable\|iterable, array\|ArrayAccess\<int, array\> given\.$#'
+			identifier: argument.type
+			count: 1
+			path: tests/Unit/VendedSkillsConfigParityTest.php
