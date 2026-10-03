@@ -5,7 +5,7 @@ Checkpoint created on 3 October 2026 at the user's request to stop and let anoth
 ## Resume here
 
 1. Read this file, `AGENTS.md`, and [docs/upstream-sync.md](docs/upstream-sync.md).
-2. Inspect `git status` and the commit log. The last implementation commit is `62d1575` (typed model router). The Bedrock Mantle commit is `28dee3a`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
+2. Inspect `git status` and the commit log. The last implementation commit is `e09e765` (citation stream aggregation). The typed model router commit is `62d1575`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
 3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes or active implementation agents at this checkpoint.
 4. Use the source audits and pending-work sections below to continue. All ready agent units were committed before stopping. Preserved drafts are **unapplied and unvalidated**; inspect and adapt them before use.
 5. Continue committing tested units. Push only when the entire catch-up and final audit are complete, as originally requested. A green suite does not establish upstream feature parity.
@@ -33,7 +33,7 @@ The existing upstream clone is `/private/tmp/strands-upstream-20261003`. It is a
 - Development dependencies were restored from the existing `composer.lock`. PHPUnit is **13.1.12**, rather than the previously installed 12.5. The lockfile was not changed.
 - `composer cs`: **passed**, 504 PHP files checked.
 - `composer analyse`: **passed**, no errors.
-- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `62d1575` the full suite passed with **473 tests / 2,544 assertions**.
+- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `e09e765` the full suite passed with **481 tests / 2,575 assertions**.
 - Each of the six final implementation commits also passed its focused PHPUnit tests immediately before committing. Focused counts: snapshots/lifecycle 13/53; injection 4/11; Anthropic 9/30; file/test memory stores 5/16; flush 7/24; Bedrock memory 4/21.
 - Validation logs, if still present: `/private/tmp/strands-cs.log`, `/private/tmp/strands-analyse.log`, `/private/tmp/strands-test.log`, and `/private/tmp/strands-checkpoint-*-tests.log`. The last documentation-only commit does not change the validated PHP tree.
 
@@ -95,7 +95,7 @@ The audit gap statements describe the state when written and can be stale; recon
 3. OpenAI-compatible document filenames, tool media, cache-point skipping, vLLM reasoning, SageMaker batched SSE lines, llama.cpp top-level samplers, trailing usage, and Mistral image/tool-name formatting are landed in `8bc33db`. The native Mistral HTTP client already existed.
 4. Bedrock Mantle and bedrock-runtime OpenAI routing, nested model prefixes, SigV4 bearer tokens, and the Mantle/vLLM overflow phrases are landed in `28dee3a`. `LlamaApiModel` remains and is marked deprecated. PHP resolves regions from config and environment variables, and allows an injected HTTP client.
 5. Typed ModelRouter, fallback, and classifier strategies are landed in `62d1575`. `ModelRouter` extends `Model`. An invocation id keeps the selected model through a tool cycle. Events already yielded by a failed candidate remain in the stream. A nested router contributes one candidate and does not fail over internally. The classifier timeout is checked after its synchronous call.
-6. Inspect citation stream aggregation. `CitationsBlock` exists, but the generic aggregator currently handles text/tool/reasoning and still lacks the new citation behavior.
+6. Citation stream aggregation is landed in `e09e765`. Bedrock, Anthropic, and OpenAI Responses emit citation deltas, and the aggregator builds a `CitationsBlock` whose generated text remains available from `Message::text()`.
 
 ### Agent, conversation and context framework
 
