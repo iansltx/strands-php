@@ -19,6 +19,7 @@ final class BeforeModelCallEvent extends HookEvent
         public ?Model $model = null,
         public ?int $projectedInputTokens = null,
         public bool|string $cancel = false,
+        public int $dynamicTrailingBlocks = 0,
     ) {
     }
 }

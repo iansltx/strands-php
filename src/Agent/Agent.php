@@ -49,6 +49,8 @@ use Strands\Models\StructuredOutputValidationResult;
 use Strands\Plugins\PluginRegistry;
 use Strands\Support\Json;
 use Strands\Session\IdentifiedSessionManager;
+use Strands\Session\LifecycleSessionManager;
+use Strands\Types\SnapshotException;
 use Strands\Storage\Storage;
 use Strands\Storage\InMemoryStorage;
 use Strands\Telemetry\EventLoopMetrics;
@@ -135,6 +137,10 @@ final class Agent implements AgentBase
         $this->toolExecutor = $config->toolExecutor ?? new SequentialToolExecutor();
         $this->interruptState = new InterruptState();
 
+        if ($config->sessionManager instanceof LifecycleSessionManager) {
+            $config->sessionManager->initializeSession($this, $config->autoLoadSession, $config->autoSaveSession);
+            $this->hooks->addProvider($config->sessionManager);
+        }
         $this->pluginRegistry->initialize($this);
         $initializedInterrupts = $this->hooks->dispatch(
             new AgentInitializedEvent($this),
@@ -622,25 +628,40 @@ final class Agent implements AgentBase
 
     public function loadSnapshot(Snapshot $snapshot): void
     {
-        if ($snapshot->conversationManagerClass !== $this->conversationManager::class) {
-            throw new ConfigurationException(
-                sprintf(
+        $snapshot->validate();
+        if ($snapshot->scope !== Snapshot::SCOPE_AGENT) {
+            throw new SnapshotException('An agent can only restore an agent-scoped snapshot.');
+        }
+        $fields = $snapshot->fields();
+        if (in_array(Snapshot::FIELD_CONVERSATION_MANAGER_STATE, $fields, true)) {
+            if (
+                $snapshot->conversationManagerClass !== '' &&
+                $snapshot->conversationManagerClass !== $this->conversationManager::class
+            ) {
+                throw new ConfigurationException(sprintf(
                     'Cannot load snapshot for conversation manager %s into %s.',
                     $snapshot->conversationManagerClass,
                     $this->conversationManager::class,
-                ),
-            );
+                ));
+            }
+            $this->conversationManager->importState($snapshot->conversationManagerState);
         }
-
-        $this->messages = array_map($this->withMessageId(...), $snapshot->messages);
-        $this->appState->replace($snapshot->appState);
-        $this->modelState->replace($snapshot->modelState);
-        $this->systemPrompt = $snapshot->systemPrompt;
-        $this->conversationManager->importState(
-            $snapshot->conversationManagerState,
-        );
-        $this->interruptState = InterruptState::fromArray($snapshot->interruptState);
-        $this->pendingInvocation = null;
+        if (in_array(Snapshot::FIELD_MESSAGES, $fields, true)) {
+            $this->messages = array_map($this->withMessageId(...), $snapshot->messages);
+        }
+        if (in_array(Snapshot::FIELD_STATE, $fields, true)) {
+            $this->appState->replace($snapshot->appState);
+        }
+        if (in_array(Snapshot::FIELD_MODEL_STATE, $fields, true)) {
+            $this->modelState->replace($snapshot->modelState);
+        }
+        if (in_array(Snapshot::FIELD_SYSTEM_PROMPT, $fields, true)) {
+            $this->systemPrompt = $snapshot->systemPrompt;
+        }
+        if (in_array(Snapshot::FIELD_INTERRUPT_STATE, $fields, true)) {
+            $this->interruptState = InterruptState::fromArray($snapshot->interruptState);
+            $this->pendingInvocation = null;
+        }
     }
 
     public function saveSession(?string $snapshotId = null): string
@@ -980,6 +1001,22 @@ final class Agent implements AgentBase
                     ),
                 );
                 $interrupts = $this->hooks->dispatch($beforeModelCall);
+                $dynamicTrailingBlocks = max(
+                    $beforeModelCall->dynamicTrailingBlocks,
+                    $this->dynamicTrailingBlockCount($messagesForModel, $beforeModelCall->messages),
+                );
+                if ($dynamicTrailingBlocks > 0) {
+                    $streamOptions = new StreamOptions(
+                        systemPrompt: $streamOptions->systemPrompt,
+                        toolSpecs: $streamOptions->toolSpecs,
+                        toolChoice: $streamOptions->toolChoice,
+                        modelState: $streamOptions->modelState,
+                        structuredOutput: $streamOptions->structuredOutput,
+                        sessionId: $streamOptions->sessionId,
+                        dynamicTrailingBlocks: $dynamicTrailingBlocks,
+                        cancellationSignal: $streamOptions->cancellationSignal,
+                    );
+                }
                 if ($interrupts !== []) {
                     $this->registerInterrupts(
                         $interrupts,
@@ -1140,6 +1177,9 @@ final class Agent implements AgentBase
                     $originalMessage->trackingId,
                 );
                 $this->messages = array_map($this->withMessageId(...), array_values($messages));
+                if ($this->config->sessionManager instanceof LifecycleSessionManager) {
+                    $this->config->sessionManager->onRedaction($this, $this->messages[count($this->messages) - 1]);
+                }
                 $this->autoSyncSession();
             }
 
@@ -1638,6 +1678,31 @@ final class Agent implements AgentBase
         return new AgentEvent('messageAdded', $message->toArray());
     }
 
+    /**
+     * @param list<Message> $original
+     * @param list<Message> $prepared
+     */
+    private function dynamicTrailingBlockCount(array $original, array $prepared): int
+    {
+        for ($index = count($original) - 1; $index >= 0; $index--) {
+            $message = $original[$index];
+            if ($message->role !== Role::User) {
+                continue;
+            }
+            $updated = $prepared[$index] ?? null;
+            if (
+                $updated === null || $updated->role !== Role::User ||
+                array_slice($updated->content, 0, count($message->content)) !== $message->content
+            ) {
+                return 0;
+            }
+
+            return max(0, count($updated->content) - count($message->content));
+        }
+
+        return 0;
+    }
+
     private function withMessageId(Message $message): Message
     {
         if ($message->trackingId !== null) {
@@ -1858,7 +1923,10 @@ final class Agent implements AgentBase
 
     private function autoRestoreSession(): void
     {
-        if (!$this->config->autoLoadSession || $this->config->sessionManager === null) {
+        if (
+            !$this->config->autoLoadSession || $this->config->sessionManager === null ||
+            $this->config->sessionManager instanceof LifecycleSessionManager
+        ) {
             return;
         }
 
@@ -1870,7 +1938,10 @@ final class Agent implements AgentBase
 
     private function autoSyncSession(): void
     {
-        if (!$this->config->autoSaveSession || $this->config->sessionManager === null) {
+        if (
+            !$this->config->autoSaveSession || $this->config->sessionManager === null ||
+            $this->config->sessionManager instanceof LifecycleSessionManager
+        ) {
             return;
         }
 
