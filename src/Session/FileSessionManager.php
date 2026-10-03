@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Session;
 
 use Strands\Agent\Snapshot;
+use Strands\Support\Identifier;
 use Strands\Support\Json;
 
 final readonly class FileSessionManager implements
@@ -13,13 +14,23 @@ final readonly class FileSessionManager implements
 {
     private RepositorySessionManager $manager;
 
+    private string $baseDirectory;
+
     public function __construct(
-        private string $baseDirectory,
+        string $baseDirectory,
         ?callable $snapshotIdGenerator = null,
     ) {
+        if (is_link($baseDirectory)) {
+            throw new \RuntimeException(
+                sprintf(
+                    'Session directory "%s" must not be a symlink.',
+                    $baseDirectory,
+                ),
+            );
+        }
         if (
             !is_dir($baseDirectory) &&
-            !mkdir($baseDirectory, 0777, true) &&
+            !mkdir($baseDirectory, 0700, true) &&
             !is_dir($baseDirectory)
         ) {
             throw new \RuntimeException(
@@ -29,6 +40,17 @@ final readonly class FileSessionManager implements
                 ),
             );
         }
+
+        $canonical = realpath($baseDirectory);
+        if ($canonical === false) {
+            throw new \RuntimeException(
+                sprintf(
+                    'Unable to resolve session directory "%s".',
+                    $baseDirectory,
+                ),
+            );
+        }
+        $this->baseDirectory = $canonical;
 
         $this->manager = new RepositorySessionManager(
             $this,
@@ -68,6 +90,7 @@ final readonly class FileSessionManager implements
     public function createSession(Session $session): Session
     {
         $directory = $this->storedSessionDirectory($session->sessionId);
+        $this->containedPath($directory . "/session.json");
         if (is_dir($directory)) {
             throw new \RuntimeException(
                 sprintf('Session "%s" already exists.', $session->sessionId),
@@ -237,6 +260,7 @@ final readonly class FileSessionManager implements
 
         $directory =
             $this->storedAgentDirectory($sessionId, $agentId) . "/messages";
+        $this->containedPath($directory);
         if (!is_dir($directory)) {
             return [];
         }
@@ -350,18 +374,9 @@ final readonly class FileSessionManager implements
         string $snapshotId,
         Snapshot $snapshot,
     ): void {
-        $directory = $this->sessionDirectory($sessionId);
-        if (
-            !is_dir($directory) &&
-            !mkdir($directory, 0777, true) &&
-            !is_dir($directory)
-        ) {
-            throw new \RuntimeException(
-                sprintf('Unable to create session directory "%s".', $directory),
-            );
-        }
-
-        $path = $directory . "/" . $snapshotId . ".json";
+        $path = $this->snapshotPath($sessionId, $snapshotId);
+        $this->containedPath($path);
+        $this->ensureDirectory(dirname($path));
         $json = Json::encode($snapshot->toArray());
         $temporaryPath = $path . ".tmp-" . bin2hex(random_bytes(4));
         if (file_put_contents($temporaryPath, $json, LOCK_EX) === false) {
@@ -391,8 +406,8 @@ final readonly class FileSessionManager implements
         string $sessionId,
         string $snapshotId,
     ): ?Snapshot {
-        $path =
-            $this->sessionDirectory($sessionId) . "/" . $snapshotId . ".json";
+        $path = $this->snapshotPath($sessionId, $snapshotId);
+        $this->containedPath($path);
         if (!is_file($path)) {
             return null;
         }
@@ -415,6 +430,7 @@ final readonly class FileSessionManager implements
     public function listSnapshotIds(string $sessionId): array
     {
         $directory = $this->sessionDirectory($sessionId);
+        $this->containedPath($directory);
         if (!is_dir($directory)) {
             return [];
         }
@@ -478,6 +494,7 @@ final readonly class FileSessionManager implements
 
         $directory =
             $this->scopedSnapshotDirectory($location) . "/immutable_history";
+        $this->containedPath($directory);
         if (!is_dir($directory)) {
             return [];
         }
@@ -540,6 +557,7 @@ final readonly class FileSessionManager implements
         ];
 
         foreach (array_unique($directories) as $directory) {
+            $this->containedPath($directory);
             if (!is_dir($directory)) {
                 continue;
             }
@@ -563,6 +581,7 @@ final readonly class FileSessionManager implements
         array $data,
         string $errorMessage,
     ): void {
+        $this->containedPath($path);
         $this->ensureDirectory(dirname($path));
         $json = Json::encode($data);
         $temporaryPath = $path . ".tmp-" . bin2hex(random_bytes(4));
@@ -580,6 +599,7 @@ final readonly class FileSessionManager implements
     /** @return array<string, mixed> */
     private function readJsonFile(string $path): array
     {
+        $this->containedPath($path);
         $contents = file_get_contents($path);
         if ($contents === false) {
             throw new \RuntimeException(
@@ -592,9 +612,10 @@ final readonly class FileSessionManager implements
 
     private function ensureDirectory(string $directory): void
     {
+        $this->containedPath($directory);
         if (
             !is_dir($directory) &&
-            !mkdir($directory, 0777, true) &&
+            !mkdir($directory, 0700, true) &&
             !is_dir($directory)
         ) {
             throw new \RuntimeException(
@@ -611,6 +632,16 @@ final readonly class FileSessionManager implements
             }
 
             $path = $directory . "/" . $entry;
+            if (is_link($path)) {
+                if (!unlink($path)) {
+                    throw new \RuntimeException(
+                        sprintf('Unable to delete symlink "%s".', $path),
+                    );
+                }
+
+                continue;
+            }
+
             if (is_dir($path)) {
                 $this->deleteDirectoryContents($path);
                 if (!rmdir($path)) {
@@ -630,27 +661,88 @@ final readonly class FileSessionManager implements
         }
     }
 
+    private function containedPath(string $path): void
+    {
+        $this->assertBaseDirectory();
+        $root = $this->baseDirectory;
+        if ($path !== $root && !str_starts_with($path, $root . "/")) {
+            throw new \RuntimeException(
+                sprintf(
+                    'Session path "%s" must stay inside "%s".',
+                    $path,
+                    $root,
+                ),
+            );
+        }
+
+        $resolved = $root;
+        foreach (
+            explode("/", substr($path, strlen($root) + 1)) as $component
+        ) {
+            if ($component === "" || $component === ".") {
+                continue;
+            }
+
+            if ($component === "..") {
+                throw new \RuntimeException(
+                    sprintf(
+                        'Session path "%s" must not traverse outside "%s".',
+                        $path,
+                        $root,
+                    ),
+                );
+            }
+
+            $resolved .= "/" . $component;
+            clearstatcache(true, $resolved);
+            if (is_link($resolved)) {
+                throw new \RuntimeException(
+                    sprintf(
+                        "Refusing to follow symlink at \"%s\". This may indicate a symlink attack or session tampering.",
+                        $resolved,
+                    ),
+                );
+            }
+        }
+    }
+
+    private function assertBaseDirectory(): void
+    {
+        clearstatcache(true, $this->baseDirectory);
+        if (is_link($this->baseDirectory)) {
+            throw new \RuntimeException(
+                sprintf(
+                    "Session directory \"%s\" must not be replaced by a symlink.",
+                    $this->baseDirectory,
+                ),
+            );
+        }
+    }
+
     private function sessionDirectory(string $sessionId): string
     {
-        return rtrim($this->baseDirectory, "/") .
+        return
+            $this->baseDirectory .
             "/" .
-            rawurlencode($sessionId);
+            rawurlencode(Identifier::validate($sessionId));
     }
 
     private function storedSessionDirectory(string $sessionId): string
     {
-        return rtrim($this->baseDirectory, "/") .
+        return
+            $this->baseDirectory .
             "/session_" .
-            rawurlencode($sessionId);
+            rawurlencode(Identifier::validate($sessionId));
     }
 
     private function storedAgentDirectory(
         string $sessionId,
         string $agentId,
     ): string {
-        return $this->storedSessionDirectory($sessionId) .
+        return
+            $this->storedSessionDirectory($sessionId) .
             "/agents/agent_" .
-            rawurlencode($agentId);
+            rawurlencode(Identifier::validate($agentId));
     }
 
     private function storedMessagePath(
@@ -664,7 +756,8 @@ final readonly class FileSessionManager implements
             );
         }
 
-        return $this->storedAgentDirectory($sessionId, $agentId) .
+        return
+            $this->storedAgentDirectory($sessionId, $agentId) .
             "/messages/message_" .
             $messageId .
             ".json";
@@ -674,18 +767,31 @@ final readonly class FileSessionManager implements
         string $sessionId,
         string $multiAgentId,
     ): string {
-        return $this->storedSessionDirectory($sessionId) .
+        return
+            $this->storedSessionDirectory($sessionId) .
             "/multi_agents/multi_agent_" .
-            rawurlencode($multiAgentId);
+            rawurlencode(Identifier::validate($multiAgentId));
+    }
+
+    private function snapshotPath(
+        string $sessionId,
+        string $snapshotId,
+    ): string {
+        return
+            $this->sessionDirectory($sessionId) .
+            "/" .
+            Identifier::validate($snapshotId) .
+            ".json";
     }
 
     private function scopedSnapshotDirectory(SnapshotLocation $location): string
     {
-        return $this->sessionDirectory($location->sessionId) .
+        return
+            $this->sessionDirectory($location->sessionId) .
             "/scopes/" .
             rawurlencode($location->scope->value) .
             "/" .
-            rawurlencode($location->scopeId) .
+            rawurlencode(Identifier::validate($location->scopeId)) .
             "/snapshots";
     }
 
@@ -700,9 +806,10 @@ final readonly class FileSessionManager implements
         SnapshotLocation $location,
         string $snapshotId,
     ): string {
-        return $this->scopedSnapshotDirectory($location) .
+        return
+            $this->scopedSnapshotDirectory($location) .
             "/immutable_history/snapshot_" .
-            rawurlencode($snapshotId) .
+            rawurlencode(Identifier::validate($snapshotId)) .
             ".json";
     }
 
