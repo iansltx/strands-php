@@ -7,22 +7,44 @@ namespace Strands\Models;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
+use Strands\Messages\AudioBlock;
+use Strands\Messages\CachePointBlock;
+use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\DocumentBlock;
+use Strands\Messages\GuardContentBlock;
+use Strands\Messages\ImageBlock;
+use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\Role;
+use Strands\Messages\S3Location;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Messages\VideoBlock;
 use Strands\Support\Json;
+use Strands\Support\Media;
 
 final class BedrockModel extends Model
 {
+    /** @var array<string, string> */
+    private const VIDEO_FORMAT_ALIASES = [
+        "3gp" => "three_gp",
+        "3g2" => "three_gp",
+        "3gpp" => "three_gp",
+    ];
+
+    /** Bedrock GuardrailConverseImageFormat values. PHP has no service model to read them from. */
+    private const GUARDRAIL_IMAGE_FORMATS = ["png", "jpeg"];
+
     private ClientInterface $client;
     private string $region;
     private string $accessKeyId;
     private string $secretAccessKey;
     private ?string $sessionToken;
+    private ?string $apiKey;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -33,6 +55,7 @@ final class BedrockModel extends Model
         ?string $sessionToken = null,
         ?ClientInterface $client = null,
         array $additionalConfig = [],
+        ?string $apiKey = null,
     ) {
         parent::__construct(
             [
@@ -42,11 +65,18 @@ final class BedrockModel extends Model
                     ($additionalConfig["use_native_token_count"] ?? true),
             ] + $additionalConfig,
         );
-        $this->region =
+        $this->region = $this->validateRegion(
             $region ?:
             (getenv("AWS_REGION") !== false
                 ? (string) getenv("AWS_REGION")
-                : "us-east-1");
+                : "us-east-1"),
+        );
+        if ($apiKey === null) {
+            $apiKey = getenv("AWS_BEARER_TOKEN_BEDROCK") !== false
+                ? (string) getenv("AWS_BEARER_TOKEN_BEDROCK")
+                : null;
+        }
+        $this->apiKey = $apiKey === "" ? null : $apiKey;
         $this->accessKeyId =
             $accessKeyId ?:
             (getenv("AWS_ACCESS_KEY_ID") !== false
@@ -62,7 +92,10 @@ final class BedrockModel extends Model
             (getenv("AWS_SESSION_TOKEN") !== false
                 ? (string) getenv("AWS_SESSION_TOKEN")
                 : null);
-        if ($this->accessKeyId === "" || $this->secretAccessKey === "") {
+        if (
+            $this->apiKey === null &&
+            ($this->accessKeyId === "" || $this->secretAccessKey === "")
+        ) {
             throw new ConfigurationException(
                 "AWS credentials must be provided or set in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
             );
@@ -95,7 +128,7 @@ final class BedrockModel extends Model
         try {
             $body = Json::encode([
                 "input" => [
-                    "converse" => $this->bedrockRequest($messages, $options),
+                    "converse" => $this->formatRequest($messages, $options),
                 ],
             ]);
             $path =
@@ -127,7 +160,7 @@ final class BedrockModel extends Model
             "/model/" .
             rawurlencode((string) $this->modelId()) .
             ($this->streamingEnabled() ? "/converse-stream" : "/converse");
-        $payload = Json::encode($this->bedrockRequest($messages, $options));
+        $payload = Json::encode($this->formatRequest($messages, $options));
         $requestOptions = [
             "headers" => $this->signedHeaders("POST", $path, $payload),
             "body" => $payload,
@@ -169,12 +202,14 @@ final class BedrockModel extends Model
     }
 
     /**
+     * Build the Bedrock Converse JSON body for these messages.
+     *
      * @param list<Message> $messages
      * @return array<string, mixed>
      */
-    private function bedrockRequest(
+    public function formatRequest(
         array $messages,
-        ?StreamOptions $options,
+        ?StreamOptions $options = null,
     ): array {
         $options ??= new StreamOptions();
         $body = [
@@ -452,39 +487,23 @@ final class BedrockModel extends Model
     private function formatMessages(array $messages, int $dynamicTrailingBlocks = 0): array
     {
         $formatted = [];
-        foreach ($messages as $message) {
+        $lastUserTextIndex = $this->guardrailLatestMessage()
+            ? $this->findLastUserTextMessageIndex($messages)
+            : null;
+        foreach ($messages as $index => $message) {
             $content = [];
             foreach ($message->content as $block) {
-                if ($block instanceof ToolResultBlock) {
-                    $content[] = [
-                        "toolResult" => Json::omitNull([
-                            "toolUseId" => $block->toolUseId,
-                            "status" => $block->status,
-                            "content" => [
-                                [
-                                    "text" => $this->stringifyBlocks(
-                                        $block->content,
-                                    ),
-                                ],
-                            ],
-                        ]),
-                    ];
-                } elseif ($block instanceof ToolUseBlock) {
-                    $content[] = [
-                        "toolUse" => [
-                            "toolUseId" => $block->toolUseId,
-                            "name" => $block->name,
-                            "input" => $block->input,
-                        ],
-                    ];
-                } elseif ($block instanceof TextBlock) {
-                    $content[] = ["text" => $block->text];
-                } else {
-                    $serialized = $block->toArray();
-                    $content[] = $this->isBedrockContentBlock($serialized)
-                        ? $serialized
-                        : ["text" => Json::encode($serialized)];
+                $formattedBlock = $this->formatBedrockBlock($block);
+                if ($formattedBlock === null) {
+                    continue;
                 }
+                if ($index === $lastUserTextIndex) {
+                    $formattedBlock = $this->wrapGuardContent($formattedBlock);
+                }
+                $content[] = $formattedBlock;
+            }
+            if ($content === []) {
+                continue;
             }
             $formatted[] = [
                 "role" => $message->role->value,
@@ -495,6 +514,289 @@ final class BedrockModel extends Model
         $this->injectMessageCachePoint($formatted, $dynamicTrailingBlocks);
 
         return $formatted;
+    }
+
+    /**
+     * @param list<Message> $messages
+     */
+    private function findLastUserTextMessageIndex(array $messages): ?int
+    {
+        for ($index = count($messages) - 1; $index >= 0; --$index) {
+            $message = $messages[$index];
+            if ($message->role !== Role::User) {
+                continue;
+            }
+            foreach ($message->content as $block) {
+                if ($block instanceof TextBlock || $block instanceof ImageBlock) {
+                    return $index;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /** @param array<string, mixed> $block
+     * @return array<string, mixed>
+     */
+    private function wrapGuardContent(array $block): array
+    {
+        if (is_string($block["text"] ?? null)) {
+            return ["guardContent" => ["text" => ["text" => $block["text"]]]];
+        }
+        if (is_array($block["image"] ?? null)) {
+            $format = $block["image"]["format"] ?? "";
+            if (is_string($format) && in_array($format, self::GUARDRAIL_IMAGE_FORMATS, true)) {
+                return ["guardContent" => ["image" => $block["image"]]];
+            }
+        }
+
+        return $block;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function formatBedrockBlock(ContentBlock $block, bool $toolResult = false): ?array
+    {
+        if ($block instanceof TextBlock) {
+            return ["text" => $block->text];
+        }
+        if ($block instanceof JsonBlock) {
+            if ($toolResult && !$this->shouldConvertJsonToText()) {
+                return ["json" => $block->json];
+            }
+
+            return ["text" => Json::encode($block->json)];
+        }
+        if ($block instanceof ToolUseBlock) {
+            $input = $block->input;
+            if (!is_array($input) || array_is_list($input)) {
+                $input = new \stdClass();
+            }
+
+            return [
+                "toolUse" => [
+                    "toolUseId" => $block->toolUseId,
+                    "name" => $block->name,
+                    "input" => $input,
+                ],
+            ];
+        }
+        if ($block instanceof ToolResultBlock) {
+            $content = [];
+            foreach ($block->content as $item) {
+                $part = $this->formatBedrockBlock($item, true);
+                if ($part !== null) {
+                    $content[] = $part;
+                }
+            }
+            $result = [
+                "toolUseId" => $block->toolUseId,
+                "content" => $content === [] ? [["text" => ""]] : $content,
+            ];
+            if ($this->shouldIncludeToolResultStatus()) {
+                $result["status"] = $block->status;
+            }
+
+            return ["toolResult" => $result];
+        }
+        if ($block instanceof ReasoningBlock) {
+            if (str_contains(strtolower($this->modelId() ?? ""), "deepseek")) {
+                return null;
+            }
+            $reasoning = [];
+            if ($block->text !== null || ($block->signature !== null && $block->signature !== "")) {
+                $reasoningText = [];
+                if ($block->text !== null) {
+                    $reasoningText["text"] = $block->text;
+                }
+                if ($block->signature !== null && $block->signature !== "") {
+                    $reasoningText["signature"] = $block->signature;
+                }
+                if ($reasoningText !== []) {
+                    $reasoning["reasoningText"] = $reasoningText;
+                }
+            }
+            if ($block->redactedContent !== null) {
+                $reasoning["redactedContent"] = $block->redactedContent;
+            }
+
+            return ["reasoningContent" => $reasoning];
+        }
+        if ($block instanceof AudioBlock || $block instanceof ImageBlock || $block instanceof VideoBlock) {
+            return $this->formatMediaBlock($block);
+        }
+        if ($block instanceof DocumentBlock) {
+            return $this->formatDocumentBlock($block);
+        }
+        if ($block instanceof GuardContentBlock) {
+            return $this->formatGuardContentBlock($block);
+        }
+        if ($block instanceof CachePointBlock || $block instanceof CitationsBlock) {
+            $serialized = $block->toArray();
+
+            return $this->isBedrockContentBlock($serialized) ? $serialized : null;
+        }
+
+        $serialized = $block->toArray();
+
+        return $this->isBedrockContentBlock($serialized)
+            ? $serialized
+            : ["text" => Json::encode($serialized)];
+    }
+
+    private function shouldIncludeToolResultStatus(): bool
+    {
+        $include = $this->configValue(
+            "includeToolResultStatus",
+            "include_tool_result_status",
+            "auto",
+        );
+        if ($include === true) {
+            return true;
+        }
+        if ($include === false) {
+            return false;
+        }
+
+        return str_contains($this->modelId() ?? "", "anthropic.claude");
+    }
+
+    private function shouldConvertJsonToText(): bool
+    {
+        return str_contains($this->modelId() ?? "", "amazon.nova");
+    }
+
+    private function guardrailLatestMessage(): bool
+    {
+        $guardrail = $this->guardrailConfig();
+        if ($guardrail instanceof GuardrailConfig) {
+            return $guardrail->latestMessageOnly;
+        }
+
+        return (bool) $this->configValue(
+            "guardrailLatestMessage",
+            "guardrail_latest_message",
+            false,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $source
+     * @return array<string, mixed>|null
+     */
+    private function formatBinarySource(array $source): ?array
+    {
+        if (isset($source["location"])) {
+            $location = $source["location"];
+            if ($location instanceof S3Location) {
+                $location = $location->toArray();
+            }
+            if (!is_array($location) || ($location["type"] ?? null) !== "s3") {
+                return null;
+            }
+            $uri = $location["uri"] ?? null;
+            if (!is_string($uri) || !str_starts_with($uri, "s3://")) {
+                return null;
+            }
+
+            return [
+                "s3Location" => Json::omitNull([
+                    "uri" => $uri,
+                    "bucketOwner" => isset($location["bucketOwner"])
+                        ? (string) $location["bucketOwner"]
+                        : null,
+                ]),
+            ];
+        }
+        if (isset($source["bytes"]) && is_string($source["bytes"])) {
+            return ["bytes" => Media::encodeBase64($source["bytes"])];
+        }
+
+        return null;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function formatMediaBlock(AudioBlock|ImageBlock|VideoBlock $block): ?array
+    {
+        $source = $this->formatBinarySource($block->source);
+        if ($source === null) {
+            return null;
+        }
+        $format = $block->format;
+        $kind = "image";
+        if ($block instanceof AudioBlock) {
+            $kind = "audio";
+        } elseif ($block instanceof VideoBlock) {
+            $kind = "video";
+            $format = self::VIDEO_FORMAT_ALIASES[$format] ?? $format;
+        }
+
+        return [$kind => ["format" => $format, "source" => $source]];
+    }
+
+    /** @return array<string, mixed>|null */
+    private function formatDocumentBlock(DocumentBlock $block): ?array
+    {
+        $source = $block->source;
+        if (isset($source["bytes"]) || isset($source["location"])) {
+            $formattedSource = $this->formatBinarySource($source);
+            if ($formattedSource === null) {
+                return null;
+            }
+        } elseif (isset($source["text"]) || isset($source["content"])) {
+            $formattedSource = [];
+            if (isset($source["text"])) {
+                $formattedSource["text"] = $source["text"];
+            }
+            if (isset($source["content"])) {
+                $formattedSource["content"] = $source["content"];
+            }
+        } else {
+            return null;
+        }
+
+        $document = [
+            "name" => $block->name,
+            "format" => $block->format,
+            "source" => $formattedSource,
+        ];
+        if ($block->citations !== null) {
+            $document["citations"] = ["enabled" => (bool) ($block->citations["enabled"] ?? false)];
+        }
+        if ($block->context !== null) {
+            $document["context"] = $block->context;
+        }
+
+        return ["document" => $document];
+    }
+
+    /** @return array<string, mixed>|null */
+    private function formatGuardContentBlock(GuardContentBlock $block): ?array
+    {
+        if ($block->text !== null) {
+            $text = ["text" => $block->text["text"]];
+            if (isset($block->text["qualifiers"])) {
+                $text["qualifiers"] = $block->text["qualifiers"];
+            }
+
+            return ["guardContent" => ["text" => $text]];
+        }
+        if ($block->image === null) {
+            return null;
+        }
+        $source = $this->formatBinarySource($block->image["source"]);
+        if ($source === null) {
+            return null;
+        }
+
+        return [
+            "guardContent" => [
+                "image" => [
+                    "format" => $block->image["format"],
+                    "source" => $source,
+                ],
+            ],
+        ];
     }
 
     /** @param list<array<string, mixed>> $messages */
@@ -571,18 +873,12 @@ final class BedrockModel extends Model
         $messages[$lastUserIndex]["content"] = $cleaned;
     }
 
-    private function blockText(ContentBlock $block): string
-    {
-        return $block instanceof TextBlock
-            ? $block->text
-            : Json::encode($block->toArray());
-    }
-
     /** @param array<string, mixed> $block */
     private function isBedrockContentBlock(array $block): bool
     {
         foreach (
             [
+                "audio",
                 "cachePoint",
                 "citationsContent",
                 "document",
@@ -598,17 +894,6 @@ final class BedrockModel extends Model
         }
 
         return false;
-    }
-
-    /** @param list<ContentBlock> $blocks */
-    private function stringifyBlocks(array $blocks): string
-    {
-        $text = "";
-        foreach ($blocks as $block) {
-            $text .= $this->blockText($block);
-        }
-
-        return $text;
     }
 
     /**
@@ -639,6 +924,9 @@ final class BedrockModel extends Model
                     "text" => (string) $block["text"],
                 ]);
                 yield new ModelContentBlockStopEvent();
+            }
+            if (is_array($block["reasoningContent"] ?? null)) {
+                yield from $this->emitReasoningContent($block["reasoningContent"]);
             }
             if (is_array($block["toolUse"] ?? null)) {
                 $toolUse = true;
@@ -674,6 +962,63 @@ final class BedrockModel extends Model
                 $data["trace"] ?? null,
             );
         }
+
+        $trace = is_array($data["trace"] ?? null) ? $data["trace"] : null;
+        $guardrail = is_array($trace["guardrail"] ?? null) ? $trace["guardrail"] : null;
+        $redaction = $this->guardrailRedactionEvent(
+            $guardrail,
+            (string) ($data["stopReason"] ?? ""),
+        );
+        if ($redaction !== null) {
+            yield $redaction;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $reasoning
+     * @return iterable<ModelStreamEvent>
+     */
+    private function emitReasoningContent(array $reasoning): iterable
+    {
+        $deltas = [];
+        $reasoningText = is_array($reasoning["reasoningText"] ?? null)
+            ? $reasoning["reasoningText"]
+            : null;
+        if ($reasoningText !== null) {
+            if (array_key_exists("text", $reasoningText)) {
+                $deltas[] = [
+                    "type" => "reasoningContentDelta",
+                    "text" => (string) $reasoningText["text"],
+                ];
+            }
+            if (
+                isset($reasoningText["signature"]) &&
+                $reasoningText["signature"] !== ""
+            ) {
+                $deltas[] = [
+                    "type" => "reasoningContentDelta",
+                    "signature" => (string) $reasoningText["signature"],
+                ];
+            }
+        }
+        if (
+            array_key_exists("redactedContent", $reasoning) &&
+            $reasoning["redactedContent"] !== null
+        ) {
+            $deltas[] = [
+                "type" => "reasoningContentDelta",
+                "redactedContent" => (string) $reasoning["redactedContent"],
+            ];
+        }
+        if ($deltas === []) {
+            return;
+        }
+
+        yield new ModelContentBlockStartEvent();
+        foreach ($deltas as $delta) {
+            yield new ModelContentBlockDeltaEvent($delta);
+        }
+        yield new ModelContentBlockStopEvent();
     }
 
     /**
@@ -688,6 +1033,9 @@ final class BedrockModel extends Model
         $messageStopped = false;
         $toolUse = false;
         $stopReason = StopReason::EndTurn;
+        $rawStopReason = null;
+        $sawGuardrailTrace = false;
+        $redactionEmitted = false;
         $additionalResponseFields = null;
 
         foreach ($encodedEvents as $encodedEvent) {
@@ -744,13 +1092,25 @@ final class BedrockModel extends Model
                     ]);
                 }
                 if (is_array($delta["reasoningContent"] ?? null)) {
-                    yield new ModelContentBlockDeltaEvent([
-                        "type" => "reasoningContentDelta",
-                        "text" =>
-                            (string) ($delta["reasoningContent"]["text"] ?? ""),
-                        "signature" =>
-                            $delta["reasoningContent"]["signature"] ?? null,
-                    ]);
+                    $reasoning = $delta["reasoningContent"];
+                    $payload = ["type" => "reasoningContentDelta"];
+                    if (array_key_exists("text", $reasoning)) {
+                        $payload["text"] = (string) $reasoning["text"];
+                    }
+                    if (
+                        isset($reasoning["signature"]) &&
+                        $reasoning["signature"] !== ""
+                    ) {
+                        $payload["signature"] = (string) $reasoning["signature"];
+                    }
+                    if (
+                        array_key_exists("redactedContent", $reasoning) &&
+                        $reasoning["redactedContent"] !== null
+                    ) {
+                        $payload["redactedContent"] =
+                            (string) $reasoning["redactedContent"];
+                    }
+                    yield new ModelContentBlockDeltaEvent($payload);
                 }
                 continue;
             }
@@ -762,11 +1122,10 @@ final class BedrockModel extends Model
 
             if (is_array($event["messageStop"] ?? null)) {
                 $messageStop = $event["messageStop"];
+                $rawStopReason = (string) ($messageStop["stopReason"] ?? "endTurn");
                 $stopReason = $toolUse
                     ? StopReason::ToolUse
-                    : StopReason::fromProvider(
-                        (string) ($messageStop["stopReason"] ?? "endTurn"),
-                    );
+                    : StopReason::fromProvider($rawStopReason);
                 $additionalResponseFields = is_array(
                     $messageStop["additionalModelResponseFields"] ?? null,
                 )
@@ -785,6 +1144,25 @@ final class BedrockModel extends Model
                 $metrics = is_array($metadata["metrics"] ?? null)
                     ? $metadata["metrics"]
                     : [];
+                $trace = is_array($metadata["trace"] ?? null)
+                    ? $metadata["trace"]
+                    : null;
+                $guardrail = is_array($trace["guardrail"] ?? null)
+                    ? $trace["guardrail"]
+                    : null;
+                if ($guardrail !== null) {
+                    $sawGuardrailTrace = true;
+                }
+                if (!$redactionEmitted) {
+                    $redaction = $this->guardrailRedactionEvent(
+                        $guardrail,
+                        $rawStopReason,
+                    );
+                    if ($redaction !== null) {
+                        $redactionEmitted = true;
+                        yield $redaction;
+                    }
+                }
                 yield new ModelMetadataEvent(
                     is_array($metadata["usage"] ?? null)
                         ? Usage::fromArray($metadata["usage"])
@@ -808,6 +1186,135 @@ final class BedrockModel extends Model
                 $additionalResponseFields,
             );
         }
+        if (!$redactionEmitted && !$sawGuardrailTrace) {
+            $redaction = $this->guardrailRedactionEvent(null, $rawStopReason);
+            if ($redaction !== null) {
+                yield $redaction;
+            }
+        }
+    }
+
+    private function validateRegion(string $region): string
+    {
+        if (preg_match('/\A[a-z]{2}(?:-[a-z]+)+-[0-9]+\z/', $region) !== 1) {
+            throw new ConfigurationException("Invalid AWS region: " . $region);
+        }
+
+        return $region;
+    }
+
+    /** @param array<string, mixed>|null $guardrail */
+    private function guardrailRedactionEvent(
+        ?array $guardrail,
+        ?string $stopReason,
+    ): ?ModelRedactionEvent {
+        if (!$this->shouldRedactGuardrailContent($guardrail, $stopReason)) {
+            return null;
+        }
+
+        $input = $this->guardrailRedactInput()
+            ? ["replaceContent" => $this->guardrailRedactMessage(
+                "guardrailRedactInputMessage",
+                "guardrail_redact_input_message",
+                "[Input blocked by guardrail]",
+                true,
+            )]
+            : null;
+        $output = $this->guardrailRedactOutput()
+            ? ["replaceContent" => $this->guardrailRedactMessage(
+                "guardrailRedactOutputMessage",
+                "guardrail_redact_output_message",
+                "[Output blocked by guardrail]",
+                false,
+            )]
+            : null;
+        if ($input === null && $output === null) {
+            return null;
+        }
+
+        return new ModelRedactionEvent($input, $output);
+    }
+
+    /** @param array<string, mixed>|null $guardrail */
+    private function shouldRedactGuardrailContent(
+        ?array $guardrail,
+        ?string $stopReason,
+    ): bool {
+        if ($guardrail !== null) {
+            return $this->findDetectedAndBlockedPolicy(
+                $guardrail["inputAssessment"] ?? [],
+            ) ||
+                $this->findDetectedAndBlockedPolicy(
+                    $guardrail["outputAssessments"] ?? [],
+                );
+        }
+
+        return $stopReason === "guardrail_intervened";
+    }
+
+    private function findDetectedAndBlockedPolicy(mixed $input): bool
+    {
+        if (!is_array($input)) {
+            return false;
+        }
+        if (
+            ($input["action"] ?? null) === "BLOCKED" &&
+            ($input["detected"] ?? null) === true
+        ) {
+            return true;
+        }
+        foreach ($input as $value) {
+            if ($this->findDetectedAndBlockedPolicy($value)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function guardrailRedactInput(): bool
+    {
+        $guardrail = $this->guardrailConfig();
+        if ($guardrail instanceof GuardrailConfig) {
+            return $guardrail->redactInput;
+        }
+
+        return (bool) $this->configValue(
+            "guardrailRedactInput",
+            "guardrail_redact_input",
+            true,
+        );
+    }
+
+    private function guardrailRedactOutput(): bool
+    {
+        $guardrail = $this->guardrailConfig();
+        if ($guardrail instanceof GuardrailConfig) {
+            return $guardrail->redactOutput;
+        }
+
+        return (bool) $this->configValue(
+            "guardrailRedactOutput",
+            "guardrail_redact_output",
+            false,
+        );
+    }
+
+    private function guardrailRedactMessage(
+        string $primaryKey,
+        string $secondaryKey,
+        string $default,
+        bool $input,
+    ): string {
+        $guardrail = $this->guardrailConfig();
+        if ($guardrail instanceof GuardrailConfig) {
+            return $input
+                ? $guardrail->redactInputMessage
+                : $guardrail->redactOutputMessage;
+        }
+        $message = $this->configValue($primaryKey, $secondaryKey, $default);
+
+        return is_string($message) ? $message : $default;
     }
 
     /** @return array<string, string> */
@@ -817,6 +1324,13 @@ final class BedrockModel extends Model
         string $payload,
     ): array {
         $host = "bedrock-runtime." . $this->region . ".amazonaws.com";
+        if ($this->apiKey !== null) {
+            return [
+                "content-type" => "application/json",
+                "host" => $host,
+                "authorization" => "Bearer " . $this->apiKey,
+            ];
+        }
         $now = gmdate("Ymd\THis\Z");
         $date = substr($now, 0, 8);
         $payloadHash = hash("sha256", $payload);

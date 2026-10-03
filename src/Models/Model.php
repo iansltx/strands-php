@@ -308,15 +308,27 @@ abstract class Model
                         $accumulatedToolInput .=
                             (string) ($delta["input"] ?? "");
                     } elseif ($type === "reasoningContentDelta") {
-                        $reasoningText =
-                            ($reasoningText ?? "") .
-                            (string) ($delta["text"] ?? "");
-                        $reasoningSignature = isset($delta["signature"])
-                            ? (string) $delta["signature"]
-                            : $reasoningSignature;
-                        $reasoningRedacted = isset($delta["redactedContent"])
-                            ? (string) $delta["redactedContent"]
-                            : $reasoningRedacted;
+                        if (
+                            array_key_exists("text", $delta) &&
+                            $delta["text"] !== null
+                        ) {
+                            $reasoningText =
+                                ($reasoningText ?? "") .
+                                (string) $delta["text"];
+                        }
+                        if (
+                            isset($delta["signature"]) &&
+                            $delta["signature"] !== ""
+                        ) {
+                            $reasoningSignature = (string) $delta["signature"];
+                        }
+                        if (
+                            array_key_exists("redactedContent", $delta) &&
+                            $delta["redactedContent"] !== null
+                        ) {
+                            $reasoningRedacted =
+                                (string) $delta["redactedContent"];
+                        }
                     }
                     continue;
                 }
