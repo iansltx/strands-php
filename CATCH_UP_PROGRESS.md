@@ -5,7 +5,7 @@ Checkpoint created on 3 October 2026 at the user's request to stop and let anoth
 ## Resume here
 
 1. Read this file, `AGENTS.md`, and [docs/upstream-sync.md](docs/upstream-sync.md).
-2. Inspect `git status` and the commit log. The last implementation commit is `75d5b00` (agent memory flush and shutdown). The conversation pinning commit is `ecbe5ef`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
+2. Inspect `git status` and the commit log. The last implementation commit is `e898d7d` (durable checkpoint pauses). The memory flush commit is `75d5b00`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
 3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes or active implementation agents at this checkpoint.
 4. Use the source audits and pending-work sections below to continue. All ready agent units were committed before stopping. Preserved drafts are **unapplied and unvalidated**; inspect and adapt them before use.
 5. Continue committing tested units. Push only when the entire catch-up and final audit are complete, as originally requested. A green suite does not establish upstream feature parity.
@@ -33,7 +33,7 @@ The existing upstream clone is `/private/tmp/strands-upstream-20261003`. It is a
 - Development dependencies were restored from the existing `composer.lock`. PHPUnit is **13.1.12**, rather than the previously installed 12.5. The lockfile was not changed.
 - `composer cs`: **passed**, 504 PHP files checked.
 - `composer analyse`: **passed**, no errors.
-- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `75d5b00` the full suite passed with **491 tests / 2,624 assertions**.
+- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `e898d7d` the full suite passed with **497 tests / 2,665 assertions**.
 - Each of the six final implementation commits also passed its focused PHPUnit tests immediately before committing. Focused counts: snapshots/lifecycle 13/53; injection 4/11; Anthropic 9/30; file/test memory stores 5/16; flush 7/24; Bedrock memory 4/21.
 - Validation logs, if still present: `/private/tmp/strands-cs.log`, `/private/tmp/strands-analyse.log`, `/private/tmp/strands-test.log`, and `/private/tmp/strands-checkpoint-*-tests.log`. The last documentation-only commit does not change the validated PHP tree.
 
@@ -101,7 +101,7 @@ The audit gap statements describe the state when written and can be stale; recon
 
 1. Conversation pinning is landed in `ecbe5ef`. `pinFirst` and `metadata.custom.pinned` keep messages, including an adjacent tool pair, through sliding-window and summarizing reduction. A fully pinned range throws instead of retrying. The truncation draft's extra document, video, and JSON placeholder handling is not in this unit.
 2. Agent memory manager registration, synchronous flush, and shutdown are landed in `75d5b00`. `invoke()` and `resume()` flush in `finally`. Streaming does not. A flush failure replaces an invocation failure. A manager passed only through `plugins` is not auto-flushed. PHP accepts a `MemoryManager` instance and does not wrap a config array.
-3. Complete checkpoint loop integration. Existing experimental checkpoint value types are not sufficient. Upstream AgentConfig enables checkpointing; tool cycles stop at `after_model` / `after_tools`, return checkpoint stop reasons, and resume using a checkpoint marker. Interrupt/cancellation precedence matters. A checkpoint marker is not a session snapshot. Refs: `cbd4f03a`, `32b8a092`, `d1f5480e`.
+3. Durable checkpoint loop integration is landed in `e898d7d`. Tool cycles stop at `after_model` and `after_tools` and resume from the marker. Interrupt and cancellation take precedence. The marker is not a session snapshot. Snapshot and app-data fields were dropped.
 4. Audit typed continuation inputs, multiple simultaneous interrupts/responses, pending-tool resume and cancellation, delegated agent-as-tool completion, per-invocation idempotency/join/replay semantics, and generator abandonment cleanup.
 5. Implement the separate context manager framework: presets, utilization-based compaction, offload/drop/truncate/summarize strategies, agentic mode/tools, retrieval and durable stash, Agent integration, and session persistence. Existing ContextOffloader is a different feature. Refs: `4ba1f198`, `7ccf7339`, `fbfd898c`, `bc379952`, `e3f3ee49`, `08ed4cfd`, `a8b1b90a`, `9248cab3`, `bebf3e83`, `1f059ff8`, `3f2ee2fe`, `bea15fe2`.
 6. Implement middleware stage chains and intervention semantics, including tool-stage wrapping and handler-raised interrupts regardless of on-error policy. Hooks alone do not provide the full contract.
