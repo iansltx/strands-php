@@ -7,6 +7,7 @@ namespace Strands\Models;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
+use Strands\Exceptions\JsonValidationError;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
@@ -99,10 +100,7 @@ final class SageMakerModel extends Model
         $rawBody = (string) $response->getBody();
         if (ProviderStreamDecoder::isSse($rawBody)) {
             yield from $this->streamSageMakerEvents(
-                array_map(
-                    static fn(array $event): string => $event["data"],
-                    ProviderStreamDecoder::sseEvents($rawBody),
-                ),
+                ProviderStreamDecoder::sseDataLines($rawBody),
                 $started,
             );
 
@@ -380,6 +378,15 @@ final class SageMakerModel extends Model
             ? $choice["message"]
             : [];
         yield new ModelMessageStartEvent(Role::Assistant);
+        $reasoning = $this->reasoningText($message);
+        if ($reasoning !== null) {
+            yield new ModelContentBlockStartEvent();
+            yield new ModelContentBlockDeltaEvent([
+                "type" => "reasoningContentDelta",
+                "text" => $reasoning,
+            ]);
+            yield new ModelContentBlockStopEvent();
+        }
         $content = (string) ($message["content"] ?? "");
         if ($content !== "") {
             yield new ModelContentBlockStartEvent();
@@ -427,6 +434,7 @@ final class SageMakerModel extends Model
     ): iterable {
         yield new ModelMessageStartEvent(Role::Assistant);
         $textOpen = false;
+        $reasoningOpen = false;
         $toolUse = false;
         $finishReason = "stop";
         $usage = null;
@@ -436,7 +444,11 @@ final class SageMakerModel extends Model
             if ($encodedEvent === "[DONE]") {
                 break;
             }
-            $event = Json::decodeObject($encodedEvent);
+            try {
+                $event = Json::decodeObject($encodedEvent);
+            } catch (JsonValidationError) {
+                continue;
+            }
             $lastEvent = $event;
             if (is_array($event["usage"] ?? null)) {
                 $usage = Usage::fromArray($event["usage"]);
@@ -449,10 +461,29 @@ final class SageMakerModel extends Model
                 $delta = is_array($choice["delta"] ?? null)
                     ? $choice["delta"]
                     : [];
+                $reasoning = $this->reasoningText($delta);
+                if ($reasoning !== null) {
+                    if ($textOpen) {
+                        yield new ModelContentBlockStopEvent();
+                        $textOpen = false;
+                    }
+                    if (!$reasoningOpen) {
+                        yield new ModelContentBlockStartEvent();
+                        $reasoningOpen = true;
+                    }
+                    yield new ModelContentBlockDeltaEvent([
+                        "type" => "reasoningContentDelta",
+                        "text" => $reasoning,
+                    ]);
+                }
                 if (
                     isset($delta["content"]) &&
                     (string) $delta["content"] !== ""
                 ) {
+                    if ($reasoningOpen) {
+                        yield new ModelContentBlockStopEvent();
+                        $reasoningOpen = false;
+                    }
                     if (!$textOpen) {
                         yield new ModelContentBlockStartEvent();
                         $textOpen = true;
@@ -464,9 +495,10 @@ final class SageMakerModel extends Model
                 }
 
                 if (is_array($delta["tool_calls"] ?? null)) {
-                    if ($textOpen) {
+                    if ($textOpen || $reasoningOpen) {
                         yield new ModelContentBlockStopEvent();
                         $textOpen = false;
+                        $reasoningOpen = false;
                     }
                     $toolUse = true;
                     foreach ($delta["tool_calls"] as $index => $toolCall) {
@@ -489,6 +521,10 @@ final class SageMakerModel extends Model
                 $event["token"]["text"] ??
                 ($event["outputs"] ?? ($event["generated_text"] ?? null));
             if (is_string($tokenText) && $tokenText !== "") {
+                if ($reasoningOpen) {
+                    yield new ModelContentBlockStopEvent();
+                    $reasoningOpen = false;
+                }
                 if (!$textOpen) {
                     yield new ModelContentBlockStartEvent();
                     $textOpen = true;
@@ -500,7 +536,7 @@ final class SageMakerModel extends Model
             }
         }
 
-        if ($textOpen) {
+        if ($textOpen || $reasoningOpen) {
             yield new ModelContentBlockStopEvent();
         }
         yield new ModelMessageStopEvent(
@@ -542,6 +578,19 @@ final class SageMakerModel extends Model
                 : Json::encode($arguments),
         ]);
         yield new ModelContentBlockStopEvent();
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function reasoningText(array $payload): ?string
+    {
+        foreach (["reasoning_content", "reasoning"] as $key) {
+            $value = $payload[$key] ?? null;
+            if (is_string($value) && $value !== "") {
+                return $value;
+            }
+        }
+
+        return null;
     }
 
     /**

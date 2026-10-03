@@ -53,6 +53,40 @@ final class ProviderStreamDecoder
         return $events;
     }
 
+    /**
+     * One payload per line, including several `data:` events flushed together.
+     *
+     * @return list<string>
+     */
+    public static function sseDataLines(string $body): array
+    {
+        $normalized = str_replace(["\r\n", "\r"], "\n", $body);
+        $payloads = [];
+        foreach (explode("\n", $normalized) as $line) {
+            $line = trim($line);
+            if ($line === "" || str_starts_with($line, ":")) {
+                continue;
+            }
+
+            if (str_starts_with($line, "data:")) {
+                $payloads[] = trim(substr($line, 5));
+                continue;
+            }
+
+            if (
+                str_starts_with($line, "event:") ||
+                str_starts_with($line, "id:") ||
+                str_starts_with($line, "retry:")
+            ) {
+                continue;
+            }
+
+            $payloads[] = $line;
+        }
+
+        return $payloads;
+    }
+
     public static function isSse(string $body): bool
     {
         $trimmed = ltrim($body);

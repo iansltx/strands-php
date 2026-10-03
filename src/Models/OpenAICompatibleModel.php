@@ -6,11 +6,13 @@ namespace Strands\Models;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
@@ -192,11 +194,11 @@ class OpenAICompatibleModel extends Model
             $messageContent = [];
             foreach ($message->content as $block) {
                 if ($block instanceof ToolResultBlock) {
-                    $formatted[] = [
-                        "role" => "tool",
-                        "tool_call_id" => $block->toolUseId,
-                        "content" => $this->stringifyBlocks($block->content),
-                    ];
+                    foreach (
+                        $this->formatToolResultMessages($block) as $toolMessage
+                    ) {
+                        $formatted[] = $toolMessage;
+                    }
                     continue;
                 }
 
@@ -254,58 +256,66 @@ class OpenAICompatibleModel extends Model
         foreach ($blocks as $block) {
             if (
                 $block instanceof ToolUseBlock ||
-                $block instanceof ToolResultBlock
+                $block instanceof ToolResultBlock ||
+                $block instanceof CachePointBlock ||
+                $block instanceof ReasoningBlock
             ) {
                 continue;
             }
 
             if ($block instanceof TextBlock) {
                 $parts[] = ["type" => "text", "text" => $block->text];
-                $text .= $block->text;
+                $text = $this->joinPlainText($text, $block->text);
                 continue;
             }
 
             if ($block instanceof JsonBlock) {
                 $encoded = Json::encode($block->json);
                 $parts[] = ["type" => "text", "text" => $encoded];
-                $text .= $encoded;
+                $text = $this->joinPlainText($text, $encoded);
                 continue;
             }
 
-            if ($block instanceof ImageBlock && $role === Role::User) {
-                $part = $this->formatOpenAIImagePart($block);
-                if ($part !== null) {
-                    $parts[] = $part;
-                    $hasNativeMedia = true;
-                    continue;
+            if ($block instanceof ImageBlock) {
+                if ($role === Role::User) {
+                    $part = $this->formatOpenAIImagePart($block);
+                    if ($part !== null) {
+                        $parts[] = $part;
+                        $hasNativeMedia = true;
+                    }
                 }
+                continue;
             }
 
-            if ($block instanceof DocumentBlock && $role === Role::User) {
-                $documentParts = $this->formatOpenAIDocumentParts($block);
-                if ($documentParts !== []) {
-                    foreach ($documentParts as $documentPart) {
+            if ($block instanceof DocumentBlock) {
+                if ($role === Role::User) {
+                    foreach (
+                        $this->formatOpenAIDocumentParts($block) as $documentPart
+                    ) {
                         $parts[] = $documentPart;
                         if (($documentPart["type"] ?? null) === "text") {
-                            $text .= (string) ($documentPart["text"] ?? "");
+                            $text = $this->joinPlainText(
+                                $text,
+                                (string) ($documentPart["text"] ?? ""),
+                            );
                         } else {
                             $hasNativeMedia = true;
                         }
                     }
-                    continue;
                 }
+                continue;
             }
 
             if ($block instanceof VideoBlock) {
                 $encoded = Json::encode($block->toArray());
                 $parts[] = ["type" => "text", "text" => $encoded];
-                $text .= $encoded;
+                $text = $this->joinPlainText($text, $encoded);
                 continue;
             }
 
             $encoded = Json::encode($block->toArray());
             $parts[] = ["type" => "text", "text" => $encoded];
-            $text .= $encoded;
+            $text = $this->joinPlainText($text, $encoded);
         }
 
         if ($parts === []) {
@@ -322,7 +332,9 @@ class OpenAICompatibleModel extends Model
         foreach ($blocks as $block) {
             if (
                 $block instanceof ToolUseBlock ||
-                $block instanceof ToolResultBlock
+                $block instanceof ToolResultBlock ||
+                $block instanceof CachePointBlock ||
+                $block instanceof ReasoningBlock
             ) {
                 continue;
             }
@@ -362,8 +374,30 @@ class OpenAICompatibleModel extends Model
 
         return [
             "type" => "image_url",
-            "image_url" => ["url" => $url, "detail" => "auto"],
+            "image_url" => $this->openAIImageUrl($url),
         ];
+    }
+
+    protected function openAIImageUrl(string $url): mixed
+    {
+        return ["url" => $url, "detail" => "auto"];
+    }
+
+    protected function plainTextSeparator(): string
+    {
+        return "";
+    }
+
+    private function joinPlainText(string $text, string $next): string
+    {
+        if ($next === "") {
+            return $text;
+        }
+        if ($text === "") {
+            return $next;
+        }
+
+        return $text . $this->plainTextSeparator() . $next;
     }
 
     /** @return list<array<string, mixed>> */
@@ -453,18 +487,120 @@ class OpenAICompatibleModel extends Model
         }, $toolSpecs);
     }
 
-    /** @param list<\Strands\Messages\ContentBlock> $blocks */
-    protected function stringifyBlocks(array $blocks): string
+    /**
+     * @return list<array<string, mixed>>
+     */
+    protected function formatToolResultMessages(ToolResultBlock $block): array
     {
-        $text = "";
-        foreach ($blocks as $block) {
-            $text .=
-                $block instanceof TextBlock
-                    ? $block->text
-                    : Json::encode($block->toArray());
+        /** @var list<array<string, mixed>> $parts */
+        $parts = [];
+        $hasMedia = false;
+        foreach ($block->content as $item) {
+            if ($item instanceof TextBlock || $item instanceof JsonBlock) {
+                $this->appendAdjacentText(
+                    $parts,
+                    $item instanceof TextBlock
+                        ? $item->text
+                        : Json::encode($item->json),
+                );
+                continue;
+            }
+
+            if ($item instanceof ImageBlock) {
+                $part = $this->formatOpenAIImagePart($item);
+                if ($part !== null) {
+                    $parts[] = $part;
+                    $hasMedia = true;
+                }
+                continue;
+            }
+
+            if ($item instanceof DocumentBlock) {
+                foreach (
+                    $this->formatOpenAIDocumentParts($item) as $documentPart
+                ) {
+                    $parts[] = $documentPart;
+                    if (($documentPart["type"] ?? null) !== "text") {
+                        $hasMedia = true;
+                    }
+                }
+                continue;
+            }
+
+            if (
+                $item instanceof CachePointBlock ||
+                $item instanceof ReasoningBlock
+            ) {
+                continue;
+            }
+
+            $this->appendAdjacentText($parts, Json::encode($item->toArray()));
         }
 
-        return $text;
+        if (!$hasMedia) {
+            $text = "";
+            foreach ($parts as $part) {
+                if (($part["type"] ?? null) === "text") {
+                    $piece = (string) ($part["text"] ?? "");
+                    $text = $text === "" ? $piece : $text . "\n" . $piece;
+                }
+            }
+
+            return [
+                [
+                    "role" => "tool",
+                    "tool_call_id" => $block->toolUseId,
+                    "content" => $text,
+                ],
+            ];
+        }
+
+        $images = [];
+        $rest = [];
+        foreach ($parts as $part) {
+            if (($part["type"] ?? null) === "image_url") {
+                $images[] = $part;
+            } else {
+                $rest[] = $part;
+            }
+        }
+
+        if ($images !== []) {
+            $rest[] = [
+                "type" => "text",
+                "text" =>
+                    "Tool successfully returned an image. The image is being provided in the following user message.",
+            ];
+        }
+
+        $messages = [
+            [
+                "role" => "tool",
+                "tool_call_id" => $block->toolUseId,
+                "content" => $rest,
+            ],
+        ];
+        if ($images !== []) {
+            $messages[] = ["role" => "user", "content" => $images];
+        }
+
+        return $messages;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $parts
+     */
+    private function appendAdjacentText(array &$parts, string $text): void
+    {
+        $last = array_key_last($parts);
+        if ($last !== null && ($parts[$last]["type"] ?? null) === "text") {
+            $parts[$last]["text"] =
+                (string) $parts[$last]["text"] . "\n" . $text;
+
+            return;
+        }
+
+        $parts[] = ["type" => "text", "text" => $text];
     }
 
     /**
@@ -486,6 +622,15 @@ class OpenAICompatibleModel extends Model
             ? $choice["message"]
             : [];
         yield new ModelMessageStartEvent(Role::Assistant);
+        $reasoning = $this->openAIReasoningText($message);
+        if ($reasoning !== null) {
+            yield new ModelContentBlockStartEvent();
+            yield new ModelContentBlockDeltaEvent([
+                "type" => "reasoningContentDelta",
+                "text" => $reasoning,
+            ]);
+            yield new ModelContentBlockStopEvent();
+        }
 
         $content = isset($message["content"])
             ? (string) $message["content"]
@@ -546,6 +691,7 @@ class OpenAICompatibleModel extends Model
     ): iterable {
         $messageStarted = false;
         $textOpen = false;
+        $reasoningOpen = false;
         $toolOpen = false;
         $activeToolIndex = null;
         $toolUse = false;
@@ -576,9 +722,28 @@ class OpenAICompatibleModel extends Model
             }
 
             $delta = is_array($choice["delta"] ?? null) ? $choice["delta"] : [];
-            if (isset($delta["content"]) && (string) $delta["content"] !== "") {
-                if ($toolOpen) {
+            $reasoning = $this->openAIReasoningText($delta);
+            if ($reasoning !== null) {
+                if ($textOpen || $toolOpen) {
                     yield new ModelContentBlockStopEvent();
+                    $textOpen = false;
+                    $toolOpen = false;
+                    $activeToolIndex = null;
+                }
+                if (!$reasoningOpen) {
+                    yield new ModelContentBlockStartEvent();
+                    $reasoningOpen = true;
+                }
+                yield new ModelContentBlockDeltaEvent([
+                    "type" => "reasoningContentDelta",
+                    "text" => $reasoning,
+                ]);
+            }
+
+            if (isset($delta["content"]) && (string) $delta["content"] !== "") {
+                if ($reasoningOpen || $toolOpen) {
+                    yield new ModelContentBlockStopEvent();
+                    $reasoningOpen = false;
                     $toolOpen = false;
                     $activeToolIndex = null;
                 }
@@ -593,9 +758,10 @@ class OpenAICompatibleModel extends Model
             }
 
             if (is_array($delta["tool_calls"] ?? null)) {
-                if ($textOpen) {
+                if ($textOpen || $reasoningOpen) {
                     yield new ModelContentBlockStopEvent();
                     $textOpen = false;
+                    $reasoningOpen = false;
                 }
 
                 foreach ($delta["tool_calls"] as $toolCall) {
@@ -642,7 +808,7 @@ class OpenAICompatibleModel extends Model
         if (!$messageStarted) {
             yield new ModelMessageStartEvent(Role::Assistant);
         }
-        if ($textOpen || $toolOpen) {
+        if ($textOpen || $toolOpen || $reasoningOpen) {
             yield new ModelContentBlockStopEvent();
         }
 
@@ -660,5 +826,18 @@ class OpenAICompatibleModel extends Model
                 ),
             );
         }
+    }
+
+    /** @param array<string, mixed> $payload */
+    protected function openAIReasoningText(array $payload): ?string
+    {
+        foreach (["reasoning_content", "reasoning"] as $key) {
+            $value = $payload[$key] ?? null;
+            if (is_string($value) && $value !== "") {
+                return $value;
+            }
+        }
+
+        return null;
     }
 }

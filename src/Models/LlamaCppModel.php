@@ -8,6 +8,29 @@ use GuzzleHttp\ClientInterface;
 
 final class LlamaCppModel extends OpenAICompatibleModel
 {
+    /** @var list<string> */
+    private const TOP_LEVEL_PARAMS = [
+        'grammar',
+        'json_schema',
+        'repeat_penalty',
+        'top_k',
+        'min_p',
+        'typical_p',
+        'tfs_z',
+        'top_a',
+        'mirostat',
+        'mirostat_lr',
+        'mirostat_ent',
+        'penalty_last_n',
+        'n_probs',
+        'min_keep',
+        'ignore_eos',
+        'logit_bias',
+        'cache_prompt',
+        'slot_id',
+        'samplers',
+    ];
+
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
         string $modelId = 'local-model',
@@ -16,5 +39,44 @@ final class LlamaCppModel extends OpenAICompatibleModel
         array $additionalConfig = [],
     ) {
         parent::__construct($modelId, $baseUri, null, null, $client, $additionalConfig);
+    }
+
+    /**
+     * @param list<\Strands\Messages\Message> $messages
+     * @return array<string, mixed>
+     */
+    protected function chatCompletionRequest(array $messages, ?StreamOptions $options): array
+    {
+        return $this->hoistSamplerParameters(parent::chatCompletionRequest($messages, $options));
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>
+     */
+    private function hoistSamplerParameters(array $body): array
+    {
+        $extra = $body['extra_body'] ?? null;
+        if (!is_array($extra)) {
+            return $body;
+        }
+
+        foreach (self::TOP_LEVEL_PARAMS as $key) {
+            if (!array_key_exists($key, $extra)) {
+                continue;
+            }
+            if (!array_key_exists($key, $body)) {
+                $body[$key] = $extra[$key];
+            }
+            unset($extra[$key]);
+        }
+
+        if ($extra === []) {
+            unset($body['extra_body']);
+        } else {
+            $body['extra_body'] = $extra;
+        }
+
+        return $body;
     }
 }
