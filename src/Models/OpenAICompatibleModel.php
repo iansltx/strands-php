@@ -63,8 +63,9 @@ class OpenAICompatibleModel extends Model
     ): iterable {
         $started = hrtime(true);
         $headers = ["Content-Type" => "application/json"];
-        if ($this->apiKey !== null && $this->apiKey !== "") {
-            $headers["Authorization"] = "Bearer " . $this->apiKey;
+        $token = $this->authorizationToken();
+        if ($token !== null && $token !== "") {
+            $headers["Authorization"] = "Bearer " . $token;
         }
 
         $body = $this->chatCompletionRequest($messages, $options);
@@ -100,6 +101,11 @@ class OpenAICompatibleModel extends Model
     protected function path(): string
     {
         return "/v1/chat/completions";
+    }
+
+    protected function authorizationToken(): ?string
+    {
+        return $this->apiKey;
     }
 
     /**

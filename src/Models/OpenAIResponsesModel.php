@@ -27,6 +27,8 @@ final class OpenAIResponsesModel extends Model
 {
     private ClientInterface $client;
     private string $apiKey;
+    private ?BedrockMantleConfig $bedrockMantle = null;
+    private string $requestPath = "/v1/responses";
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -34,8 +36,32 @@ final class OpenAIResponsesModel extends Model
         string $modelId = "gpt-4.1-mini",
         ?ClientInterface $client = null,
         array $additionalConfig = [],
+        ?BedrockMantleConfig $bedrockMantle = null,
     ) {
         parent::__construct(["modelId" => $modelId] + $additionalConfig);
+        if ($bedrockMantle !== null) {
+            if ($apiKey !== null) {
+                throw new ConfigurationException(
+                    "bedrockMantle cannot be combined with an OpenAI API key.",
+                );
+            }
+            $this->bedrockMantle = $bedrockMantle;
+            $this->apiKey = "";
+            $this->requestPath =
+                BedrockMantle::basePath($modelId, $bedrockMantle->endpoint) .
+                "/responses";
+            $this->client =
+                $client ??
+                new Client([
+                    "base_uri" => BedrockMantle::origin(
+                        BedrockMantle::region($bedrockMantle),
+                        $bedrockMantle->endpoint,
+                    ),
+                ]);
+
+            return;
+        }
+
         $apiKey ??=
             getenv("OPENAI_API_KEY") !== false
                 ? (string) getenv("OPENAI_API_KEY")
@@ -48,6 +74,15 @@ final class OpenAIResponsesModel extends Model
         $this->apiKey = $apiKey;
         $this->client =
             $client ?? new Client(["base_uri" => "https://api.openai.com"]);
+    }
+
+    private function bearerToken(): string
+    {
+        if ($this->bedrockMantle instanceof BedrockMantleConfig) {
+            return BedrockMantle::bearerToken($this->bedrockMantle);
+        }
+
+        return $this->apiKey;
     }
 
     public function isStateful(): bool
@@ -72,7 +107,7 @@ final class OpenAIResponsesModel extends Model
         $body = $this->responsesRequest($messages, $options);
         $requestOptions = [
             "headers" => [
-                "Authorization" => "Bearer " . $this->apiKey,
+                "Authorization" => "Bearer " . $this->bearerToken(),
                 "Content-Type" => "application/json",
             ],
             "json" => $body,
@@ -82,7 +117,11 @@ final class OpenAIResponsesModel extends Model
         }
 
         try {
-            $response = $this->client->request("POST", "/v1/responses", $requestOptions);
+            $response = $this->client->request(
+                "POST",
+                $this->requestPath,
+                $requestOptions,
+            );
             $rawBody = (string) $response->getBody();
             if (ProviderStreamDecoder::isSse($rawBody)) {
                 yield from $this->streamResponsesSse($rawBody, $started, $options);

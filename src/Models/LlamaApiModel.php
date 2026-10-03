@@ -7,6 +7,12 @@ namespace Strands\Models;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
 
+/**
+ * Llama API chat client.
+ *
+ * @deprecated The upstream Python SDK deprecated this provider. It remains
+ *             available so existing PHP callers keep working.
+ */
 final class LlamaApiModel extends OpenAICompatibleModel
 {
     /** @param array<string, mixed> $additionalConfig */
