@@ -9,6 +9,8 @@ final readonly class McpTool implements \JsonSerializable
     /**
      * @param array<string, mixed> $inputSchema
      * @param array<string, mixed> $execution
+     * @param array<string, mixed>|null $outputSchema
+     * @param array<string, mixed>|null $annotations
      * @param array<string, mixed> $raw
      */
     public function __construct(
@@ -17,6 +19,8 @@ final readonly class McpTool implements \JsonSerializable
         public array $inputSchema = ["type" => "object"],
         public array $execution = [],
         public array $raw = [],
+        public ?array $outputSchema = null,
+        public ?array $annotations = null,
     ) {
         if ($name === "") {
             throw new \InvalidArgumentException(
@@ -52,7 +56,22 @@ final readonly class McpTool implements \JsonSerializable
 
         /** @var array<string, mixed> $inputSchema */
         /** @var array<string, mixed> $execution */
-        return new self($name, $description, $inputSchema, $execution, $data);
+        $outputSchema = $data["outputSchema"] ?? null;
+        $annotations = $data["annotations"] ?? null;
+        /** @var array<string, mixed>|null $outputSchema */
+        $outputSchema = is_array($outputSchema) ? $outputSchema : null;
+        /** @var array<string, mixed>|null $annotations */
+        $annotations = is_array($annotations) ? $annotations : null;
+
+        return new self(
+            $name,
+            $description,
+            $inputSchema,
+            $execution,
+            $data,
+            $outputSchema,
+            $annotations,
+        );
     }
 
     /** @return array<string, mixed> */
@@ -66,6 +85,13 @@ final readonly class McpTool implements \JsonSerializable
 
         if ($this->execution !== []) {
             $data["execution"] = $this->execution;
+        }
+
+        if ($this->outputSchema !== null) {
+            $data["outputSchema"] = $this->outputSchema;
+        }
+        if ($this->annotations !== null && $this->annotations !== []) {
+            $data["annotations"] = $this->annotations;
         }
 
         return $data;

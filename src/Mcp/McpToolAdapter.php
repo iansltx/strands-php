@@ -54,6 +54,8 @@ final readonly class McpToolAdapter implements Tool
             $this->localName,
             $this->remoteTool->description,
             $this->remoteTool->inputSchema,
+            $this->remoteTool->outputSchema,
+            $this->remoteTool->annotations,
         );
     }
 

@@ -6,23 +6,37 @@ namespace Strands\Tools;
 
 final readonly class ToolSpec implements \JsonSerializable
 {
-    /** @param array<string, mixed> $inputSchema */
+    /**
+     * @param array<string, mixed> $inputSchema
+     * @param array<string, mixed>|null $outputSchema
+     * @param array<string, mixed>|null $annotations
+     */
     public function __construct(
         public string $name,
         public string $description,
         public array $inputSchema = ["type" => "object"],
+        public ?array $outputSchema = null,
+        public ?array $annotations = null,
     ) {
         ToolName::assertValid($name);
     }
 
-    /** @return array{name: string, description: string, inputSchema: array<string, mixed>} */
+    /** @return array<string, mixed> */
     public function toArray(): array
     {
-        return [
+        $data = [
             "name" => $this->name,
             "description" => $this->description,
             "inputSchema" => $this->inputSchema,
         ];
+        if ($this->outputSchema !== null) {
+            $data["outputSchema"] = $this->outputSchema;
+        }
+        if ($this->annotations !== null && $this->annotations !== []) {
+            $data["annotations"] = $this->annotations;
+        }
+
+        return $data;
     }
 
     /** @return array<string, mixed> */
@@ -31,7 +45,7 @@ final readonly class ToolSpec implements \JsonSerializable
         return SchemaValidator::normalizeToolSpec($this);
     }
 
-    /** @return array{name: string, description: string, inputSchema: array<string, mixed>} */
+    /** @return array<string, mixed> */
     public function jsonSerialize(): array
     {
         return $this->toArray();
