@@ -8,6 +8,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Messages\CachePointBlock;
+use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\DocumentBlock;
@@ -307,6 +308,14 @@ final class AnthropicModel extends Model
         if ($block instanceof TextBlock) {
             return ["type" => "text", "text" => $block->text];
         }
+        if ($block instanceof CitationsBlock) {
+            $text = "";
+            foreach ($block->content as $item) {
+                $text .= $item["text"];
+            }
+
+            return ["type" => "text", "text" => $text];
+        }
 
         if ($block instanceof JsonBlock) {
             return ["type" => "text", "text" => Json::encode($block->json)];
@@ -495,6 +504,131 @@ final class AnthropicModel extends Model
         return $tools === [] ? null : $tools;
     }
 
+    /**
+     * @param mixed $citations
+     * @return iterable<ModelStreamEvent>
+     */
+    private function anthropicCitationDeltas(mixed $citations): iterable
+    {
+        if (!is_array($citations)) {
+            return;
+        }
+        foreach ($citations as $citation) {
+            if (!is_array($citation)) {
+                continue;
+            }
+            $formatted = $this->formatAnthropicCitation($citation);
+            if ($formatted === null) {
+                continue;
+            }
+            yield new ModelContentBlockDeltaEvent([
+                "type" => "citationsDelta",
+                "citations" => [$formatted],
+                "content" => [],
+            ]);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $citation
+     * @return array<string, mixed>|null
+     */
+    private function formatAnthropicCitation(array $citation): ?array
+    {
+        $formatted = [];
+        $title = $citation["title"] ?? ($citation["document_title"] ?? null);
+        if (is_string($title) && $title !== "") {
+            $formatted["title"] = $title;
+        }
+        $citedText = $citation["cited_text"] ?? null;
+        if (is_string($citedText) && $citedText !== "") {
+            $formatted["sourceContent"] = [["text" => $citedText]];
+        }
+        $location = $this->anthropicCitationLocation($citation);
+        if ($location !== null) {
+            $formatted["location"] = $location;
+        }
+
+        return $formatted === [] ? null : $formatted;
+    }
+
+    /**
+     * @param array<string, mixed> $citation
+     * @return array<string, mixed>|null
+     */
+    private function anthropicCitationLocation(array $citation): ?array
+    {
+        $type = $citation["type"] ?? null;
+        if ($type === "web_search_result_location") {
+            $url = is_string($citation["url"] ?? null) ? $citation["url"] : "";
+            $web = ["url" => $url];
+            $domain = parse_url($url, PHP_URL_HOST);
+            if (is_string($domain) && $domain !== "") {
+                $web["domain"] = $domain;
+            }
+
+            return ["web" => $web];
+        }
+        if ($type === "search_result_location") {
+            return [
+                "searchResultLocation" => [
+                    "searchResultIndex" => $this->citationInt(
+                        $citation,
+                        "search_result_index",
+                    ),
+                    "start" => $this->citationInt($citation, "start_block_index"),
+                    "end" => $this->citationInt($citation, "end_block_index"),
+                ],
+            ];
+        }
+        if ($type === "char_location") {
+            return [
+                "documentChar" => [
+                    "documentIndex" => $this->citationInt(
+                        $citation,
+                        "document_index",
+                    ),
+                    "start" => $this->citationInt($citation, "start_char_index"),
+                    "end" => $this->citationInt($citation, "end_char_index"),
+                ],
+            ];
+        }
+        if ($type === "page_location") {
+            return [
+                "documentPage" => [
+                    "documentIndex" => $this->citationInt(
+                        $citation,
+                        "document_index",
+                    ),
+                    "start" => $this->citationInt($citation, "start_page_number"),
+                    "end" => $this->citationInt($citation, "end_page_number"),
+                ],
+            ];
+        }
+        if ($type === "content_block_location") {
+            return [
+                "documentChunk" => [
+                    "documentIndex" => $this->citationInt(
+                        $citation,
+                        "document_index",
+                    ),
+                    "start" => $this->citationInt($citation, "start_block_index"),
+                    "end" => $this->citationInt($citation, "end_block_index"),
+                ],
+            ];
+        }
+
+        return null;
+    }
+
+    /** @param array<string, mixed> $citation */
+    private function citationInt(array $citation, string $key): int
+    {
+        $value = $citation[$key] ?? 0;
+
+        return is_int($value) ? $value : (is_numeric($value) ? (int) $value : 0);
+    }
+
     private function formatToolChoice(?StreamOptions $options): mixed
     {
         $toolChoice = $options?->toolChoice;
@@ -529,6 +663,7 @@ final class AnthropicModel extends Model
                     "type" => "textDelta",
                     "text" => (string) ($block["text"] ?? ""),
                 ]);
+                yield from $this->anthropicCitationDeltas($block["citations"] ?? []);
                 yield new ModelContentBlockStopEvent();
             }
             if (in_array($block["type"] ?? null, ["thinking", "redacted_thinking"], true)) {
@@ -666,6 +801,11 @@ final class AnthropicModel extends Model
                 if (in_array($delta["type"] ?? null, ["thinking_delta", "signature_delta"], true)) {
                     yield new ModelContentBlockDeltaEvent(Json::omitNull(["type" => "reasoningContentDelta",
                         "text" => $delta["thinking"] ?? null, "signature" => $delta["signature"] ?? null]));
+                }
+                if (($delta["type"] ?? null) === "citations_delta") {
+                    yield from $this->anthropicCitationDeltas([
+                        $delta["citation"] ?? [],
+                    ]);
                 }
                 if (($delta["type"] ?? null) === "input_json_delta") {
                     yield new ModelContentBlockDeltaEvent([

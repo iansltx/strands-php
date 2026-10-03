@@ -645,7 +645,12 @@ final class BedrockModel extends Model
         if ($block instanceof GuardContentBlock) {
             return $this->formatGuardContentBlock($block);
         }
-        if ($block instanceof CachePointBlock || $block instanceof CitationsBlock) {
+        if ($block instanceof CitationsBlock) {
+            return [
+                "citationsContent" => $this->bedrockCitationsContent($block),
+            ];
+        }
+        if ($block instanceof CachePointBlock) {
             $serialized = $block->toArray();
 
             return $this->isBedrockContentBlock($serialized) ? $serialized : null;
@@ -942,6 +947,11 @@ final class BedrockModel extends Model
             if (is_array($block["reasoningContent"] ?? null)) {
                 yield from $this->emitReasoningContent($block["reasoningContent"]);
             }
+            if (is_array($block["citationsContent"] ?? null)) {
+                yield new ModelContentBlockStartEvent();
+                yield from $this->citationDeltas($block["citationsContent"]);
+                yield new ModelContentBlockStopEvent();
+            }
             if (is_array($block["toolUse"] ?? null)) {
                 $toolUse = true;
                 $tool = $block["toolUse"];
@@ -1035,6 +1045,90 @@ final class BedrockModel extends Model
         yield new ModelContentBlockStopEvent();
     }
 
+    /** @return array{citations: list<array<string, mixed>>, content?: list<array{text: string}>} */
+    private function bedrockCitationsContent(CitationsBlock $block): array
+    {
+        $citations = [];
+        foreach ($block->citations as $citation) {
+            $filtered = [];
+            if (array_key_exists("location", $citation)) {
+                $filtered["location"] = $citation["location"];
+            }
+            if (is_array($citation["sourceContent"] ?? null)) {
+                $sources = [];
+                foreach ($citation["sourceContent"] as $source) {
+                    if (is_array($source) && is_string($source["text"] ?? null)) {
+                        $sources[] = ["text" => $source["text"]];
+                    }
+                }
+                if ($sources !== []) {
+                    $filtered["sourceContent"] = $sources;
+                }
+            }
+            if (array_key_exists("title", $citation)) {
+                $filtered["title"] = $citation["title"];
+            }
+            $citations[] = $filtered;
+        }
+        $content = [];
+        foreach ($block->content as $item) {
+            $content[] = ["text" => $item["text"]];
+        }
+        $result = ["citations" => $citations];
+        if ($content !== []) {
+            $result["content"] = $content;
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param array<string, mixed> $citationsContent
+     * @return iterable<ModelStreamEvent>
+     */
+    private function citationDeltas(array $citationsContent): iterable
+    {
+        $text = "";
+        $content = $citationsContent["content"] ?? [];
+        if (is_array($content)) {
+            foreach ($content as $item) {
+                if (is_array($item) && isset($item["text"])) {
+                    $text .= (string) $item["text"];
+                }
+            }
+        }
+        if ($text !== "") {
+            yield new ModelContentBlockDeltaEvent([
+                "type" => "textDelta",
+                "text" => $text,
+            ]);
+        }
+        $citations = $citationsContent["citations"] ?? [];
+        if (!is_array($citations)) {
+            return;
+        }
+        foreach ($citations as $citation) {
+            if (!is_array($citation)) {
+                continue;
+            }
+            $metadata = [];
+            if (array_key_exists("title", $citation)) {
+                $metadata["title"] = $citation["title"];
+            }
+            if (array_key_exists("location", $citation)) {
+                $metadata["location"] = $citation["location"];
+            }
+            if (array_key_exists("sourceContent", $citation)) {
+                $metadata["sourceContent"] = $citation["sourceContent"];
+            }
+            yield new ModelContentBlockDeltaEvent([
+                "type" => "citationsDelta",
+                "citations" => [$metadata],
+                "content" => [],
+            ]);
+        }
+    }
+
     /**
      * @param list<string> $encodedEvents
      * @return iterable<ModelStreamEvent>
@@ -1103,6 +1197,13 @@ final class BedrockModel extends Model
                     yield new ModelContentBlockDeltaEvent([
                         "type" => "toolUseInputDelta",
                         "input" => (string) ($delta["toolUse"]["input"] ?? ""),
+                    ]);
+                }
+                if (is_array($delta["citation"] ?? null)) {
+                    yield new ModelContentBlockDeltaEvent([
+                        "type" => "citationsDelta",
+                        "citations" => [$delta["citation"]],
+                        "content" => [],
                     ]);
                 }
                 if (is_array($delta["reasoningContent"] ?? null)) {

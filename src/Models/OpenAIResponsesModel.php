@@ -474,6 +474,35 @@ final class OpenAIResponsesModel extends Model
                 continue;
             }
 
+            if ($eventName === "response.output_text.annotation.added") {
+                $annotation = is_array($payload["annotation"] ?? null)
+                    ? $payload["annotation"]
+                    : [];
+                if (($annotation["type"] ?? null) !== "url_citation") {
+                    continue;
+                }
+                $citation = new ModelContentBlockDeltaEvent([
+                    "type" => "citationsDelta",
+                    "citations" => [[
+                        "title" => (string) ($annotation["title"] ?? ""),
+                        "location" => [
+                            "web" => [
+                                "url" => (string) ($annotation["url"] ?? ""),
+                            ],
+                        ],
+                    ]],
+                    "content" => [],
+                ]);
+                if (!$textOpen) {
+                    yield new ModelContentBlockStartEvent();
+                    yield $citation;
+                    yield new ModelContentBlockStopEvent();
+                    continue;
+                }
+                yield $citation;
+                continue;
+            }
+
             if ($eventName === "response.output_text.done") {
                 if ($textOpen) {
                     yield new ModelContentBlockStopEvent();

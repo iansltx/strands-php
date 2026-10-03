@@ -12,6 +12,7 @@ use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\TestCase;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Messages\AudioBlock;
+use Strands\Messages\CitationsBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\GuardContentBlock;
 use Strands\Messages\ImageBlock;
@@ -492,6 +493,81 @@ final class UpstreamBedrockPayloadTest extends TestCase
         self::assertSame("hidden", $message->content[1]->redactedContent);
         self::assertSame("done", $message->text());
         self::assertCount(3, $message->content);
+    }
+
+    public function testCitationsAreFilteredOnRequestAndAggregatedOnResponse(): void
+    {
+        $model = $this->model();
+        $request = $model->formatRequest([
+            Message::assistant(new CitationsBlock(
+                [[
+                    "title" => "Notes",
+                    "location" => ["documentPage" => ["documentIndex" => 0, "start" => 1, "end" => 2]],
+                    "sourceContent" => [["text" => "page"], ["ignored" => true]],
+                    "extra" => "drop",
+                ]],
+                [["text" => "cited"]],
+            )),
+        ]);
+
+        self::assertSame([
+            "citationsContent" => [
+                "citations" => [[
+                    "location" => ["documentPage" => ["documentIndex" => 0, "start" => 1, "end" => 2]],
+                    "sourceContent" => [["text" => "page"]],
+                    "title" => "Notes",
+                ]],
+                "content" => [["text" => "cited"]],
+            ],
+        ], $request["messages"][0]["content"][0]);
+
+        $history = [];
+        $streaming = $this->streamingModel($history, body: Json::encode([
+            "output" => [
+                "message" => [
+                    "role" => "assistant",
+                    "content" => [[
+                        "citationsContent" => [
+                            "content" => [["text" => "from bedrock"]],
+                            "citations" => [[
+                                "title" => "Source",
+                                "location" => ["web" => ["url" => "https://example.test"]],
+                            ]],
+                        ],
+                    ]],
+                ],
+            ],
+            "stopReason" => "end_turn",
+        ]));
+        $stream = $streaming->streamAggregated([Message::user("hi")]);
+        iterator_to_array($stream, false);
+        $block = $stream->getReturn()->message->content[0];
+
+        self::assertInstanceOf(CitationsBlock::class, $block);
+        self::assertSame("from bedrock", $stream->getReturn()->message->text());
+        self::assertSame("Source", $block->citations[0]["title"]);
+    }
+
+    public function testStreamingCitationDeltasStayWithTheTextBlock(): void
+    {
+        $history = [];
+        $model = $this->streamingModel($history, body: $this->jsonLines([
+            ["contentBlockStart" => ["start" => []]],
+            ["contentBlockDelta" => ["delta" => ["text" => "streamed"]]],
+            ["contentBlockDelta" => ["delta" => ["citation" => [
+                "title" => "Stream",
+                "location" => ["documentChar" => ["documentIndex" => 1, "start" => 0, "end" => 3]],
+            ]]]],
+            ["contentBlockStop" => []],
+            ["messageStop" => ["stopReason" => "end_turn"]],
+        ]));
+        $stream = $model->streamAggregated([Message::user("hi")]);
+        iterator_to_array($stream, false);
+        $block = $stream->getReturn()->message->content[0];
+
+        self::assertInstanceOf(CitationsBlock::class, $block);
+        self::assertSame("streamed", $stream->getReturn()->message->text());
+        self::assertSame("Stream", $block->citations[0]["title"]);
     }
 
     public function testTraceDisabledGuardrailStopRedactsInput(): void

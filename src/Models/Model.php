@@ -9,6 +9,7 @@ use Strands\Exceptions\ContextWindowOverflowError;
 use Strands\Exceptions\MaxTokensException;
 use Strands\Exceptions\ModelException;
 use Strands\Exceptions\ModelThrottledError;
+use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
@@ -278,6 +279,10 @@ abstract class Model
         $reasoningText = null;
         $reasoningSignature = null;
         $reasoningRedacted = null;
+        /** @var list<array<string, mixed>> $accumulatedCitations */
+        $accumulatedCitations = [];
+        /** @var list<array{text: string}> $accumulatedCitationContent */
+        $accumulatedCitationContent = [];
         $stoppedMessage = null;
         $finalStopReason = null;
         $metadata = null;
@@ -313,6 +318,8 @@ abstract class Model
                     $reasoningText = null;
                     $reasoningSignature = null;
                     $reasoningRedacted = null;
+                    $accumulatedCitations = [];
+                    $accumulatedCitationContent = [];
                     continue;
                 }
 
@@ -346,6 +353,28 @@ abstract class Model
                             $reasoningRedacted =
                                 (string) $delta["redactedContent"];
                         }
+                    } elseif ($type === "citationsDelta") {
+                        $citations = $delta["citations"] ?? [];
+                        if (is_array($citations)) {
+                            foreach ($citations as $citation) {
+                                if (is_array($citation)) {
+                                    $accumulatedCitations[] = $citation;
+                                }
+                            }
+                        }
+                        $citationContent = $delta["content"] ?? [];
+                        if (is_array($citationContent)) {
+                            foreach ($citationContent as $item) {
+                                if (
+                                    is_array($item) &&
+                                    is_string($item["text"] ?? null)
+                                ) {
+                                    $accumulatedCitationContent[] = [
+                                        "text" => $item["text"],
+                                    ];
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -378,6 +407,17 @@ abstract class Model
                             $reasoningSignature,
                             $reasoningRedacted,
                         );
+                    } elseif ($accumulatedCitations !== []) {
+                        $citationContent = $accumulatedCitationContent;
+                        if ($citationContent === [] && $accumulatedText !== "") {
+                            $citationContent = [["text" => $accumulatedText]];
+                        }
+                        $block = new CitationsBlock(
+                            $accumulatedCitations,
+                            $citationContent,
+                        );
+                        $accumulatedCitations = [];
+                        $accumulatedCitationContent = [];
                     } else {
                         $block = new TextBlock($accumulatedText);
                     }
@@ -762,6 +802,15 @@ abstract class Model
     {
         if ($block instanceof TextBlock) {
             return (int) ceil(strlen($block->text) / 4);
+        }
+
+        if ($block instanceof CitationsBlock) {
+            $total = 0;
+            foreach ($block->content as $item) {
+                $total += (int) ceil(strlen($item["text"]) / 4);
+            }
+
+            return $total;
         }
 
         if ($block instanceof ToolUseBlock) {

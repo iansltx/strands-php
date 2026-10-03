@@ -6,7 +6,9 @@ namespace Strands\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
 use Strands\Exceptions\MaxTokensException;
+use Strands\Messages\CitationsBlock;
 use Strands\Messages\Message;
+use Strands\Messages\Role;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Models\ModelContentBlockDeltaEvent;
@@ -67,6 +69,75 @@ final class ModelAggregationTest extends TestCase
 
         $this->expectException(MaxTokensException::class);
         iterator_to_array($stream, false);
+    }
+
+    public function testAggregatesCitationsOntoTheGeneratedText(): void
+    {
+        $model = new ScriptedModel([[
+            new ModelMessageStartEvent(Role::Assistant),
+            new ModelContentBlockStartEvent(),
+            new ModelContentBlockDeltaEvent(["type" => "textDelta", "text" => "cited"]),
+            new ModelContentBlockDeltaEvent([
+                "type" => "citationsDelta",
+                "citations" => [[
+                    "title" => "Notes",
+                    "location" => [
+                        "documentChar" => [
+                            "documentIndex" => 0,
+                            "start" => 1,
+                            "end" => 4,
+                        ],
+                    ],
+                ]],
+                "content" => [["text" => "grounded"]],
+            ]),
+            new ModelContentBlockStopEvent(),
+            new ModelMessageStopEvent(StopReason::EndTurn),
+        ]]);
+        $stream = $model->streamAggregated([Message::user("hi")]);
+        iterator_to_array($stream, false);
+        $block = $stream->getReturn()->message->content[0];
+
+        self::assertInstanceOf(CitationsBlock::class, $block);
+        self::assertSame("grounded", $stream->getReturn()->message->text());
+        self::assertSame([["text" => "grounded"]], $block->content);
+        self::assertSame("Notes", $block->citations[0]["title"]);
+    }
+
+    public function testCitationsWithoutTheirOwnTextUseTheStreamedText(): void
+    {
+        $model = new ScriptedModel([[
+            new ModelMessageStartEvent(Role::Assistant),
+            new ModelContentBlockStartEvent(),
+            new ModelContentBlockDeltaEvent(["type" => "textDelta", "text" => "cited"]),
+            new ModelContentBlockDeltaEvent([
+                "type" => "citationsDelta",
+                "citations" => [["title" => "Notes"]],
+                "content" => [],
+            ]),
+            new ModelContentBlockStopEvent(),
+            new ModelMessageStopEvent(StopReason::EndTurn),
+        ]]);
+        $stream = $model->streamAggregated([Message::user("hi")]);
+        iterator_to_array($stream, false);
+        $block = $stream->getReturn()->message->content[0];
+
+        self::assertInstanceOf(CitationsBlock::class, $block);
+        self::assertSame([["text" => "cited"]], $block->content);
+        self::assertSame("cited", $stream->getReturn()->message->text());
+    }
+
+    public function testCountTokensIncludesCitationText(): void
+    {
+        $model = new ScriptedModel([Events::text("ok")]);
+        $count = $model->countTokens([
+            Message::assistant(new CitationsBlock(
+                [["title" => "Notes"]],
+                [["text" => "12345678"]],
+            )),
+        ]);
+
+        self::assertSame(2, $count);
     }
 
     public function testCountTokensUsesPromptMessagesAndTools(): void

@@ -15,6 +15,7 @@ use Strands\Exceptions\MaxTokensException;
 use Strands\Exceptions\ModelException;
 use Strands\Exceptions\ModelThrottledError;
 use Strands\Messages\CachePointBlock;
+use Strands\Messages\CitationsBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
@@ -67,6 +68,35 @@ final class UpstreamProviderResponsesTest extends TestCase
         self::assertSame('input_image', $body['input'][0]['content'][1]['type']);
         self::assertSame('input_file', $body['input'][1]['output'][1]['type']);
         self::assertSame('report.pdf', $body['input'][1]['output'][1]['filename']);
+    }
+
+    public function testUrlCitationAnnotationsStayWithTheText(): void
+    {
+        $stream = $this->modelForSse([
+            ["type" => "response.output_text.delta", "delta" => "See the source"],
+            ["type" => "response.output_text.annotation.added", "annotation" => [
+                "type" => "url_citation",
+                "title" => "Docs",
+                "url" => "https://example.test/docs",
+            ]],
+            ["type" => "response.output_text.annotation.added", "annotation" => [
+                "type" => "file_citation",
+                "file_id" => "file_1",
+            ]],
+            ["type" => "response.output_text.done"],
+            ["type" => "response.completed", "response" => []],
+        ])->streamAggregated([]);
+        iterator_to_array($stream, false);
+        $block = $stream->getReturn()->message->content[0];
+
+        self::assertInstanceOf(CitationsBlock::class, $block);
+        self::assertSame("See the source", $stream->getReturn()->message->text());
+        self::assertSame("Docs", $block->citations[0]["title"]);
+        self::assertSame(
+            ["web" => ["url" => "https://example.test/docs"]],
+            $block->citations[0]["location"],
+        );
+        self::assertCount(1, $block->citations);
     }
 
     public function testFailedStreamMapsContextOverflow(): void

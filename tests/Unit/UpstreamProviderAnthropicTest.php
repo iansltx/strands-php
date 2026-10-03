@@ -12,6 +12,7 @@ use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use Strands\Messages\CachePointBlock;
+use Strands\Messages\CitationsBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\Message;
@@ -72,6 +73,87 @@ final class UpstreamProviderAnthropicTest extends TestCase
         self::assertSame('Thinking', $result->message->content[0]->text);
         self::assertSame('sig', $result->message->content[0]->signature);
         self::assertSame(9, $result->metadata?->usage?->totalTokens());
+    }
+
+    public function testCitationsStreamIntoTheTextBlockAndReplayAsText(): void
+    {
+        $history = [];
+        $events = [
+            ["type" => "content_block_start", "content_block" => ["type" => "text", "text" => ""]],
+            ["type" => "content_block_delta", "delta" => ["type" => "text_delta", "text" => "Answer"]],
+            ["type" => "content_block_delta", "delta" => ["type" => "citations_delta", "citation" => [
+                "type" => "char_location",
+                "document_title" => "Guide",
+                "cited_text" => "quoted",
+                "document_index" => 2,
+                "start_char_index" => 4,
+                "end_char_index" => 9,
+            ]]],
+            ["type" => "content_block_delta", "delta" => ["type" => "citations_delta", "citation" => [
+                "type" => "web_search_result_location",
+                "url" => "https://example.test/a",
+                "title" => "Example",
+            ]]],
+            ["type" => "content_block_delta", "delta" => ["type" => "citations_delta", "citation" => [
+                "type" => "unknown_location",
+            ]]],
+            ["type" => "content_block_stop"],
+            ["type" => "message_delta", "delta" => ["stop_reason" => "end_turn"]],
+            ["type" => "message_stop"],
+        ];
+        $model = $this->model($history, $events, sse: true);
+        $stream = $model->streamAggregated([]);
+        iterator_to_array($stream, false);
+        $block = $stream->getReturn()->message->content[0];
+
+        self::assertInstanceOf(CitationsBlock::class, $block);
+        self::assertSame("Answer", $stream->getReturn()->message->text());
+        self::assertCount(2, $block->citations);
+        self::assertSame("Guide", $block->citations[0]["title"]);
+        self::assertSame(
+            ["documentChar" => ["documentIndex" => 2, "start" => 4, "end" => 9]],
+            $block->citations[0]["location"],
+        );
+        self::assertSame([["text" => "quoted"]], $block->citations[0]["sourceContent"]);
+        self::assertSame(
+            ["web" => ["url" => "https://example.test/a", "domain" => "example.test"]],
+            $block->citations[1]["location"],
+        );
+
+        $replay = [];
+        iterator_to_array($this->model($replay, ["content" => []])->stream([
+            Message::assistant($block),
+        ]));
+        self::assertSame(
+            [["type" => "text", "text" => "Answer"]],
+            $this->body($replay)["messages"][0]["content"],
+        );
+    }
+
+    public function testNonStreamingTextCitationsAreAggregated(): void
+    {
+        $history = [];
+        $model = $this->model($history, ["content" => [[
+            "type" => "text",
+            "text" => "Answer",
+            "citations" => [[
+                "type" => "page_location",
+                "document_index" => 0,
+                "start_page_number" => 3,
+                "end_page_number" => 4,
+                "title" => "Manual",
+            ]],
+        ]], "stop_reason" => "end_turn"]);
+        $stream = $model->streamAggregated([]);
+        iterator_to_array($stream, false);
+        $block = $stream->getReturn()->message->content[0];
+
+        self::assertInstanceOf(CitationsBlock::class, $block);
+        self::assertSame("Answer", $stream->getReturn()->message->text());
+        self::assertSame(
+            ["documentPage" => ["documentIndex" => 0, "start" => 3, "end" => 4]],
+            $block->citations[0]["location"],
+        );
     }
 
     public function testNativeToolsAppendWithoutClobberingFunctionToolsOrConfiguration(): void

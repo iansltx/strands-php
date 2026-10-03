@@ -113,6 +113,11 @@ final readonly class Message implements \JsonSerializable
             if ($block instanceof TextBlock) {
                 $text .= $block->text;
             }
+            if ($block instanceof CitationsBlock) {
+                foreach ($block->content as $item) {
+                    $text .= $item["text"];
+                }
+            }
         }
 
         return $text;
