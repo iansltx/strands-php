@@ -22,6 +22,7 @@ final class AfterToolCallEvent extends HookEvent
         public ?StateStore $invocationState = null,
         public ?\Throwable $error = null,
         public ?string $cancelMessage = null,
+        public ?float $duration = null,
     ) {
     }
 

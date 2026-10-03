@@ -1304,6 +1304,7 @@ final class Agent implements AgentBase
                     $invocationState,
                     $result->error,
                     $cancelMessage,
+                    $cancel !== false ? null : $this->eventLoopMetrics->now() - $toolStartedAt,
                 );
                 $afterToolInterrupts = $this->hooks->dispatch($afterToolCall);
                 $this->assertNoUnexpectedInterrupts(
