@@ -19,9 +19,11 @@ final class McpConfigLoader
     public static function resolve(
         string|array|object $config,
         ?McpClientConfig $defaults = null,
+        bool $continueOnError = false,
+        bool $prefixWithServerName = false,
     ): array {
         $normalized = self::normalizeConfig($config);
-        $globalContinueOnError = $normalized["continueOnError"];
+        $globalContinueOnError = $normalized["continueOnError"] ?? $continueOnError;
         $resolved = [];
 
         foreach ($normalized["servers"] as $name => $server) {
@@ -40,7 +42,7 @@ final class McpConfigLoader
             $continueOnError = self::optionalBool(
                 $server,
                 "continueOnError",
-                $globalContinueOnError ?? false,
+                $globalContinueOnError,
             );
 
             if (self::optionalBool($server, "disabled", false)) {
@@ -52,6 +54,8 @@ final class McpConfigLoader
                     $name,
                     $server,
                     $defaults,
+                    $continueOnError,
+                    $prefixWithServerName,
                 );
                 $resolved[$name] = new McpResolvedServerConfig(
                     $name,
@@ -79,9 +83,11 @@ final class McpConfigLoader
     public static function load(
         string|array|object $config,
         ?McpClientConfig $defaults = null,
+        bool $continueOnError = false,
+        bool $prefixWithServerName = false,
     ): array {
         $clients = [];
-        foreach (self::resolve($config, $defaults) as $name => $server) {
+        foreach (self::resolve($config, $defaults, $continueOnError, $prefixWithServerName) as $name => $server) {
             $clients[$name] = $server->client();
         }
 
@@ -265,6 +271,8 @@ final class McpConfigLoader
         string $name,
         array $server,
         ?McpClientConfig $defaults,
+        bool $continueOnError,
+        bool $prefixWithServerName,
     ): McpClientConfig {
         $base = $defaults ?? new McpClientConfig(serverName: $name);
 
@@ -273,7 +281,9 @@ final class McpConfigLoader
             toolNamePrefix: self::optionalString(
                 $server,
                 "toolNamePrefix",
-                $base->toolNamePrefix,
+                $base->toolNamePrefix ?? ($prefixWithServerName
+                    ? (preg_replace('/[^a-zA-Z0-9_-]/', '_', $name) ?? $name) . '_'
+                    : null),
             ),
             requestTimeoutSeconds: self::optionalInt(
                 $server,
@@ -299,6 +309,7 @@ final class McpConfigLoader
             toolFilter: $base->toolFilter,
             elicitationHandler: $base->elicitationHandler,
             hooks: $base->hooks,
+            continueOnError: $continueOnError,
             taskExecution: self::taskExecutionConfig(
                 $server,
                 $base->taskExecution,

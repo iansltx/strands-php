@@ -18,7 +18,17 @@ final readonly class McpToolProvider
     public function tools(): array
     {
         $tools = [];
-        foreach ($this->client->listTools($this->config->toolFilter) as $remoteTool) {
+        try {
+            $remoteTools = $this->client->listTools($this->config->toolFilter);
+        } catch (\Throwable $exception) {
+            if (!$this->config->continueOnError) {
+                throw $exception;
+            }
+
+            return [];
+        }
+
+        foreach ($remoteTools as $remoteTool) {
             $tools[] = McpToolAdapter::fromRemoteTool(
                 $this->client,
                 $remoteTool,

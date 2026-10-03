@@ -27,6 +27,7 @@ final readonly class McpClientConfig
         public ?McpElicitationHandler $elicitationHandler = null,
         public ?HookRegistry $hooks = null,
         public ?McpTaskExecutionConfig $taskExecution = null,
+        public bool $continueOnError = false,
     ) {
         if ($serverName === "") {
             throw new \InvalidArgumentException(
