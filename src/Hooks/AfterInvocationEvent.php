@@ -19,6 +19,7 @@ final class AfterInvocationEvent extends HookEvent
         public ?AgentResult $result = null,
         public ?StateStore $invocationState = null,
         public string|ContentBlock|array|null $resume = null,
+        public ?\Throwable $error = null,
     ) {
     }
 

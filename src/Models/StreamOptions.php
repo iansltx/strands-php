@@ -22,6 +22,7 @@ final readonly class StreamOptions
         public ?StructuredOutputRequest $structuredOutput = null,
         public ?string $sessionId = null,
         public int $dynamicTrailingBlocks = 0,
+        public ?\Strands\Agent\CancellationSignal $cancellationSignal = null,
     ) {
     }
 }

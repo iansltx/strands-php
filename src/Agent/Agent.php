@@ -87,6 +87,12 @@ final class Agent implements AgentBase
 
     private bool $cancelled = false;
 
+    private ?CancellationToken $invocationCancellation = null;
+
+    private bool $invocationCleanupDispatched = false;
+
+    private ?StateStore $activeInvocationState = null;
+
     /** @var string|list<ContentBlock>|null */
     private string|array|null $systemPrompt;
 
@@ -327,8 +333,12 @@ final class Agent implements AgentBase
 
         $this->isInvoking = true;
         $this->cancelled = false;
+        $this->invocationCleanupDispatched = false;
+        $error = null;
 
         try {
+            $this->activeInvocationState = new StateStore($options !== null ? $options->invocationState : []);
+            $this->invocationCancellation = new CancellationToken($options?->cancellationSignal);
             $this->eventLoopMetrics->resetUsageMetrics();
             $currentInput = $input;
 
@@ -349,8 +359,28 @@ final class Agent implements AgentBase
 
                 $currentInput = $this->resumeInput;
             }
+        } catch (\Throwable $exception) {
+            $error = $exception;
+            throw $exception;
         } finally {
-            $this->isInvoking = false;
+            try {
+                if (!$this->invocationCleanupDispatched) {
+                    $this->invocationCleanupDispatched = true;
+                    $event = new AfterInvocationEvent(
+                        $this,
+                        $this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage(),
+                        invocationState: $this->activeInvocationState,
+                        error: $error,
+                    );
+                    $interrupts = $this->hooks->dispatch($event);
+                    $this->assertNoUnexpectedInterrupts($interrupts, 'afterInvocation');
+                }
+            } finally {
+                $this->cancelled = $this->isCancelled();
+                $this->invocationCancellation = null;
+                $this->activeInvocationState = null;
+                $this->isInvoking = false;
+            }
         }
     }
 
@@ -384,8 +414,12 @@ final class Agent implements AgentBase
 
         $this->isInvoking = true;
         $this->cancelled = false;
+        $this->invocationCleanupDispatched = false;
+        $error = null;
 
         try {
+            $this->invocationCancellation = new CancellationToken($this->pendingInvocation->options?->cancellationSignal);
+            $this->activeInvocationState = new StateStore($this->pendingInvocation->invocationState);
             $this->interruptState->resume($responses);
             $this->eventLoopMetrics->resetUsageMetrics();
             yield $this->emit(
@@ -420,8 +454,28 @@ final class Agent implements AgentBase
             }
 
             return $result;
+        } catch (\Throwable $exception) {
+            $error = $exception;
+            throw $exception;
         } finally {
-            $this->isInvoking = false;
+            try {
+                if (!$this->invocationCleanupDispatched) {
+                    $this->invocationCleanupDispatched = true;
+                    $event = new AfterInvocationEvent(
+                        $this,
+                        $this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage(),
+                        invocationState: $this->activeInvocationState,
+                        error: $error,
+                    );
+                    $interrupts = $this->hooks->dispatch($event);
+                    $this->assertNoUnexpectedInterrupts($interrupts, 'afterInvocation');
+                }
+            } finally {
+                $this->cancelled = $this->isCancelled();
+                $this->invocationCancellation = null;
+                $this->activeInvocationState = null;
+                $this->isInvoking = false;
+            }
         }
     }
 
@@ -462,12 +516,19 @@ final class Agent implements AgentBase
     {
         if ($this->isInvoking) {
             $this->cancelled = true;
+            $this->invocationCancellation?->cancel();
         }
     }
 
+    /** @phpstan-impure */
     public function isCancelled(): bool
     {
-        return $this->cancelled;
+        return $this->cancelled || ($this->invocationCancellation?->isCancelled() ?? false);
+    }
+
+    public function currentCancellationSignal(): ?CancellationSignal
+    {
+        return $this->invocationCancellation;
     }
 
     /** @param array<string, mixed> $input */
@@ -693,6 +754,8 @@ final class Agent implements AgentBase
         $invocationState ??= new StateStore(
             $options !== null ? $options->invocationState : [],
         );
+        $this->invocationCleanupDispatched = false;
+        $this->activeInvocationState = $invocationState;
         $beforeInvocation = new BeforeInvocationEvent(
             $this,
             $invocationState,
@@ -874,7 +937,7 @@ final class Agent implements AgentBase
                 break;
             }
 
-            if ($this->cancelled) {
+            if ($this->isCancelled()) {
                 $stopReason = StopReason::Cancelled;
                 break;
             }
@@ -891,10 +954,16 @@ final class Agent implements AgentBase
 
             $modelAttempt = 1;
             while (true) {
+                if ($this->isCancelled()) {
+                    $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+
+                    return $this->finalizeResult($lastMessage, StopReason::Cancelled, $invocationState, $structuredOutput);
+                }
                 $messagesForModel = $this->messagesForModel();
                 $streamOptions = new StreamOptions(
                     systemPrompt: $this->systemPrompt,
                     sessionId: $this->sessionId(),
+                    cancellationSignal: $this->currentCancellationSignal(),
                     toolSpecs: $registry->specs(),
                     toolChoice: $options?->toolChoice,
                     modelState: $this->modelState,
@@ -977,7 +1046,7 @@ final class Agent implements AgentBase
                     );
 
                     foreach ($aggregator as $event) {
-                        if ($this->cancelled) {
+                        if ($this->isCancelled()) {
                             $stopReason = StopReason::Cancelled;
                             $this->eventLoopMetrics->endCycle(
                                 $cycleStartTime,
@@ -1260,6 +1329,13 @@ final class Agent implements AgentBase
             &$completedResults,
         ): Generator {
             while (true) {
+                if ($this->isCancelled()) {
+                    $result = new ToolResultBlock($toolUse->toolUseId, 'error', [new TextBlock('Tool execution cancelled')]);
+                    $completedResults[] = $result;
+                    yield new AgentEvent('toolResult', $result->toArray());
+
+                    return $result;
+                }
                 $selectedTool = $registry->get($toolUse->name);
                 $beforeToolCall = new BeforeToolCallEvent(
                     $this,
@@ -1398,10 +1474,10 @@ final class Agent implements AgentBase
         };
 
         try {
-            if ($beforeTools->cancel !== false || $this->cancelled) {
+            if ($beforeTools->cancel !== false || $this->isCancelled()) {
                 $cancelMessage = is_string($beforeTools->cancel)
                     ? $beforeTools->cancel
-                    : ($this->cancelled ? 'Tool execution cancelled' : 'Tool cancelled by hook');
+                    : ($this->isCancelled() ? 'Tool execution cancelled' : 'Tool cancelled by hook');
                 foreach ($toolUses as $toolUse) {
                     $result = new ToolResultBlock($toolUse->toolUseId, 'error', [new TextBlock($cancelMessage)]);
                     $completedResults[] = $result;
@@ -1453,7 +1529,7 @@ final class Agent implements AgentBase
         }
 
         $generator = $tool->stream(
-            new ToolContext($toolUse, $this, $invocationState),
+            new ToolContext($toolUse, $this, $invocationState, $this->currentCancellationSignal()),
         );
         foreach ($generator as $toolEvent) {
             if ($toolEvent instanceof ToolStreamEvent) {
@@ -1499,6 +1575,7 @@ final class Agent implements AgentBase
             $agentResult,
             $invocationState,
         );
+        $this->invocationCleanupDispatched = true;
         $afterInvocationInterrupts = $this->hooks->dispatch($afterInvocation);
         $this->assertNoUnexpectedInterrupts(
             $afterInvocationInterrupts,
