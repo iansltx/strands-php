@@ -217,6 +217,7 @@ abstract class Model
         $finalStopReason = null;
         $metadata = null;
         $redactionMessage = null;
+        $toolInputError = null;
 
         try {
             foreach ($this->stream($messages, $options) as $event) {
@@ -275,15 +276,15 @@ abstract class Model
                 if ($event instanceof ModelContentBlockStopEvent) {
                     $block = null;
                     if ($toolUseId !== "") {
-                        $input =
-                            $accumulatedToolInput === ""
+                        try {
+                            $input = $accumulatedToolInput === ""
                                 ? []
-                                : json_decode(
-                                    $accumulatedToolInput,
-                                    true,
-                                    512,
-                                    JSON_THROW_ON_ERROR,
-                                );
+                                : json_decode($accumulatedToolInput, true, 512, JSON_THROW_ON_ERROR);
+                        } catch (\JsonException $exception) {
+                            // A provider may report max_tokens after stopping an incomplete tool block.
+                            $toolInputError = $exception;
+                            continue;
+                        }
                         $block = new ToolUseBlock(
                             $toolName,
                             $toolUseId,
@@ -377,6 +378,10 @@ abstract class Model
                 "Model reached maximum token limit.",
                 $stoppedMessage,
             );
+        }
+
+        if ($toolInputError !== null) {
+            throw new ModelException("Unable to parse tool use JSON: " . $toolInputError->getMessage(), 0, $toolInputError);
         }
 
         return new StreamResult(

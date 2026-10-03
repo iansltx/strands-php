@@ -383,7 +383,9 @@ class OpenAICompatibleModel extends Model
                             $block->source["bytes"],
                             $mimeType,
                         ),
-                        "filename" => $block->name,
+                        "filename" => str_ends_with($block->name, "." . $block->format)
+                            ? $block->name
+                            : $block->name . "." . $block->format,
                     ],
                 ],
             ];

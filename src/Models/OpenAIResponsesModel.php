@@ -7,12 +7,21 @@ namespace Strands\Models;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
+use Strands\Messages\CachePointBlock;
+use Strands\Messages\CitationsBlock;
+use Strands\Messages\ContentBlock;
+use Strands\Messages\DocumentBlock;
+use Strands\Messages\ImageBlock;
+use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
 use Strands\Support\Json;
+use Strands\Support\Media;
 
 final class OpenAIResponsesModel extends Model
 {
@@ -72,23 +81,19 @@ final class OpenAIResponsesModel extends Model
             $requestOptions["stream"] = true;
         }
 
-        $response = $this->client->request(
-            "POST",
-            "/v1/responses",
-            $requestOptions,
-        );
-        $rawBody = (string) $response->getBody();
-        if (ProviderStreamDecoder::isSse($rawBody)) {
-            yield from $this->streamResponsesSse($rawBody, $started, $options);
+        try {
+            $response = $this->client->request("POST", "/v1/responses", $requestOptions);
+            $rawBody = (string) $response->getBody();
+            if (ProviderStreamDecoder::isSse($rawBody)) {
+                yield from $this->streamResponsesSse($rawBody, $started, $options);
 
-            return;
+                return;
+            }
+
+            yield from $this->emitResponsesPayload(Json::decodeObject($rawBody), $started, $options);
+        } catch (\Throwable $exception) {
+            throw $this->mapProviderException($exception, "openai");
         }
-
-        yield from $this->emitResponsesPayload(
-            Json::decodeObject($rawBody),
-            $started,
-            $options,
-        );
     }
 
     /**
@@ -158,36 +163,120 @@ final class OpenAIResponsesModel extends Model
         $formatted = [];
         foreach ($messages as $message) {
             $parts = [];
+            $toolCalls = [];
+            $toolResults = [];
             foreach ($message->content as $block) {
                 if ($block instanceof ToolResultBlock) {
-                    $parts[] = [
+                    $toolResults[] = [
                         "type" => "function_call_output",
                         "call_id" => $block->toolUseId,
-                        "output" => $this->stringifyToolResult($block),
+                        "output" => $this->formatToolResultOutput($block),
                     ];
                     continue;
                 }
-
-                $text =
-                    $block instanceof TextBlock
-                        ? $block->text
-                        : Json::encode($block->toArray());
-                $parts[] = [
-                    "type" =>
-                        $message->role === Role::Assistant
-                            ? "output_text"
-                            : "input_text",
-                    "text" => $text,
-                ];
+                if ($block instanceof ToolUseBlock) {
+                    $toolCalls[] = [
+                        "type" => "function_call",
+                        "call_id" => $block->toolUseId,
+                        "name" => $block->name,
+                        "arguments" => Json::encode($block->input),
+                    ];
+                    continue;
+                }
+                $part = $this->formatInputPart($block);
+                if ($part !== null) {
+                    $parts[] = $part;
+                }
             }
 
-            $formatted[] = [
-                "role" => $message->role->value,
-                "content" => $parts,
-            ];
+            // Preserve adjacency between previous assistant calls and user tool results.
+            array_push($formatted, ...$toolResults);
+            if ($message->role === Role::Assistant) {
+                $texts = [];
+                foreach ($parts as $part) {
+                    if (($part["type"] ?? null) === "input_text") {
+                        $texts[] = (string) $part["text"];
+                    }
+                }
+                $text = implode("\n", $texts);
+                if ($text !== "") {
+                    $formatted[] = ["role" => "assistant", "content" => $text];
+                }
+            } elseif ($parts !== []) {
+                $formatted[] = ["role" => $message->role->value, "content" => $parts];
+            }
+            array_push($formatted, ...$toolCalls);
         }
 
         return $formatted;
+    }
+
+    /** @return array<string, mixed>|null */
+    private function formatInputPart(ContentBlock $block): ?array
+    {
+        if ($block instanceof CachePointBlock || $block instanceof ReasoningBlock) {
+            return null;
+        }
+        if ($block instanceof ImageBlock) {
+            if (isset($block->source["location"])) {
+                return null;
+            }
+            $url = $block->source["url"] ?? null;
+            if (isset($block->source["bytes"])) {
+                $url = Media::dataUrl($block->source["bytes"], Media::mimeTypeForFormat($block->format));
+            }
+
+            return is_string($url) ? ["type" => "input_image", "image_url" => $url] : null;
+        }
+        if ($block instanceof DocumentBlock) {
+            if (isset($block->source["location"])) {
+                return null;
+            }
+            if (isset($block->source["bytes"])) {
+                $suffix = "." . $block->format;
+
+                return [
+                    "type" => "input_file",
+                    "filename" => str_ends_with($block->name, $suffix) ? $block->name : $block->name . $suffix,
+                    "file_data" => Media::dataUrl($block->source["bytes"], Media::mimeTypeForFormat($block->format)),
+                ];
+            }
+            $text = $block->source["text"] ?? null;
+            if ($text === null && isset($block->source["content"])) {
+                $text = implode("", array_column($block->source["content"], "text"));
+            }
+
+            return is_string($text) ? ["type" => "input_text", "text" => $text] : null;
+        }
+        if ($block instanceof CitationsBlock) {
+            return ["type" => "input_text", "text" => implode("", array_column($block->content, "text"))];
+        }
+        $text = match (true) {
+            $block instanceof TextBlock => $block->text,
+            $block instanceof JsonBlock => Json::encode($block->json),
+            default => Json::encode($block->toArray()),
+        };
+
+        return ["type" => "input_text", "text" => $text];
+    }
+
+    /** @return string|list<array<string, mixed>> */
+    private function formatToolResultOutput(ToolResultBlock $result): string|array
+    {
+        $parts = [];
+        $hasMedia = false;
+        foreach ($result->content as $block) {
+            $part = $this->formatInputPart($block);
+            if ($part !== null) {
+                $parts[] = $part;
+                $hasMedia = $hasMedia || ($part["type"] ?? null) !== "input_text";
+            }
+        }
+        if ($hasMedia) {
+            return $parts;
+        }
+
+        return implode("\n", array_column($parts, "text"));
     }
 
     /** @return list<array<string, mixed>>|null */
@@ -215,19 +304,6 @@ final class OpenAIResponsesModel extends Model
         }, $toolSpecs);
     }
 
-    private function stringifyToolResult(ToolResultBlock $toolResult): string
-    {
-        $chunks = [];
-        foreach ($toolResult->content as $block) {
-            $chunks[] =
-                $block instanceof TextBlock
-                    ? $block->text
-                    : Json::encode($block->toArray());
-        }
-
-        return implode("\n", $chunks);
-    }
-
     /**
      * @param array<string, mixed> $data
      * @return iterable<ModelStreamEvent>
@@ -237,6 +313,10 @@ final class OpenAIResponsesModel extends Model
         int|float $started,
         ?StreamOptions $options,
     ): iterable {
+        $this->throwIfProviderErrorResponse($data, "openai");
+        if (($data["status"] ?? null) === "failed") {
+            throw new \Strands\Exceptions\ModelException("OpenAI Responses request failed.");
+        }
         if ($options?->modelState !== null && isset($data["id"])) {
             $options->modelState->set("response_id", (string) $data["id"]);
         }
@@ -279,7 +359,9 @@ final class OpenAIResponsesModel extends Model
         }
 
         yield new ModelMessageStopEvent(
-            $toolUse ? StopReason::ToolUse : StopReason::EndTurn,
+            ($data["incomplete_details"]["reason"] ?? null) === "max_output_tokens"
+                ? StopReason::MaxTokens
+                : ($toolUse ? StopReason::ToolUse : StopReason::EndTurn),
             $this->extractAdditionalResponseFields($data),
         );
 
@@ -323,6 +405,22 @@ final class OpenAIResponsesModel extends Model
                     "response_id",
                     (string) $response["id"],
                 );
+            }
+
+            if ($eventName === "response.failed" || $eventName === "error") {
+                $failure = $eventName === "response.failed" ? $response : ["error" => $payload];
+                $this->throwIfProviderErrorResponse($failure, "openai");
+                throw new \Strands\Exceptions\ModelException("OpenAI Responses stream failed.");
+            }
+            if ($eventName === "response.incomplete") {
+                $completedResponse = $response;
+                if (($response["incomplete_details"]["reason"] ?? null) === "max_output_tokens") {
+                    $stopReason = StopReason::MaxTokens;
+                }
+                if (is_array($response["usage"] ?? null)) {
+                    $usage = Usage::fromArray($response["usage"]);
+                }
+                break;
             }
 
             if ($eventName === "response.output_text.delta") {
@@ -424,10 +522,6 @@ final class OpenAIResponsesModel extends Model
                 }
                 continue;
             }
-
-            if ($eventName === "response.failed") {
-                $stopReason = StopReason::Error;
-            }
         }
 
         if ($textOpen || $toolOpen) {
@@ -435,7 +529,7 @@ final class OpenAIResponsesModel extends Model
         }
 
         yield new ModelMessageStopEvent(
-            $toolUse ? StopReason::ToolUse : $stopReason,
+            $stopReason === StopReason::MaxTokens ? $stopReason : ($toolUse ? StopReason::ToolUse : $stopReason),
             $this->extractAdditionalResponseFields($completedResponse),
         );
         if ($usage instanceof Usage) {
