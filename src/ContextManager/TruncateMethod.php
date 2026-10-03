@@ -1,0 +1,146 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\ContextManager;
+
+use Strands\Messages\ContentBlock;
+use Strands\Messages\JsonBlock;
+use Strands\Messages\TextBlock;
+use Strands\Messages\ToolResultBlock;
+use Strands\Session\SessionCodec;
+use Strands\Support\Json;
+
+/**
+ * Truncate reduction method.
+ *
+ * Replaces content with a preview (head, tail, or head-tail).
+ */
+final class TruncateMethod
+{
+    public const DEFAULT_PREVIEW_TOKENS = 1000;
+
+    public const CHARS_PER_TOKEN = 4;
+
+    /**
+     * Build a head/tail preview of the text, or return the original if within budget.
+     */
+    public static function buildPreview(
+        string $fullText,
+        int $blockCount,
+        ?TruncateConfig $config = null,
+    ): string {
+        $config ??= new TruncateConfig();
+        $previewTokens = max(0, $config->previewTokens);
+        $previewChars = $previewTokens * self::CHARS_PER_TOKEN;
+        $totalChars = strlen($fullText);
+
+        if ($totalChars <= $previewChars) {
+            return $fullText;
+        }
+
+        $headShare = match ($config->preview) {
+            TruncatePreview::Head => 1.0,
+            TruncatePreview::Tail => 0.0,
+            TruncatePreview::HeadTail => 0.6,
+        };
+        $headChars = (int) ($previewChars * $headShare);
+        $tailChars = $previewChars - $headChars;
+        $head = substr($fullText, 0, $headChars);
+        $tail = $tailChars > 0 ? substr($fullText, -$tailChars) : '';
+        $elided = $totalChars - $headChars - $tailChars;
+        $marker = sprintf('[... %s chars elided ...]', number_format($elided));
+        $preview = implode("\n\n", array_values(array_filter(
+            [$head, $marker, $tail],
+            static fn (string $part): bool => $part !== '',
+        )));
+        $blocksWord = $blockCount === 1 ? 'block' : 'blocks';
+        $approxTokens = number_format((int) ceil($totalChars / self::CHARS_PER_TOKEN));
+        $result = sprintf(
+            '[Truncated: %d %s, ~%s tokens]',
+            $blockCount,
+            $blocksWord,
+            $approxTokens,
+        ) . "\n\n" . $preview;
+
+        if (strlen($result) >= $totalChars) {
+            return $fullText;
+        }
+
+        return $result;
+    }
+
+    /**
+     * Truncate textual content in a ToolResult, preserving opaque blocks.
+     */
+    public static function truncateToolResult(ToolResultBlock $block, ?TruncateConfig $config = null): ToolResultBlock
+    {
+        $textual = [];
+        $opaque = [];
+
+        foreach ($block->content as $item) {
+            if ($item instanceof TextBlock) {
+                $textual[] = $item->text;
+            } elseif ($item instanceof JsonBlock) {
+                $textual[] = self::prettyJson($item->json);
+            } else {
+                $opaque[] = $item;
+            }
+        }
+
+        if ($textual === []) {
+            return $block;
+        }
+
+        $fullText = implode("\n", $textual);
+        $preview = self::buildPreview($fullText, count($textual), $config);
+        if ($preview === $fullText) {
+            return $block;
+        }
+
+        return new ToolResultBlock(
+            $block->toolUseId,
+            $block->status,
+            [new TextBlock($preview), ...$opaque],
+            $block->error,
+        );
+    }
+
+    /**
+     * Truncate a text ContentBlock, or return the original if within budget.
+     */
+    public static function truncateTextBlock(TextBlock $block, ?TruncateConfig $config = null): ContentBlock
+    {
+        $preview = self::buildPreview($block->text, 1, $config);
+        if ($preview === $block->text) {
+            return $block;
+        }
+
+        return new TextBlock($preview);
+    }
+
+    /**
+     * Render a JSON payload with two-space indentation and unescaped
+     * slashes/unicode. JSON_PRETTY_PRINT indents four spaces; collapse the
+     * leading indentation groups to match the two-space layout.
+     */
+    private static function prettyJson(mixed $value): string
+    {
+        $encoded = json_encode(
+            $value,
+            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+        );
+        if ($encoded === false) {
+            // Non-UTF8 payloads stay renderable once byte-safe encoded.
+            $encoded = Json::encode(SessionCodec::encode($value));
+        }
+
+        $collapsed = preg_replace_callback(
+            '/^(?: {4})+/m',
+            static fn (array $match): string => str_repeat(' ', intdiv(strlen((string) $match[0]), 2)),
+            $encoded,
+        );
+
+        return $collapsed ?? $encoded;
+    }
+}
