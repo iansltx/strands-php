@@ -38,6 +38,8 @@ abstract class Model
         "exceeds the maximum number of tokens",
         "request too large",
         "max_tokens exceeded",
+        "input_tokens + max_tokens",
+        "input tokens + max tokens",
     ];
 
     /** @var list<string> */
@@ -145,9 +147,34 @@ abstract class Model
 
     public function modelId(): ?string
     {
-        return isset($this->config["modelId"])
-            ? (string) $this->config["modelId"]
-            : null;
+        $modelId = $this->configValue("modelId", "model_id");
+
+        return is_string($modelId) ? $modelId : null;
+    }
+
+    public function contextWindowLimit(): ?int
+    {
+        $limit = $this->configValue("contextWindowLimit", "context_window_limit");
+        if (array_key_exists("contextWindowLimit", $this->config) || array_key_exists("context_window_limit", $this->config)) {
+            return is_int($limit) && $limit > 0 ? $limit : null;
+        }
+        if (
+            $this instanceof BedrockModel || $this instanceof AnthropicModel || $this instanceof OpenAIModel
+            || $this instanceof OpenAIResponsesModel || $this instanceof GeminiModel || $this instanceof MistralModel
+        ) {
+            return ModelMetadata::contextWindowLimit($this->modelId() ?? "");
+        }
+
+        return null;
+    }
+
+    public function estimateUtilization(int $inputTokens): float
+    {
+        if ($inputTokens < 0) {
+            throw new \InvalidArgumentException("Input token count cannot be negative.");
+        }
+
+        return $inputTokens / ($this->contextWindowLimit() ?? ModelMetadata::DEFAULT_CONTEXT_WINDOW_LIMIT);
     }
 
     public function isStateful(): bool

@@ -20,6 +20,8 @@ final readonly class StreamOptions
         public ?ToolChoice $toolChoice = null,
         public ?StateStore $modelState = null,
         public ?StructuredOutputRequest $structuredOutput = null,
+        public ?string $sessionId = null,
+        public int $dynamicTrailingBlocks = 0,
     ) {
     }
 }
