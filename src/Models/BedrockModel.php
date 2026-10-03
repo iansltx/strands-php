@@ -183,6 +183,20 @@ final class BedrockModel extends Model
             return;
         }
 
+        if (
+            AwsEventStreamDecoder::shouldDecode(
+                $rawBody,
+                $response->getHeaderLine("content-type"),
+            )
+        ) {
+            yield from $this->streamBedrockEvents(
+                AwsEventStreamDecoder::bedrockEvents($rawBody),
+                $started,
+            );
+
+            return;
+        }
+
         if (!ProviderStreamDecoder::isSingleJsonDocument($rawBody)) {
             yield from $this->streamBedrockEvents(
                 array_map(
