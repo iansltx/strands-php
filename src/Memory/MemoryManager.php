@@ -5,9 +5,14 @@ declare(strict_types=1);
 namespace Strands\Memory;
 
 use Strands\Agent\Agent;
+use Strands\Hooks\MessageAddedEvent;
 use Strands\Injection\InjectionContext;
 use Strands\Injection\InjectionTrigger;
 use Strands\Injection\MessageInjection;
+use Strands\Memory\Extraction\ExtractionBinding;
+use Strands\Memory\Extraction\ExtractionCoordinator;
+use Strands\Memory\Extraction\ExtractionResolver;
+use Strands\Memory\Extraction\ExtractionTriggerContext;
 use Strands\Messages\Role;
 use Strands\Models\Model;
 use Strands\Plugins\Plugin;
@@ -27,6 +32,11 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
     private readonly Telemetry $telemetry;
     private readonly MemoryInjectionConfig|false $injection;
 
+    /** @var list<ExtractionBinding> */
+    private readonly array $extractionStores;
+
+    private ?ExtractionCoordinator $coordinator = null;
+
     /**
      * @param list<MemoryStore> $stores
      */
@@ -45,11 +55,16 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
             if (isset($this->stores[$config->name])) {
                 throw new \InvalidArgumentException('Duplicate memory store: ' . $config->name);
             }
-            if ($config->writable && !$store instanceof WritableMemoryStore) {
+            if (
+                $config->writable
+                && !$store instanceof WritableMemoryStore
+                && !$store instanceof AddMessagesMemoryStore
+            ) {
                 throw new \InvalidArgumentException('Writable memory store has no write sink: ' . $config->name);
             }
             $this->stores[$config->name] = $store;
         }
+        $this->extractionStores = $this->resolveExtractionStores($stores);
         $this->telemetry = $telemetry ?? Telemetry::current();
         $this->injection = $injection === true ? new MemoryInjectionConfig() : $injection;
         if ($addTool !== false) {
@@ -85,6 +100,7 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
         foreach ($this->tools() as $tool) {
             $agent->toolRegistry()->add($tool);
         }
+        $this->initExtraction($agent);
         if ($this->injection !== false) {
             $config = $this->injection;
             (new ContextInjector($this->provideContext(...), $this->name() . ':injection', $config->trigger))->initialize($agent);
@@ -93,6 +109,7 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
 
     public function flush(): void
     {
+        $this->coordinator?->flush();
         $errors = [];
         foreach ($this->stores as $store) {
             if (!$store instanceof FlushableMemoryStore) {
@@ -289,6 +306,86 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
         return $names;
     }
 
+    /**
+     * Resolve each store's extraction setting, validating the shapes the
+     * coordinator needs to wire (writable, triggers, and the matching write
+     * sinks).
+     *
+     * @param list<MemoryStore> $stores
+     * @return list<ExtractionBinding>
+     */
+    private function resolveExtractionStores(array $stores): array
+    {
+        $bindings = [];
+        foreach ($stores as $store) {
+            $config = $store->config();
+            $resolved = ExtractionResolver::resolve($config->extraction, $store);
+            if ($resolved === null) {
+                continue;
+            }
+            if (!$config->writable) {
+                throw new \InvalidArgumentException(
+                    "MemoryManager: store '{$config->name}' has extraction config but is not writable",
+                );
+            }
+            if ($resolved->triggers === []) {
+                throw new \InvalidArgumentException(
+                    "MemoryManager: store '{$config->name}' has extraction config but no triggers",
+                );
+            }
+            // Each extraction shape needs its matching write sink. An extractor
+            // produces discrete entries written via add; without an extractor the
+            // raw message batch goes to addMessages.
+            if ($resolved->extractor !== null && !$store instanceof WritableMemoryStore) {
+                throw new \InvalidArgumentException(
+                    "MemoryManager: store '{$config->name}' has an extractor but no add method "
+                        . '(extracted entries are written via add)',
+                );
+            }
+            if ($resolved->extractor === null && !$store instanceof AddMessagesMemoryStore) {
+                throw new \InvalidArgumentException(
+                    "MemoryManager: store '{$config->name}' has extraction config without an extractor "
+                        . 'but no add_messages method',
+                );
+            }
+            $bindings[] = new ExtractionBinding($store, $resolved);
+        }
+
+        return $bindings;
+    }
+
+    /**
+     * Wire background extraction for stores configured with extraction. Buffers
+     * every message the agent produces and attaches each store's triggers. A
+     * no-op when no store uses extraction.
+     */
+    private function initExtraction(Agent $agent): void
+    {
+        if ($this->extractionStores === []) {
+            return;
+        }
+
+        $coordinator = new ExtractionCoordinator($this->extractionStores, $agent->model());
+        $this->coordinator = $coordinator;
+
+        // Buffer every message so extraction has its own copy to save from.
+        $agent->addHook(MessageAddedEvent::class, static function (object $event) use ($coordinator): void {
+            if ($event instanceof MessageAddedEvent) {
+                $coordinator->record($event->message);
+            }
+        });
+
+        foreach ($this->extractionStores as $binding) {
+            $triggerContext = new ExtractionTriggerContext(
+                $agent,
+                $this->makeFire($coordinator, $binding->store),
+            );
+            foreach ($binding->config->triggers as $trigger) {
+                $trigger->attach($triggerContext);
+            }
+        }
+    }
+
     private function provideContext(InjectionContext $context): ?string
     {
         $config = $this->injection;
@@ -322,5 +419,15 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
             $escape($entry->storeName ?? '') . '">' . $escape($entry->content) . '</entry>', $entries);
 
         return "<memory>\n" . implode("\n", $lines) . "\n</memory>";
+    }
+
+    /**
+     * Build a zero-arg fire callback bound to a specific store.
+     */
+    private function makeFire(ExtractionCoordinator $coordinator, MemoryStore $store): \Closure
+    {
+        return static function () use ($coordinator, $store): void {
+            $coordinator->schedule($store);
+        };
     }
 }
