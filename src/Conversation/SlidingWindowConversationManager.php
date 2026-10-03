@@ -13,6 +13,11 @@ final class SlidingWindowConversationManager implements ConversationManager
 
     private ?float $compressionThreshold;
 
+    private bool $pinFirstApplied = false;
+
+    /** @var list<string>|null */
+    private ?array $pinnedFingerprints = null;
+
     /**
      * @param array<string, mixed>|bool|null $proactiveCompression
      */
@@ -22,10 +27,16 @@ final class SlidingWindowConversationManager implements ConversationManager
         array|bool|null $proactiveCompression = null,
         private ?Model $tokenCountingModel = null,
         private ?int $contextWindowLimit = null,
+        private ?int $pinFirst = null,
     ) {
         if ($windowSize < 1) {
             throw new \InvalidArgumentException(
                 "Window size must be at least 1.",
+            );
+        }
+        if ($pinFirst !== null && $pinFirst < 0) {
+            throw new \InvalidArgumentException(
+                "pinFirst must be zero or greater.",
             );
         }
 
@@ -40,7 +51,7 @@ final class SlidingWindowConversationManager implements ConversationManager
      */
     public function prepareMessages(array $messages): array
     {
-        $prepared = array_values($messages);
+        $prepared = $this->withConfiguredPins(array_values($messages));
         if (
             ConversationMessageUtils::shouldProactivelyCompress(
                 $prepared,
@@ -75,7 +86,7 @@ final class SlidingWindowConversationManager implements ConversationManager
         array $messages,
         ?\Throwable $overflow = null,
     ): array {
-        $messages = array_values($messages);
+        $messages = $this->withConfiguredPins(array_values($messages));
 
         if ($overflow !== null && $this->shouldTruncateResults) {
             $truncated = ConversationMessageUtils::truncateOldestToolResult(
@@ -137,6 +148,12 @@ final class SlidingWindowConversationManager implements ConversationManager
             "compression_threshold" => $this->compressionThreshold,
             "contextWindowLimit" => $this->contextWindowLimit,
             "context_window_limit" => $this->contextWindowLimit,
+            "pinFirst" => $this->pinFirst,
+            "pin_first" => $this->pinFirst,
+            "pinFirstApplied" => $this->pinFirstApplied,
+            "pin_first_applied" => $this->pinFirstApplied,
+            "pinnedFingerprints" => $this->pinnedFingerprints,
+            "pinned_fingerprints" => $this->pinnedFingerprints,
         ];
     }
 
@@ -193,5 +210,43 @@ final class SlidingWindowConversationManager implements ConversationManager
                     $contextWindowLimit > 0 ? $contextWindowLimit : null;
             }
         }
+
+        $pinFirst = $state["pinFirst"] ?? ($state["pin_first"] ?? null);
+        if (is_numeric($pinFirst)) {
+            $this->pinFirst = max(0, (int) $pinFirst);
+        }
+        $applied = $state["pinFirstApplied"] ?? ($state["pin_first_applied"] ?? null);
+        if (is_bool($applied)) {
+            $this->pinFirstApplied = $applied;
+        }
+        $fingerprints = $state["pinnedFingerprints"] ?? ($state["pinned_fingerprints"] ?? null);
+        if (is_array($fingerprints)) {
+            $this->pinnedFingerprints = array_values(array_filter(
+                $fingerprints,
+                static fn(mixed $fingerprint): bool => is_string($fingerprint),
+            ));
+        } elseif ($this->pinFirstApplied) {
+            $this->pinnedFingerprints = [];
+        }
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    private function withConfiguredPins(array $messages): array
+    {
+        if ($this->pinFirst === null || $this->pinFirst < 1) {
+            return $messages;
+        }
+
+        [$messages, $this->pinnedFingerprints] = MessagePinning::applyPinFirstOnce(
+            $messages,
+            $this->pinnedFingerprints,
+            $this->pinFirst,
+        );
+        $this->pinFirstApplied = true;
+
+        return $messages;
     }
 }

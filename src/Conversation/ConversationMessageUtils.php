@@ -135,7 +135,17 @@ final class ConversationMessageUtils
             return null;
         }
 
-        return array_values(array_slice($messages, $validTrimIndex));
+        $retained = [];
+        foreach ($messages as $index => $message) {
+            if (
+                $index >= $validTrimIndex ||
+                MessagePinning::isPinned($messages, $index)
+            ) {
+                $retained[] = $message;
+            }
+        }
+
+        return $retained;
     }
 
     /**
@@ -231,7 +241,10 @@ final class ConversationMessageUtils
         int $preserveChars = self::DEFAULT_TOOL_RESULT_PRESERVE_CHARS,
     ): ?array {
         foreach ($messages as $messageIndex => $message) {
-            if (!self::hasToolResult($message)) {
+            if (
+                !self::hasToolResult($message) ||
+                MessagePinning::isPinned($messages, $messageIndex)
+            ) {
                 continue;
             }
 

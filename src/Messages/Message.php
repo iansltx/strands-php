@@ -106,6 +106,17 @@ final readonly class Message implements \JsonSerializable
         );
     }
 
+    /** @param array<string, mixed>|null $metadata */
+    public function withMetadata(?array $metadata): self
+    {
+        return new self(
+            $this->role,
+            $this->content,
+            $metadata,
+            $this->trackingId,
+        );
+    }
+
     public function text(): string
     {
         $text = "";

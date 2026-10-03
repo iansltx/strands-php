@@ -39,6 +39,11 @@ final class SummarizingConversationManager implements ConversationManager
 
     private ?float $compressionThreshold;
 
+    private bool $pinFirstApplied = false;
+
+    /** @var list<string>|null */
+    private ?array $pinnedFingerprints = null;
+
     /**
      * @param array<string, mixed>|bool|null $proactiveCompression
      */
@@ -49,10 +54,16 @@ final class SummarizingConversationManager implements ConversationManager
         array|bool|null $proactiveCompression = null,
         private ?Model $tokenCountingModel = null,
         private ?int $contextWindowLimit = null,
+        private ?int $pinFirst = null,
     ) {
         if ($windowSize < 1) {
             throw new \InvalidArgumentException(
                 "Window size must be at least 1.",
+            );
+        }
+        if ($pinFirst !== null && $pinFirst < 0) {
+            throw new \InvalidArgumentException(
+                "pinFirst must be zero or greater.",
             );
         }
 
@@ -155,6 +166,12 @@ final class SummarizingConversationManager implements ConversationManager
             "compression_threshold" => $this->compressionThreshold,
             "contextWindowLimit" => $this->contextWindowLimit,
             "context_window_limit" => $this->contextWindowLimit,
+            "pinFirst" => $this->pinFirst,
+            "pin_first" => $this->pinFirst,
+            "pinFirstApplied" => $this->pinFirstApplied,
+            "pin_first_applied" => $this->pinFirstApplied,
+            "pinnedFingerprints" => $this->pinnedFingerprints,
+            "pinned_fingerprints" => $this->pinnedFingerprints,
         ];
     }
 
@@ -222,6 +239,24 @@ final class SummarizingConversationManager implements ConversationManager
                     $contextWindowLimit > 0 ? $contextWindowLimit : null;
             }
         }
+
+        $pinFirst = $state["pinFirst"] ?? ($state["pin_first"] ?? null);
+        if (is_numeric($pinFirst)) {
+            $this->pinFirst = max(0, (int) $pinFirst);
+        }
+        $applied = $state["pinFirstApplied"] ?? ($state["pin_first_applied"] ?? null);
+        if (is_bool($applied)) {
+            $this->pinFirstApplied = $applied;
+        }
+        $fingerprints = $state["pinnedFingerprints"] ?? ($state["pinned_fingerprints"] ?? null);
+        if (is_array($fingerprints)) {
+            $this->pinnedFingerprints = array_values(array_filter(
+                $fingerprints,
+                static fn(mixed $fingerprint): bool => is_string($fingerprint),
+            ));
+        } elseif ($this->pinFirstApplied) {
+            $this->pinnedFingerprints = [];
+        }
     }
 
     /**
@@ -239,21 +274,53 @@ final class SummarizingConversationManager implements ConversationManager
             );
         }
 
-        $messagesToSummarize = array_values(
-            array_slice($messages, 0, $splitPoint),
+        $messages = $this->withConfiguredPins($messages);
+        [$protected, $messagesToSummarize] = MessagePinning::partition(
+            $messages,
+            0,
+            $splitPoint,
         );
+        if ($messagesToSummarize === []) {
+            throw new \RuntimeException(
+                "Cannot summarize: all messages in the summarize range are pinned.",
+            );
+        }
         $remainingMessages = array_values(array_slice($messages, $splitPoint));
+
+        if ($recordRemoval) {
+            $removed = count($messagesToSummarize);
+            if ($this->summaryMessage instanceof Message) {
+                $removed = max(0, $removed - 1);
+            }
+            $this->removedMessageCount += $removed;
+        }
 
         $this->summaryMessage = $this->generateSummary($messagesToSummarize);
         $this->summary = $this->summaryTextFromMessage($this->summaryMessage);
 
-        if ($recordRemoval) {
-            $this->removedMessageCount += count($messagesToSummarize);
+        return array_values(
+            array_merge($protected, [$this->summaryMessage], $remainingMessages),
+        );
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    private function withConfiguredPins(array $messages): array
+    {
+        if ($this->pinFirst === null || $this->pinFirst < 1) {
+            return $messages;
         }
 
-        return array_values(
-            array_merge([$this->summaryMessage], $remainingMessages),
+        [$messages, $this->pinnedFingerprints] = MessagePinning::applyPinFirstOnce(
+            $messages,
+            $this->pinnedFingerprints,
+            $this->pinFirst,
         );
+        $this->pinFirstApplied = true;
+
+        return $messages;
     }
 
     /**
