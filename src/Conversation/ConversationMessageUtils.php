@@ -335,7 +335,7 @@ final class ConversationMessageUtils
             return null;
         }
 
-        return new Message($message->role, $content, $message->metadata);
+        return new Message($message->role, $content, $message->metadata, $message->trackingId);
     }
 
     private static function truncateToolResultContent(

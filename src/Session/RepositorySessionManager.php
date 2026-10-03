@@ -7,7 +7,7 @@ namespace Strands\Session;
 use Closure;
 use Strands\Agent\Snapshot;
 
-final readonly class RepositorySessionManager implements SessionManager
+final readonly class RepositorySessionManager implements IdentifiedSessionManager
 {
     private SessionRepository $repository;
 
@@ -50,6 +50,11 @@ final readonly class RepositorySessionManager implements SessionManager
                     $generator ??
                         static fn(): string => self::generateSnapshotId(),
                 );
+    }
+
+    public function sessionId(): ?string
+    {
+        return $this->sessionId;
     }
 
     public function save(

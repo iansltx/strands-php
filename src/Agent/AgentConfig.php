@@ -15,6 +15,7 @@ use Strands\Retry\DefaultModelRetryStrategy;
 use Strands\Retry\ModelRetryStrategy;
 use Strands\Session\SessionManager;
 use Strands\Tools\Tool;
+use Strands\Storage\Storage;
 
 final readonly class AgentConfig
 {
@@ -49,6 +50,8 @@ final readonly class AgentConfig
         public array $hooks = [],
         public ?ModelRetryStrategy $retryStrategy = new DefaultModelRetryStrategy(),
         public ?ToolExecutor $toolExecutor = null,
+        public ?Storage $storage = null,
+        public ?string $sessionId = null,
     ) {
     }
 }

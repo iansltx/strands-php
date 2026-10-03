@@ -48,6 +48,9 @@ use Strands\Models\StructuredOutputSchema;
 use Strands\Models\StructuredOutputValidationResult;
 use Strands\Plugins\PluginRegistry;
 use Strands\Support\Json;
+use Strands\Session\IdentifiedSessionManager;
+use Strands\Storage\Storage;
+use Strands\Storage\InMemoryStorage;
 use Strands\Telemetry\EventLoopMetrics;
 use Strands\Telemetry\Trace;
 use Strands\Tools\FunctionTool;
@@ -78,6 +81,8 @@ final class Agent implements AgentBase
 
     private EventLoopMetrics $eventLoopMetrics;
 
+    private Storage $storage;
+
     private bool $isInvoking = false;
 
     private bool $cancelled = false;
@@ -101,7 +106,8 @@ final class Agent implements AgentBase
         $this->pluginRegistry = new PluginRegistry($config->plugins);
         $this->model = $this->pluginRegistry->decorateModel($config->model);
         $this->eventLoopMetrics = new EventLoopMetrics();
-        $this->messages = array_values($config->messages);
+        $this->messages = array_map($this->withMessageId(...), $config->messages);
+        $this->storage = $config->storage ?? new InMemoryStorage();
         $this->toolRegistry = new ToolRegistry($config->tools);
         $this->appState = new StateStore($config->appState);
         $this->modelState = new StateStore($config->modelState);
@@ -137,6 +143,24 @@ final class Agent implements AgentBase
     public function model(): Model
     {
         return $this->model;
+    }
+
+    public function storage(): Storage
+    {
+        return $this->storage;
+    }
+
+    public function sessionId(): ?string
+    {
+        if ($this->config->sessionId !== null) {
+            return $this->config->sessionId;
+        }
+        $manager = $this->config->sessionManager;
+        if ($manager instanceof IdentifiedSessionManager && $manager->sessionId() !== null) {
+            return $manager->sessionId();
+        }
+
+        return $manager !== null ? $this->id() : null;
     }
 
     public function name(): string
@@ -176,7 +200,7 @@ final class Agent implements AgentBase
     /** @param list<Message> $messages */
     public function setMessages(array $messages): void
     {
-        $this->messages = array_values($messages);
+        $this->messages = array_map($this->withMessageId(...), array_values($messages));
         $this->autoSyncSession();
     }
 
@@ -514,8 +538,8 @@ final class Agent implements AgentBase
         $result = $generator->getReturn();
 
         if ($record) {
-            $this->messages[] = new Message(Role::Assistant, [$toolUse]);
-            $this->messages[] = new Message(Role::User, [$result]);
+            $this->messages[] = $this->withMessageId(new Message(Role::Assistant, [$toolUse]));
+            $this->messages[] = $this->withMessageId(new Message(Role::User, [$result]));
             $this->autoSyncSession();
         }
 
@@ -547,7 +571,7 @@ final class Agent implements AgentBase
             );
         }
 
-        $this->messages = array_values($snapshot->messages);
+        $this->messages = array_map($this->withMessageId(...), $snapshot->messages);
         $this->appState->replace($snapshot->appState);
         $this->modelState->replace($snapshot->modelState);
         $this->systemPrompt = $snapshot->systemPrompt;
@@ -561,7 +585,7 @@ final class Agent implements AgentBase
     public function saveSession(?string $snapshotId = null): string
     {
         return $this->sessionManager()->save(
-            $this->id(),
+            $this->sessionId() ?? $this->id(),
             $this->takeSnapshot(),
             $snapshotId,
         );
@@ -576,18 +600,18 @@ final class Agent implements AgentBase
 
     public function loadSession(string $snapshotId): void
     {
-        $this->loadSnapshot($this->sessionManager()->load($this->id(), $snapshotId));
+        $this->loadSnapshot($this->sessionManager()->load($this->sessionId() ?? $this->id(), $snapshotId));
     }
 
     public function loadLatestSession(): bool
     {
         $sessionManager = $this->sessionManager();
-        $snapshots = $this->visibleSnapshotIds($sessionManager->list($this->id()));
+        $snapshots = $this->visibleSnapshotIds($sessionManager->list($this->sessionId() ?? $this->id()));
         if ($snapshots === []) {
             return false;
         }
 
-        $this->loadSnapshot($sessionManager->load($this->id(), $snapshots[0]));
+        $this->loadSnapshot($sessionManager->load($this->sessionId() ?? $this->id(), $snapshots[0]));
 
         return true;
     }
@@ -596,13 +620,13 @@ final class Agent implements AgentBase
     public function listSnapshots(): array
     {
         return array_values($this->visibleSnapshotIds(
-            $this->sessionManager()->list($this->id()),
+            $this->sessionManager()->list($this->sessionId() ?? $this->id()),
         ));
     }
 
     public function deleteSession(): void
     {
-        $this->sessionManager()->delete($this->id());
+        $this->sessionManager()->delete($this->sessionId() ?? $this->id());
     }
 
     public function asTool(
@@ -870,6 +894,7 @@ final class Agent implements AgentBase
                 $messagesForModel = $this->messagesForModel();
                 $streamOptions = new StreamOptions(
                     systemPrompt: $this->systemPrompt,
+                    sessionId: $this->sessionId(),
                     toolSpecs: $registry->specs(),
                     toolChoice: $options?->toolChoice,
                     modelState: $this->modelState,
@@ -1038,10 +1063,14 @@ final class Agent implements AgentBase
 
             if ($result->redaction !== null) {
                 $messages = $this->messages;
-                $messages[count($messages) - 1] = Message::user(
-                    $result->redaction['userMessage'],
+                $originalMessage = $messages[count($messages) - 1];
+                $messages[count($messages) - 1] = new Message(
+                    Role::User,
+                    [new TextBlock($result->redaction['userMessage'])],
+                    $originalMessage->metadata,
+                    $originalMessage->trackingId,
                 );
-                $this->messages = array_values($messages);
+                $this->messages = array_map($this->withMessageId(...), array_values($messages));
                 $this->autoSyncSession();
             }
 
@@ -1444,6 +1473,13 @@ final class Agent implements AgentBase
         StateStore $invocationState,
         mixed $structuredOutput = null,
     ): AgentResult {
+        $historyMessage = $this->messages[count($this->messages) - 1] ?? null;
+        if (
+            $historyMessage !== null && $lastMessage->trackingId === null &&
+            $historyMessage->role === $lastMessage->role && $historyMessage->content === $lastMessage->content
+        ) {
+            $lastMessage = $historyMessage;
+        }
         $state = $invocationState->all();
         $agentResult = new AgentResult(
             lastMessage: $lastMessage,
@@ -1511,6 +1547,7 @@ final class Agent implements AgentBase
         Message $message,
         ?StateStore $invocationState = null,
     ): AgentEvent {
+        $message = $this->withMessageId($message);
         $this->messages[] = $message;
         $this->autoSyncSession();
         $messageAddedInterrupts = $this->hooks->dispatch(
@@ -1522,6 +1559,21 @@ final class Agent implements AgentBase
         );
 
         return new AgentEvent('messageAdded', $message->toArray());
+    }
+
+    private function withMessageId(Message $message): Message
+    {
+        if ($message->trackingId !== null) {
+            return $message;
+        }
+        $bytes = random_bytes(16);
+        $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
+        $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
+        $hex = bin2hex($bytes);
+        $id = substr($hex, 0, 8) . '-' . substr($hex, 8, 4) . '-' . substr($hex, 12, 4) . '-' .
+            substr($hex, 16, 4) . '-' . substr($hex, 20);
+
+        return new Message($message->role, $message->content, $message->metadata, $id);
     }
 
     private function emptyAssistantMessage(): Message
