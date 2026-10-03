@@ -5,7 +5,7 @@ Checkpoint created on 3 October 2026 at the user's request to stop and let anoth
 ## Resume here
 
 1. Read this file, `AGENTS.md`, and [docs/upstream-sync.md](docs/upstream-sync.md).
-2. Inspect `git status` and the commit log. The last implementation commit is `e09e765` (citation stream aggregation). The typed model router commit is `62d1575`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
+2. Inspect `git status` and the commit log. The last implementation commit is `ecbe5ef` (conversation message pinning). The citation aggregation commit is `e09e765`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
 3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes or active implementation agents at this checkpoint.
 4. Use the source audits and pending-work sections below to continue. All ready agent units were committed before stopping. Preserved drafts are **unapplied and unvalidated**; inspect and adapt them before use.
 5. Continue committing tested units. Push only when the entire catch-up and final audit are complete, as originally requested. A green suite does not establish upstream feature parity.
@@ -33,7 +33,7 @@ The existing upstream clone is `/private/tmp/strands-upstream-20261003`. It is a
 - Development dependencies were restored from the existing `composer.lock`. PHPUnit is **13.1.12**, rather than the previously installed 12.5. The lockfile was not changed.
 - `composer cs`: **passed**, 504 PHP files checked.
 - `composer analyse`: **passed**, no errors.
-- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `e09e765` the full suite passed with **481 tests / 2,575 assertions**.
+- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `ecbe5ef` the full suite passed with **485 tests / 2,606 assertions**.
 - Each of the six final implementation commits also passed its focused PHPUnit tests immediately before committing. Focused counts: snapshots/lifecycle 13/53; injection 4/11; Anthropic 9/30; file/test memory stores 5/16; flush 7/24; Bedrock memory 4/21.
 - Validation logs, if still present: `/private/tmp/strands-cs.log`, `/private/tmp/strands-analyse.log`, `/private/tmp/strands-test.log`, and `/private/tmp/strands-checkpoint-*-tests.log`. The last documentation-only commit does not change the validated PHP tree.
 
@@ -99,7 +99,7 @@ The audit gap statements describe the state when written and can be stale; recon
 
 ### Agent, conversation and context framework
 
-1. Review/adapt conversation pinning and truncation drafts with deterministic tests, preserving tracking IDs and tool pairs. Pinned histories must not cause infinite compression retries.
+1. Conversation pinning is landed in `ecbe5ef`. `pinFirst` and `metadata.custom.pinned` keep messages, including an adjacent tool pair, through sliding-window and summarizing reduction. A fully pinned range throws instead of retrying. The truncation draft's extra document, video, and JSON placeholder handling is not in this unit.
 2. Integrate Agent memoryManager convenience and shutdown/automatic flushing now that `MemoryManager::flush()` is available. Adapt the preserved draft and test failures/cleanup precedence. Runtime plugin initialization already propagates failures; add evidence where upstream changed behavior.
 3. Complete checkpoint loop integration. Existing experimental checkpoint value types are not sufficient. Upstream AgentConfig enables checkpointing; tool cycles stop at `after_model` / `after_tools`, return checkpoint stop reasons, and resume using a checkpoint marker. Interrupt/cancellation precedence matters. A checkpoint marker is not a session snapshot. Refs: `cbd4f03a`, `32b8a092`, `d1f5480e`.
 4. Audit typed continuation inputs, multiple simultaneous interrupts/responses, pending-tool resume and cancellation, delegated agent-as-tool completion, per-invocation idempotency/join/replay semantics, and generator abandonment cleanup.
