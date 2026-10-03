@@ -14,6 +14,7 @@ final readonly class Message implements \JsonSerializable
         public Role $role,
         public array $content,
         public ?array $metadata = null,
+        public ?string $trackingId = null,
     ) {
     }
 
@@ -61,7 +62,7 @@ final readonly class Message implements \JsonSerializable
         return $content;
     }
 
-    /** @return array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>} */
+    /** @return array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string} */
     public function toArray(): array
     {
         $data = [
@@ -76,16 +77,20 @@ final readonly class Message implements \JsonSerializable
             $data["metadata"] = $this->metadata;
         }
 
+        if ($this->trackingId !== null) {
+            $data["tracking_id"] = $this->trackingId;
+        }
+
         return $data;
     }
 
-    /** @return array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>} */
+    /** @return array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string} */
     public function jsonSerialize(): array
     {
         return $this->toArray();
     }
 
-    /** @param array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>} $data */
+    /** @param array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string, id?: string} $data */
     public static function fromArray(array $data): self
     {
         return new self(
@@ -97,6 +102,7 @@ final readonly class Message implements \JsonSerializable
                 $data["content"],
             ),
             metadata: $data["metadata"] ?? null,
+            trackingId: $data["tracking_id"] ?? ($data["id"] ?? null),
         );
     }
 

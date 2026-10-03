@@ -50,6 +50,11 @@ final class ContentBlockFactory
             return ImageBlock::fromArray($data);
         }
 
+        if (array_key_exists("audio", $data)) {
+            /** @var array{audio: array{format: string, source: array<string, mixed>}} $data */
+            return AudioBlock::fromArray($data);
+        }
+
         if (array_key_exists("video", $data)) {
             /** @var array{video: array{format: string, source: array<string, mixed>}} $data */
             return VideoBlock::fromArray($data);

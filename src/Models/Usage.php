@@ -55,6 +55,8 @@ final readonly class Usage implements \JsonSerializable
         } elseif (isset($data["prompt_tokens_details"]["cached_tokens"])) {
             $cacheReadInputTokens =
                 (int) $data["prompt_tokens_details"]["cached_tokens"];
+        } elseif (isset($data["input_tokens_details"]["cached_tokens"])) {
+            $cacheReadInputTokens = (int) $data["input_tokens_details"]["cached_tokens"];
         } elseif (isset($data["cachedContentTokenCount"])) {
             $cacheReadInputTokens = (int) $data["cachedContentTokenCount"];
         }
@@ -64,6 +66,10 @@ final readonly class Usage implements \JsonSerializable
             $cacheWriteInputTokens = (int) $data["cacheWriteInputTokens"];
         } elseif (isset($data["cache_write_input_tokens"])) {
             $cacheWriteInputTokens = (int) $data["cache_write_input_tokens"];
+        } elseif (isset($data["prompt_tokens_details"]["cache_write_tokens"])) {
+            $cacheWriteInputTokens = (int) $data["prompt_tokens_details"]["cache_write_tokens"];
+        } elseif (isset($data["input_tokens_details"]["cache_write_tokens"])) {
+            $cacheWriteInputTokens = (int) $data["input_tokens_details"]["cache_write_tokens"];
         } elseif (isset($data["cacheCreationInputTokens"])) {
             $cacheWriteInputTokens = (int) $data["cacheCreationInputTokens"];
         } elseif (isset($data["cache_creation_input_tokens"])) {
