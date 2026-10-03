@@ -37,6 +37,7 @@ use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
+use Strands\Memory\MemoryManager;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
@@ -111,9 +112,20 @@ final class Agent implements AgentBase
 
     public readonly StateStore $modelState;
 
+    private ?MemoryManager $memoryManager;
+
     public function __construct(private readonly AgentConfig $config)
     {
         $this->pluginRegistry = new PluginRegistry($config->plugins);
+        $this->memoryManager = $config->memoryManager;
+        if ($this->memoryManager !== null) {
+            if ($this->pluginRegistry->has($this->memoryManager->name())) {
+                throw new \InvalidArgumentException(
+                    "A MemoryManager is already registered via plugins; pass it through the memoryManager parameter instead",
+                );
+            }
+            $this->pluginRegistry->add($this->memoryManager);
+        }
         $this->model = $this->pluginRegistry->decorateModel($config->model);
         $this->eventLoopMetrics = new EventLoopMetrics();
         $this->messages = array_map($this->withMessageId(...), $config->messages);
@@ -157,6 +169,16 @@ final class Agent implements AgentBase
     public function model(): Model
     {
         return $this->model;
+    }
+
+    public function memoryManager(): ?MemoryManager
+    {
+        return $this->memoryManager;
+    }
+
+    public function shutdown(): void
+    {
+        $this->memoryManager?->flush();
     }
 
     public function storage(): Storage
@@ -312,11 +334,13 @@ final class Agent implements AgentBase
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): AgentResult {
-        $stream = $this->stream($input, $options);
-        foreach ($stream as $_) {
-        }
+        return $this->finishSyncCall(function () use ($input, $options): AgentResult {
+            $stream = $this->stream($input, $options);
+            foreach ($stream as $_) {
+            }
 
-        return $stream->getReturn();
+            return $stream->getReturn();
+        });
     }
 
     /**
@@ -397,11 +421,25 @@ final class Agent implements AgentBase
      */
     public function resume(array $responses): AgentResult
     {
-        $stream = $this->streamResume($responses);
-        foreach ($stream as $_) {
-        }
+        return $this->finishSyncCall(function () use ($responses): AgentResult {
+            $stream = $this->streamResume($responses);
+            foreach ($stream as $_) {
+            }
 
-        return $stream->getReturn();
+            return $stream->getReturn();
+        });
+    }
+
+    /**
+     * @param callable(): AgentResult $call
+     */
+    private function finishSyncCall(callable $call): AgentResult
+    {
+        try {
+            return $call();
+        } finally {
+            $this->memoryManager?->flush();
+        }
     }
 
     /**

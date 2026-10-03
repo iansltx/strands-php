@@ -7,6 +7,7 @@ namespace Strands\Agent;
 use Strands\Conversation\ConversationManager;
 use Strands\Handlers\CallbackHandler;
 use Strands\Hooks\HookProvider;
+use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
 use Strands\Models\Model;
@@ -52,6 +53,7 @@ final readonly class AgentConfig
         public ?ToolExecutor $toolExecutor = null,
         public ?Storage $storage = null,
         public ?string $sessionId = null,
+        public ?MemoryManager $memoryManager = null,
     ) {
     }
 }
