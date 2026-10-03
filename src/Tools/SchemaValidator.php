@@ -8,6 +8,8 @@ use Strands\Support\Json;
 
 final class SchemaValidator
 {
+    private const MAX_SCHEMA_DEPTH = 64;
+
     private const COMPOSITION_KEYWORDS = ["anyOf", "oneOf", "allOf", "not"];
 
     /**
@@ -139,6 +141,16 @@ final class SchemaValidator
      */
     public static function normalizeSchema(array $schema): array
     {
+        return self::normalizeSchemaAtDepth($schema, 0);
+    }
+
+    /**
+     * @param array<string, mixed> $schema
+     * @return array<string, mixed>
+     */
+    private static function normalizeSchemaAtDepth(array $schema, int $depth): array
+    {
+        self::assertSchemaDepth($depth);
         $normalized = $schema;
         $normalized["type"] ??= "object";
         $type = $normalized["type"];
@@ -168,9 +180,10 @@ final class SchemaValidator
                     continue;
                 }
 
-                $properties[$propertyName] = self::normalizeProperty(
+                $properties[$propertyName] = self::normalizePropertyAtDepth(
                     $propertyName,
                     $propertyDefinition,
+                    $depth + 1,
                 );
             }
             $normalized["properties"] = $properties;
@@ -181,9 +194,10 @@ final class SchemaValidator
             (is_array($type) && in_array("array", $type, true))
         ) {
             if (isset($normalized["items"])) {
-                $normalized["items"] = self::normalizeProperty(
+                $normalized["items"] = self::normalizePropertyAtDepth(
                     "item",
                     $normalized["items"],
+                    $depth + 1,
                 );
             }
         }
@@ -199,7 +213,7 @@ final class SchemaValidator
             $subschemas = [];
             foreach ($normalized[$keyword] as $subschema) {
                 $subschemas[] = is_array($subschema)
-                    ? self::normalizeProperty("option", $subschema)
+                    ? self::normalizePropertyAtDepth("option", $subschema, $depth + 1)
                     : $subschema;
             }
             $normalized[$keyword] = $subschemas;
@@ -217,6 +231,16 @@ final class SchemaValidator
         string $propertyName,
         mixed $propertyDefinition,
     ): array {
+        return self::normalizePropertyAtDepth($propertyName, $propertyDefinition, 0);
+    }
+
+    /** @return array<string, mixed> */
+    private static function normalizePropertyAtDepth(
+        string $propertyName,
+        mixed $propertyDefinition,
+        int $depth,
+    ): array {
+        self::assertSchemaDepth($depth);
         if (!is_array($propertyDefinition)) {
             return [
                 "type" => "string",
@@ -241,7 +265,7 @@ final class SchemaValidator
         ) {
             $normalizedProperty["type"] ??= "object";
 
-            return self::normalizeSchema($normalizedProperty);
+            return self::normalizeSchemaAtDepth($normalizedProperty, $depth);
         }
 
         if (
@@ -251,9 +275,10 @@ final class SchemaValidator
             isset($normalizedProperty["items"])
         ) {
             $normalizedProperty["type"] ??= "array";
-            $normalizedProperty["items"] = self::normalizeProperty(
+            $normalizedProperty["items"] = self::normalizePropertyAtDepth(
                 $propertyName . " item",
                 $normalizedProperty["items"],
+                $depth + 1,
             );
         }
 
@@ -268,7 +293,7 @@ final class SchemaValidator
             $subschemas = [];
             foreach ($normalizedProperty[$keyword] as $subschema) {
                 $subschemas[] = is_array($subschema)
-                    ? self::normalizeProperty($propertyName, $subschema)
+                    ? self::normalizePropertyAtDepth($propertyName, $subschema, $depth + 1)
                     : $subschema;
             }
             $normalizedProperty[$keyword] = $subschemas;
@@ -501,6 +526,13 @@ final class SchemaValidator
             "null" => $value === null,
             default => true,
         };
+    }
+
+    private static function assertSchemaDepth(int $depth): void
+    {
+        if ($depth > self::MAX_SCHEMA_DEPTH) {
+            throw new \InvalidArgumentException('Tool schema exceeds maximum normalization depth of 64.');
+        }
     }
 
     private static function label(string $path): string
