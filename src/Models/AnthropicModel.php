@@ -7,7 +7,9 @@ namespace Strands\Models;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
+use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
@@ -172,6 +174,7 @@ final class AnthropicModel extends Model
         ?StreamOptions $options,
         bool $streaming,
     ): array {
+        $options ??= new StreamOptions();
         $body = Json::omitNull([
             "model" => $this->modelId(),
             "max_tokens" => (int) $this->configValue(
@@ -179,27 +182,33 @@ final class AnthropicModel extends Model
                 "max_tokens",
                 1024,
             ),
-            "messages" => $this->formatMessages($messages),
+            "messages" => $this->formatMessages($messages, $options->dynamicTrailingBlocks),
             "tools" => $this->formatTools($options),
             "tool_choice" => $this->formatToolChoice($options),
             "stream" => $streaming ? true : null,
         ]);
 
-        if (is_string($options?->systemPrompt)) {
-            $cacheConfig = CacheConfig::from(
-                $this->configValue("cacheConfig", "cache_config"),
-            );
-            if ($cacheConfig instanceof CacheConfig) {
-                $body["system"] = [
-                    [
-                        "type" => "text",
-                        "text" => $options->systemPrompt,
-                        "cache_control" => $cacheConfig->toAnthropicCacheControl(),
-                    ],
-                ];
-            } else {
-                $body["system"] = $options->systemPrompt;
+        $cache = CacheConfig::from($this->configValue("cacheConfig", "cache_config"));
+        $systemMarked = false;
+        if (is_string($options->systemPrompt)) {
+            $system = [["type" => "text", "text" => $options->systemPrompt]];
+        } elseif (is_array($options->systemPrompt)) {
+            $system = [];
+            foreach ($options->systemPrompt as $block) {
+                if ($block instanceof CachePointBlock) {
+                    $systemMarked = $this->attachCacheControl($system, $block->ttl ?? $cache?->ttlForSystem()) || $systemMarked;
+                } else {
+                    $system[] = $this->formatContentBlock($block);
+                }
             }
+        } else {
+            $system = [];
+        }
+        if ($system !== [] && !$systemMarked && $cache !== null && $cache->systemPromptTtl !== false) {
+            $this->attachCacheControl($system, $cache->ttlForSystem());
+        }
+        if ($system !== []) {
+            $body["system"] = $cache === null && is_string($options->systemPrompt) ? $options->systemPrompt : $system;
         }
 
         foreach (
@@ -218,33 +227,83 @@ final class AnthropicModel extends Model
             }
         }
 
-        return $this->mergeProviderRequestFields($body);
+        $merged = $this->mergeProviderRequestFields($body);
+        // Native server tools from params are combined by formatTools rather than replacing function tools.
+        if (isset($body["tools"])) {
+            $merged["tools"] = $body["tools"];
+        } else {
+            unset($merged["tools"]);
+        }
+
+        return $merged;
     }
 
     /**
      * @param list<Message> $messages
      * @return list<array<string, mixed>>
      */
-    private function formatMessages(array $messages): array
+    private function formatMessages(array $messages, int $dynamicTrailingBlocks = 0): array
     {
-        return array_map(
-            fn(Message $message): array => [
-                "role" =>
-                    $message->role === Role::Assistant ? "assistant" : "user",
-                "content" => array_map(
-                    fn(ContentBlock $block): array => $this->formatContentBlock(
-                        $block,
-                    ),
-                    $message->content,
-                ),
-            ],
-            $messages,
-        );
+        $cache = CacheConfig::from($this->configValue("cacheConfig", "cache_config"));
+        $lastUser = null;
+        foreach ($messages as $index => $message) {
+            if ($message->role === Role::User) {
+                $lastUser = $index;
+            }
+        }
+        $formatted = [];
+        foreach ($messages as $index => $message) {
+            $content = [];
+            $marked = false;
+            foreach ($message->content as $block) {
+                if ($block instanceof CachePointBlock) {
+                    if ($cache === null || ($index === $lastUser && !$marked)) {
+                        $marked = $this->attachCacheControl($content, $block->ttl ?? $cache?->ttlForMessages());
+                    }
+                    continue;
+                }
+                if (($block instanceof ImageBlock || $block instanceof DocumentBlock) && isset($block->source["location"])) {
+                    continue;
+                }
+                $content[] = $this->formatContentBlock($block);
+            }
+            if ($cache !== null && $index === $lastUser && !$marked) {
+                $this->attachCacheControl($content, $cache->ttlForMessages(), $dynamicTrailingBlocks);
+            }
+            if ($content !== []) {
+                $formatted[] = ["role" => $message->role->value, "content" => $content];
+            }
+        }
+
+        return $formatted;
+    }
+
+    /** @param list<array<string, mixed>> $blocks */
+    private function attachCacheControl(array &$blocks, ?string $ttl, int $trailing = 0): bool
+    {
+        for ($index = count($blocks) - 1 - $trailing; $index >= 0; --$index) {
+            if (in_array($blocks[$index]["type"] ?? null, ["text", "image", "document", "tool_use", "tool_result"], true)) {
+                if (!isset($blocks[$index]["cache_control"])) {
+                    $blocks[$index]["cache_control"] = (new CacheConfig())->toAnthropicCacheControl($ttl);
+                }
+
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @return array<string, mixed> */
     private function formatContentBlock(ContentBlock $block): array
     {
+        if ($block instanceof ReasoningBlock) {
+            if ($block->redactedContent !== null) {
+                return ["type" => "redacted_thinking", "data" => $block->redactedContent];
+            }
+
+            return Json::omitNull(["type" => "thinking", "thinking" => $block->text, "signature" => $block->signature]);
+        }
         if ($block instanceof TextBlock) {
             return ["type" => "text", "text" => $block->text];
         }
@@ -300,52 +359,43 @@ final class AnthropicModel extends Model
     /** @return array<string, mixed>|null */
     private function formatAnthropicImageBlock(ImageBlock $block): ?array
     {
-        if (
-            !isset($block->source["bytes"]) ||
-            !is_string($block->source["bytes"])
-        ) {
+        $types = ["jpg" => "image/jpeg", "jpeg" => "image/jpeg", "png" => "image/png", "gif" => "image/gif", "webp" => "image/webp"];
+        if (!isset($types[$block->format])) {
+            throw new \InvalidArgumentException("Unsupported Anthropic image format: " . $block->format);
+        }
+        if (isset($block->source["url"])) {
+            return ["type" => "image", "source" => ["type" => "url", "url" => $block->source["url"]]];
+        }
+        if (!isset($block->source["bytes"])) {
             return null;
         }
 
-        $mimeType = Media::mimeTypeForFormat(
-            $block->format,
-            "image/" . strtolower($block->format),
-        );
-
-        return [
-            "type" => "image",
-            "source" => [
-                "type" => "base64",
-                "media_type" => $mimeType,
-                "data" => Media::encodeBase64($block->source["bytes"]),
-            ],
-        ];
+        return ["type" => "image", "source" => ["type" => "base64", "media_type" => $types[$block->format],
+            "data" => Media::encodeBase64($block->source["bytes"])]];
     }
 
     /** @return array<string, mixed>|null */
     private function formatAnthropicDocumentBlock(DocumentBlock $block): ?array
     {
-        $text = $this->anthropicDocumentText($block);
-        if ($text !== null) {
-            return ["type" => "text", "text" => $text];
+        if ($block->format !== "pdf" && !in_array($block->format, self::TEXT_DOCUMENT_FORMATS, true)) {
+            throw new \InvalidArgumentException("Unsupported Anthropic document format: " . $block->format);
         }
-
-        if (
-            !isset($block->source["bytes"]) ||
-            !is_string($block->source["bytes"])
-        ) {
+        $text = $this->anthropicDocumentText($block);
+        if ($text === null && isset($block->source["bytes"]) && $block->format !== "pdf") {
+            $text = $block->source["bytes"];
+        }
+        if ($text !== null) {
+            if (preg_match('//u', $text) !== 1) {
+                throw new \InvalidArgumentException("Anthropic text documents must contain valid UTF-8.");
+            }
+            $source = ["type" => "text", "media_type" => "text/plain", "data" => $text];
+        } elseif (isset($block->source["bytes"])) {
+            $source = ["type" => "base64", "media_type" => "application/pdf", "data" => Media::encodeBase64($block->source["bytes"])];
+        } else {
             return null;
         }
 
-        return [
-            "type" => "document",
-            "title" => $block->name,
-            "source" => [
-                "type" => "base64",
-                "media_type" => Media::mimeTypeForFormat($block->format),
-                "data" => Media::encodeBase64($block->source["bytes"]),
-            ],
-        ];
+        return Json::omitNull(["type" => "document", "title" => $block->name, "source" => $source, "citations" => $block->citations]);
     }
 
     private function anthropicDocumentText(DocumentBlock $block): ?string
@@ -419,31 +469,30 @@ final class AnthropicModel extends Model
     /** @return list<array<string, mixed>>|null */
     private function formatTools(?StreamOptions $options): ?array
     {
-        $toolSpecs = $options === null ? [] : $options->toolSpecs;
-        if ($toolSpecs === []) {
-            return null;
+        $tools = [];
+        foreach ($options === null ? [] : $options->toolSpecs as $spec) {
+            $tools[] = ["name" => $spec->name, "description" => $spec->description,
+                "input_schema" => $this->strictToolsEnabled() ? $this->strictJsonSchema($spec->inputSchema) : $spec->inputSchema];
+        }
+        $native = $this->configValue("anthropicTools", "anthropic_tools", []);
+        $params = $this->params();
+        $serverTools = array_merge(is_array($native) ? $native : [], is_array($params["tools"] ?? null) ? $params["tools"] : []);
+        if ($options?->toolChoice === null || $options->toolChoice->type === "auto") {
+            foreach ($serverTools as $tool) {
+                if (!is_array($tool) || !is_string($tool["type"] ?? null) || !is_string($tool["name"] ?? null)) {
+                    throw new \InvalidArgumentException("Anthropic server tools require string type and name.");
+                }
+                $tools[] = $tool;
+            }
+        }
+        $cache = CacheConfig::from($this->configValue("cacheConfig", "cache_config"));
+        $legacy = $this->configValue("cacheTools", "cache_tools");
+        $enabled = $cache !== null && $cache->toolsTtl !== null ? $cache->toolsTtl !== false : (bool) $legacy;
+        if ($tools !== [] && $enabled) {
+            $tools[array_key_last($tools)]["cache_control"] = ($cache ?? new CacheConfig())->toAnthropicCacheControl($cache?->ttlForTools());
         }
 
-        $cacheConfig = CacheConfig::from(
-            $this->configValue("cacheConfig", "cache_config"),
-        );
-
-        return array_map(function ($spec) use ($cacheConfig): array {
-            $tool = [
-                "name" => $spec->name,
-                "description" => $spec->description,
-                "input_schema" => $this->strictToolsEnabled()
-                    ? $this->strictJsonSchema($spec->inputSchema)
-                    : $spec->inputSchema,
-            ];
-            if ($cacheConfig instanceof CacheConfig) {
-                $tool[
-                    "cache_control"
-                ] = $cacheConfig->toAnthropicCacheControl();
-            }
-
-            return $tool;
-        }, $toolSpecs);
+        return $tools === [] ? null : $tools;
     }
 
     private function formatToolChoice(?StreamOptions $options): mixed
@@ -482,6 +531,14 @@ final class AnthropicModel extends Model
                 ]);
                 yield new ModelContentBlockStopEvent();
             }
+            if (in_array($block["type"] ?? null, ["thinking", "redacted_thinking"], true)) {
+                yield new ModelContentBlockStartEvent();
+                yield new ModelContentBlockDeltaEvent(Json::omitNull([
+                    "type" => "reasoningContentDelta", "text" => $block["thinking"] ?? null,
+                    "signature" => $block["signature"] ?? null, "redactedContent" => $block["data"] ?? null,
+                ]));
+                yield new ModelContentBlockStopEvent();
+            }
             if (($block["type"] ?? null) === "tool_use") {
                 $toolUse = true;
                 yield new ModelContentBlockStartEvent([
@@ -508,12 +565,25 @@ final class AnthropicModel extends Model
         );
         if (is_array($data["usage"] ?? null)) {
             yield new ModelMetadataEvent(
-                Usage::fromArray($data["usage"]),
+                $this->anthropicUsage($data["usage"]),
                 new Metrics(
                     ((float) hrtime(true) - (float) $started) / 1_000_000,
                 ),
             );
         }
+    }
+
+    /** @param array<string, mixed> $data */
+    private function anthropicUsage(array $data): Usage
+    {
+        $usage = Usage::fromArray($data);
+
+        return new Usage(
+            $usage->inputTokens + ($usage->cacheReadInputTokens ?? 0) + ($usage->cacheWriteInputTokens ?? 0),
+            $usage->outputTokens,
+            $usage->cacheReadInputTokens,
+            $usage->cacheWriteInputTokens
+        );
     }
 
     /** @return iterable<ModelStreamEvent> */
@@ -526,6 +596,7 @@ final class AnthropicModel extends Model
         $usageData = [];
         $toolUse = false;
         $lastPayload = [];
+        $ignoredBlock = false;
 
         foreach (ProviderStreamDecoder::sseEvents($body) as $event) {
             if ($event["data"] === "[DONE]") {
@@ -558,6 +629,10 @@ final class AnthropicModel extends Model
                 $block = is_array($payload["content_block"] ?? null)
                     ? $payload["content_block"]
                     : [];
+                $ignoredBlock = !in_array($block["type"] ?? null, ["text", "thinking", "redacted_thinking", "tool_use"], true);
+                if ($ignoredBlock) {
+                    continue;
+                }
                 if (($block["type"] ?? null) === "tool_use") {
                     $toolUse = true;
                     yield new ModelContentBlockStartEvent([
@@ -568,11 +643,17 @@ final class AnthropicModel extends Model
                     ]);
                 } else {
                     yield new ModelContentBlockStartEvent();
+                    if (($block["type"] ?? null) === "redacted_thinking") {
+                        yield new ModelContentBlockDeltaEvent(["type" => "reasoningContentDelta", "redactedContent" => $block["data"] ?? ""]);
+                    }
                 }
                 continue;
             }
 
             if ($eventName === "content_block_delta") {
+                if ($ignoredBlock) {
+                    continue;
+                }
                 $delta = is_array($payload["delta"] ?? null)
                     ? $payload["delta"]
                     : [];
@@ -581,6 +662,10 @@ final class AnthropicModel extends Model
                         "type" => "textDelta",
                         "text" => (string) ($delta["text"] ?? ""),
                     ]);
+                }
+                if (in_array($delta["type"] ?? null, ["thinking_delta", "signature_delta"], true)) {
+                    yield new ModelContentBlockDeltaEvent(Json::omitNull(["type" => "reasoningContentDelta",
+                        "text" => $delta["thinking"] ?? null, "signature" => $delta["signature"] ?? null]));
                 }
                 if (($delta["type"] ?? null) === "input_json_delta") {
                     yield new ModelContentBlockDeltaEvent([
@@ -592,6 +677,10 @@ final class AnthropicModel extends Model
             }
 
             if ($eventName === "content_block_stop") {
+                if ($ignoredBlock) {
+                    $ignoredBlock = false;
+                    continue;
+                }
                 yield new ModelContentBlockStopEvent();
                 continue;
             }
@@ -621,7 +710,7 @@ final class AnthropicModel extends Model
         );
         if ($usageData !== []) {
             yield new ModelMetadataEvent(
-                Usage::fromArray($usageData),
+                $this->anthropicUsage($usageData),
                 new Metrics(
                     ((float) hrtime(true) - (float) $started) / 1_000_000,
                 ),
