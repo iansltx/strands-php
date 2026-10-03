@@ -7,6 +7,7 @@ namespace Strands\Session;
 use Closure;
 use Strands\Agent\Agent;
 use Strands\Agent\Snapshot;
+use Strands\ContextManager\Stash;
 use Strands\Hooks\AfterInvocationEvent;
 use Strands\Hooks\AgentInitializedEvent;
 use Strands\Hooks\HookRegistry;
@@ -22,6 +23,13 @@ use Strands\Types\SnapshotException;
 final class SnapshotSessionManager implements LifecycleSessionManager
 {
     private ?Storage $storage;
+
+    /** Raw (pre-namespace) storage, so stash data outside the session namespace stays reachable. */
+    private ?Storage $rawStorage = null;
+
+    /** Stash captured from the agent's context manager, used for delete-time cleanup. */
+    private ?Stash $agentStash = null;
+
     /** @var Closure(Agent): bool|null */
     private readonly ?Closure $snapshotTrigger;
     /** @var \WeakMap<Agent, array{load: bool, save: bool}> */
@@ -36,6 +44,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     ) {
         Identifier::validate($sessionId);
         $storage = is_string($storage) ? new LocalFileStorage($storage) : $storage;
+        $this->rawStorage = $storage;
         $this->storage = $storage === null ? null : ($storage instanceof NamespacedStorage ? $storage : $storage->namespace('session'));
         $this->snapshotTrigger = $snapshotTrigger === null ? null : Closure::fromCallable($snapshotTrigger);
         $this->agents = new \WeakMap();
@@ -50,6 +59,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     {
         if ($this->storage === null) {
             $storage = $agent->storage();
+            $this->rawStorage = $storage;
             $this->storage = $storage instanceof NamespacedStorage ? $storage : $storage->namespace('session');
         }
         $this->agents[$agent] = ['load' => $autoLoad, 'save' => $autoSave];
@@ -58,7 +68,14 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     public function registerHooks(HookRegistry $registry): void
     {
         $registry->add(AgentInitializedEvent::class, function (object $event): void {
-            if ($event instanceof AgentInitializedEvent && ($this->agents[$event->agent]['load'] ?? false)) {
+            if (!$event instanceof AgentInitializedEvent) {
+                return;
+            }
+            // Captured here rather than in initializeSession, which runs before the
+            // context manager plugin has created its stash (upstream captures it at the
+            // same point, inside its initialize hook).
+            $this->agentStash = $event->agent->contextManager()?->stash();
+            if (($this->agents[$event->agent]['load'] ?? false)) {
                 if ($this->restoreSnapshot($event->agent) && $event->agent->model()->isStateful()) {
                     $event->agent->setMessages([]);
                 }
@@ -84,7 +101,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager
             }
             if ($triggered) {
                 // A failed immutable write must not advance the crash-recovery snapshot.
-                $snapshot = $event->agent->takeSnapshot();
+                $snapshot = $this->includeStashData($event->agent, $event->agent->takeSnapshot());
                 $data = $this->encode($snapshot);
                 $this->resolvedStorage()->write($this->key($event->agent->id(), Identifier::uuid7()), $data);
                 $this->resolvedStorage()->write($this->key($event->agent->id()), $data);
@@ -97,7 +114,8 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     public function saveSnapshot(Agent $agent, bool $isLatest = false): ?string
     {
         $snapshotId = $isLatest ? null : Identifier::uuid7();
-        $this->resolvedStorage()->write($this->key($agent->id(), $snapshotId), $this->encode($agent->takeSnapshot()));
+        $snapshot = $this->includeStashData($agent, $agent->takeSnapshot());
+        $this->resolvedStorage()->write($this->key($agent->id(), $snapshotId), $this->encode($snapshot));
 
         return $snapshotId;
     }
@@ -108,7 +126,9 @@ final class SnapshotSessionManager implements LifecycleSessionManager
         if ($data === null) {
             return false;
         }
-        $agent->loadSnapshot($this->decode($data));
+        $snapshot = $this->decode($data);
+        $agent->loadSnapshot($snapshot);
+        $this->restoreStashData($agent, $snapshot);
 
         return true;
     }
@@ -200,6 +220,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager
         foreach ($this->resolvedStorage()->list($this->sessionId . '/') as $key) {
             $this->resolvedStorage()->delete($key);
         }
+        $this->deleteStashData();
     }
 
     public function deleteSession(): void
@@ -210,6 +231,103 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     private function resolvedStorage(): Storage
     {
         return $this->storage ?? throw new \LogicException('Snapshot session storage has not been initialized.');
+    }
+
+    /**
+     * Include context-manager stash data in a snapshot during save.
+     *
+     * If the stash storage is durable, writes a lightweight external reference.
+     * If ephemeral (e.g. InMemoryStorage), serializes all entries inline. Errors from
+     * takeSnapshot propagate so a snapshot carrying [ref: ...] placeholders is never
+     * persisted missing its stash data.
+     */
+    private function includeStashData(Agent $agent, Snapshot $snapshot): Snapshot
+    {
+        $contextManager = $agent->contextManager();
+        if ($contextManager === null) {
+            return $snapshot;
+        }
+        $stash = $contextManager->stash();
+        if ($stash === null) {
+            return $snapshot;
+        }
+
+        if ($contextManager->stashIsDurable()) {
+            return $snapshot->withAppData([...$snapshot->appData, 'stash' => [
+                'location' => 'external',
+                'storage_type' => $stash->storageTypeName(),
+            ]]);
+        }
+
+        $entries = $stash->takeSnapshot();
+        if ($entries === []) {
+            return $snapshot;
+        }
+
+        return $snapshot->withAppData([...$snapshot->appData, 'stash' => [
+            'location' => 'inline',
+            'entries' => $entries,
+        ]]);
+    }
+
+    /**
+     * Restore context-manager stash data from a snapshot.
+     *
+     * Storage errors are swallowed so a stash failure never prevents session restore.
+     * An 'external' location means the stash data lives outside the snapshot in durable
+     * storage and needs no restore; the stash storage type is expected to agree with the
+     * type recorded at snapshot time (upstream logs a type-mismatch warning, which this
+     * session layer has no logger for).
+     */
+    private function restoreStashData(Agent $agent, Snapshot $snapshot): void
+    {
+        $stashData = $snapshot->appData['stash'] ?? null;
+        if (!is_array($stashData)) {
+            return;
+        }
+        $stash = $agent->contextManager()?->stash();
+        if ($stash === null) {
+            return;
+        }
+
+        $location = $stashData['location'] ?? null;
+        if ($location === 'inline') {
+            $entries = $stashData['entries'] ?? null;
+            if (is_array($entries)) {
+                try {
+                    $stash->loadSnapshot($entries);
+                } catch (\Throwable) {
+                    // Never break session restore over a stash failure.
+                }
+            }
+        }
+    }
+
+    /**
+     * Delete all stash data during session deletion.
+     *
+     * When the manager was never initialized (no agent attached), falls back to deleting
+     * the context/<session_id>/ prefix directly on the base storage so stash data is not
+     * orphaned. This assumes the stash shares the same storage backend as the session
+     * manager; if the stash was configured with a separate storage, the fallback will not
+     * find its data. Storage errors are swallowed so a stash failure never prevents
+     * session deletion.
+     */
+    private function deleteStashData(): void
+    {
+        try {
+            if ($this->agentStash !== null) {
+                $this->agentStash->clear();
+                $this->agentStash->clearSession();
+            } elseif ($this->rawStorage !== null) {
+                $prefix = 'context/' . $this->sessionId . '/';
+                foreach ($this->rawStorage->list($prefix) as $key) {
+                    $this->rawStorage->delete($key);
+                }
+            }
+        } catch (\Throwable) {
+            // A stash failure never prevents session deletion.
+        }
     }
 
     private function shouldSave(Agent $agent): bool

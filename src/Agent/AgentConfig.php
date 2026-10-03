@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\Agent;
 
 use Strands\Conversation\ConversationManager;
+use Strands\ContextManager\ContextManager;
+use Strands\ContextManager\ContextManagerConfig;
 use Strands\Handlers\CallbackHandler;
 use Strands\Hooks\HookProvider;
 use Strands\Memory\MemoryManager;
@@ -27,6 +29,10 @@ final readonly class AgentConfig
      * @param array<string, mixed> $appState
      * @param array<string, mixed> $modelState
      * @param list<Plugin> $plugins
+     * @param string|ContextManagerConfig|ContextManager|bool|null $contextManager Context
+     *   reduction: a preset name ('auto', 'agentic'), a config, an existing instance, or
+     *   false to disable. When set it owns context reduction and replaces the conversation
+     *   manager with a no-op.
      * @param list<HookProvider>|array<class-string, callable(object): void> $hooks
      */
     public function __construct(
@@ -37,6 +43,7 @@ final readonly class AgentConfig
         public array $appState = [],
         public array $modelState = [],
         public ?ConversationManager $conversationManager = null,
+        public string|ContextManagerConfig|ContextManager|bool|null $contextManager = null,
         public bool $displayOutput = false,
         public string $name = "Strands Agent",
         public string $id = "agent",

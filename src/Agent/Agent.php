@@ -7,7 +7,7 @@ namespace Strands\Agent;
 use Generator;
 use Strands\Conversation\ConversationManager;
 use Strands\Conversation\NullConversationManager;
-use Strands\Conversation\SlidingWindowConversationManager;
+use Strands\ContextManager\ContextManager;
 use Strands\Exceptions\ConcurrentInvocationException;
 use Strands\Experimental\Checkpoint\Checkpoint;
 use Strands\Experimental\Checkpoint\CheckpointPosition;
@@ -131,6 +131,8 @@ final class Agent implements AgentBase
 
     private ?MemoryManager $memoryManager;
 
+    private ?ContextManager $contextManager;
+
     private readonly bool $checkpointing;
 
     private ?Checkpoint $resumeCheckpoint = null;
@@ -153,6 +155,17 @@ final class Agent implements AgentBase
             }
             $this->pluginRegistry->add($this->memoryManager);
         }
+        foreach ($config->plugins as $configuredPlugin) {
+            if ($configuredPlugin instanceof ContextManager) {
+                throw new \InvalidArgumentException(
+                    "A ContextManager was passed via plugins; pass it through the contextManager parameter instead so session persistence can detect it",
+                );
+            }
+        }
+        $this->contextManager = ContextManager::fromStrategy($config->contextManager);
+        if ($this->contextManager !== null) {
+            $this->pluginRegistry->add($this->contextManager);
+        }
         $this->model = $this->pluginRegistry->decorateModel($config->model);
         $this->eventLoopMetrics = new EventLoopMetrics();
         $this->messages = array_map($this->withMessageId(...), $config->messages);
@@ -161,11 +174,18 @@ final class Agent implements AgentBase
         $this->appState = new StateStore($config->appState);
         $this->modelState = new StateStore($config->modelState);
         $this->systemPrompt = $config->systemPrompt;
-        $this->conversationManager =
-            $config->conversationManager ??
-            ($this->model->isStateful()
-                ? new NullConversationManager()
-                : new SlidingWindowConversationManager());
+        if (
+            $this->model->isStateful() &&
+            ($config->conversationManager !== null || !in_array($config->contextManager, [null, false], true))
+        ) {
+            throw new ConfigurationException(
+                'context_manager and conversation_manager cannot be used with a stateful model.'
+                . ' The model manages conversation state server-side.',
+            );
+        }
+        $this->conversationManager = $this->model->isStateful()
+            ? new NullConversationManager()
+            : ContextManager::resolveConversationManager($config->contextManager, $config->conversationManager);
         $this->hooks = new HookRegistry();
         $this->registerConfiguredHooks($config->hooks);
         if ($config->retryStrategy !== null) {
@@ -209,6 +229,11 @@ final class Agent implements AgentBase
     public function memoryManager(): ?MemoryManager
     {
         return $this->memoryManager;
+    }
+
+    public function contextManager(): ?ContextManager
+    {
+        return $this->contextManager;
     }
 
     public function shutdown(): void
