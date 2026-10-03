@@ -1,16 +1,26 @@
 # SDK catch-up handoff
 
-Checkpoint created on 3 October 2026 at the user's request to stop and let another model take over. The catch-up is **incomplete**. The current implementation batch is committed and passes all three quality gates. No push has been performed.
+Stopped on 3 October 2026 because the user was low on monthly usage. The catch-up is **incomplete**. Nothing has been pushed. The next session should continue from the context-manager framework below. Do not redo the landed units, and do not push until the entire catch-up and final audit are complete.
 
 ## Resume here
 
 1. Read this file, `AGENTS.md`, and [docs/upstream-sync.md](docs/upstream-sync.md).
-2. Inspect `git status` and the commit log. The last implementation commit is `6ab9f98` (cancelled tool resumes keep the pending interrupt). The checkpoint commit is `e898d7d`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
-3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes or active implementation agents at this checkpoint.
-4. Use the source audits and pending-work sections below to continue. All ready agent units were committed before stopping. Preserved drafts are **unapplied and unvalidated**; inspect and adapt them before use.
-5. Continue committing tested units. Push only when the entire catch-up and final audit are complete, as originally requested. A green suite does not establish upstream feature parity.
+2. Inspect `git status` and the commit log. The last implementation commit is `ad73e47` (idempotency tokens and unsafe reentrant invocations). Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
+3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes at this stop.
+4. Start at **Next implementation work → Agent, conversation and context framework, item 5** (context manager). Item 6 (middleware) follows it. Provider items 1–6 and agent items 1–4 are landed.
+5. Continue committing tested units. Push only when the entire catch-up and final audit are complete. A green suite does not establish upstream feature parity.
 
-The user authorized sustained implementation, subagents using 6.1 Sol or 6 Luna as useful, commits as tested units land, and a final push. Do not ask for this authorization again. This checkpoint supersedes the previous instruction to keep working immediately; the next model should resume when directed by the user.
+The user authorized sustained implementation, commits as tested units land, and a final push. Do not ask for that authorization again. Resume when a new session is directed to continue this catch-up.
+
+### Landed since the previous handoff
+
+| Commit | Behavior |
+| --- | --- |
+| `d4c1d75` | Delegated agent-as-tool completion ends the parent turn |
+| `6ab9f98` | A resume cancelled before tools run keeps the pending interrupt |
+| `ad73e47` | Idempotency tokens and `UnsafeReentrant` invocations |
+
+Decisions that must stay: an unsettled duplicate token throws `ConcurrentInvocationException` instead of waiting, because PHP has one call stack. Tokens use strict equality. `UnsafeReentrant` does not hold the invocation lock. A sole successful delegation tool sets `AfterToolsEvent::$endTurn`. Sub-agent stream events are not unwrapped. PHP has no middleware interrupt snapshot.
 
 ## Upstream targets and migration
 
@@ -31,11 +41,9 @@ The existing upstream clone is `/private/tmp/strands-upstream-20261003`. It is a
 
 - PHP 8.5.7 and Composer are available. Public APIs target PHP 8.5+, use strict types, repository PSR-12 rules, and PHPStan level 8 with the existing baseline. Do not add baseline entries to conceal new errors.
 - Development dependencies were restored from the existing `composer.lock`. PHPUnit is **13.1.12**, rather than the previously installed 12.5. The lockfile was not changed.
-- `composer cs`: **passed**, 504 PHP files checked.
-- `composer analyse`: **passed**, no errors.
-- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `6ab9f98` the full suite passed with **509 tests / 2,745 assertions**.
-- Each of the six final implementation commits also passed its focused PHPUnit tests immediately before committing. Focused counts: snapshots/lifecycle 13/53; injection 4/11; Anthropic 9/30; file/test memory stores 5/16; flush 7/24; Bedrock memory 4/21.
-- Validation logs, if still present: `/private/tmp/strands-cs.log`, `/private/tmp/strands-analyse.log`, `/private/tmp/strands-test.log`, and `/private/tmp/strands-checkpoint-*-tests.log`. The last documentation-only commit does not change the validated PHP tree.
+- `composer cs` and `composer analyse` last passed as whole-tree gates at the earlier October 3 checkpoint (**421 tests / 2,344 assertions**). They were not re-run against the whole tree at this stop.
+- After `ad73e47`, focused `phpcs` and PHPStan passed on the changed files, and `php -d xdebug.mode=off vendor/bin/phpunit --no-coverage` passed with **517 tests / 2,781 assertions**.
+- Each landed unit in this session passed its focused PHPUnit tests immediately before committing. The documentation commit does not change the validated PHP tree.
 
 Required gates remain:
 
@@ -102,7 +110,7 @@ The audit gap statements describe the state when written and can be stale; recon
 1. Conversation pinning is landed in `ecbe5ef`. `pinFirst` and `metadata.custom.pinned` keep messages, including an adjacent tool pair, through sliding-window and summarizing reduction. A fully pinned range throws instead of retrying. The truncation draft's extra document, video, and JSON placeholder handling is not in this unit.
 2. Agent memory manager registration, synchronous flush, and shutdown are landed in `75d5b00`. `invoke()` and `resume()` flush in `finally`. Streaming does not. A flush failure replaces an invocation failure. A manager passed only through `plugins` is not auto-flushed. PHP accepts a `MemoryManager` instance and does not wrap a config array.
 3. Durable checkpoint loop integration is landed in `e898d7d`. Tool cycles stop at `after_model` and `after_tools` and resume from the marker. Interrupt and cancellation take precedence. The marker is not a session snapshot. Snapshot and app-data fields were dropped.
-4. Multiple continuation inputs are landed in `6e22dca`. Delegated agent-as-tool completion is landed in `d4c1d75`. A sole successful delegation tool ends the parent turn with the child's content. Mixed batches are cancelled, blank and error results continue, and stateful models reject delegation. PHP does not unwrap sub-agent stream events. A resume cancelled before tools run keeps the pending interrupt (`6ab9f98`). A finished tool clears it. PHP has no middleware interrupt snapshot. Still open: per-invocation idempotency/join/replay.
+4. Multiple continuation inputs are landed in `6e22dca`. Delegated agent-as-tool completion is landed in `d4c1d75`. A sole successful delegation tool ends the parent turn with the child's content. Mixed batches are cancelled, blank and error results continue, and stateful models reject delegation. PHP does not unwrap sub-agent stream events. A resume cancelled before tools run keeps the pending interrupt (`6ab9f98`). A finished tool clears it. PHP has no middleware interrupt snapshot. Idempotency tokens and `UnsafeReentrant` are landed in `ad73e47`. An unsettled duplicate on the same call stack throws instead of waiting. Cross-thread join is not provided.
 5. Implement the separate context manager framework: presets, utilization-based compaction, offload/drop/truncate/summarize strategies, agentic mode/tools, retrieval and durable stash, Agent integration, and session persistence. Existing ContextOffloader is a different feature. Refs: `4ba1f198`, `7ccf7339`, `fbfd898c`, `bc379952`, `e3f3ee49`, `08ed4cfd`, `a8b1b90a`, `9248cab3`, `bebf3e83`, `1f059ff8`, `3f2ee2fe`, `bea15fe2`.
 6. Implement middleware stage chains and intervention semantics, including tool-stage wrapping and handler-raised interrupts regardless of on-error policy. Hooks alone do not provide the full contract.
 
