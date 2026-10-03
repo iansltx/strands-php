@@ -19,9 +19,9 @@ Python and TypeScript have different release schedules. Python's target tree con
 
 - [x] Identify baselines, current releases and monorepo lineage.
 - [x] Restore locked development dependencies (installed PHPUnit 12 differed from locked PHPUnit 13).
-- [ ] Make Composer quality commands portable across macOS and Linux.
+- [x] Make Composer quality commands portable across macOS and Linux.
 - [ ] Complete release and source audit with a disposition for each SDK behavior change.
-- [ ] Message tracking identifiers, audio blocks and usage normalization.
+- [x] Message tracking identifiers, audio blocks and usage normalization.
 - [ ] Provider error handling, request and stream formatting, reasoning signatures and multimodal content.
 - [ ] Prompt cache configuration, session routing and cache accounting across providers.
 - [ ] Model context limits, utilization and routing strategies; new applicable HTTP providers.
@@ -47,7 +47,24 @@ Python and TypeScript have different release schedules. Python's target tree con
 
 ## Landed units
 
-Record each commit here with its upstream evidence and validation. Keep incomplete work unchecked.
+| Commit | Unit | Upstream evidence |
+| --- | --- | --- |
+| `817e603` | Tracking checklist and portable quality commands | PHP development environment |
+| `c8eda08` | Audio blocks, tracking IDs, cache usage aliases | `7f9a0b89`, `a1915b6c`, `15399af` |
+| `4959f29` | MCP output schemas and annotations | `b07fadb0`, `5ef6ab7f` |
+| `6843de2` | After-tool execution duration | `47d9b2f7` |
+| `e00ac5b` | Per-invocation turn and token budgets | `9c17f2e9`, `840874e1` |
+| `dc2367f` | Responses request history, media, failures and truncation | `6d1eda96`, `ff73bd91`, `e03f8644`, `a2f1425c` |
+| `a40398c` | Bounded recursive schema normalization | `72b74621` |
+| `6d360a9` | MCP loader prefixes and failure isolation | `def3be9b`, `b2662d3d` |
+| `3101079` | Unified storage, safe file storage and namespaced keyword search | `1aff2707`, `60fc4433`, `d00fed6a` |
+| `56ee27f` | Batch hooks, cancellation, cleanup and early completion | `fd1b985b` |
+| `db7bec9` | Gemini reasoning signatures, function IDs and usage | `9a020b71`, `5b7e5867`, `aac15db5` |
+| `80d11d3` | Agent and tool tracing, cache usage, content redaction | `2d6e6502`, `5cadef43`, `cd98383d`, `e5ebbd67` |
+| `fd97b29` | Signed S3 storage, custom endpoints and pagination | Unified storage S3 implementation |
+| `69f5466` | Selective offloading, shared storage and retrieval failures | `6a925de6`, `d7233297`, unified storage migration |
+
+All landed behavior units have focused PHPUnit coverage and pass their style and static analysis checks. Full suite milestones: 296 tests / 1,888 assertions; 320 / 1,965; 342 / 2,067. The offloader follow-up additionally passed 4 focused tests / 10 assertions. Latest complete full-suite milestone remains 342 until the next gates finish.
 
 ## Validation baseline
 
