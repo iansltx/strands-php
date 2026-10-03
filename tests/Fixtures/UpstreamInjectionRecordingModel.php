@@ -14,6 +14,9 @@ final class UpstreamInjectionRecordingModel extends Model
     /** @var list<list<Message>> */
     public array $inputs = [];
 
+    /** @var list<StreamOptions|null> */
+    public array $options = [];
+
     public function __construct(private readonly bool $tools)
     {
         parent::__construct();
@@ -26,6 +29,7 @@ final class UpstreamInjectionRecordingModel extends Model
     public function stream(array $messages, ?StreamOptions $options = null): iterable
     {
         $this->inputs[] = $messages;
+        $this->options[] = $options;
         yield from $this->tools && count($this->inputs) === 1
             ? Events::toolUse('lookup', 'call', '{}')
             : Events::text('done');

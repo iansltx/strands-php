@@ -63,7 +63,11 @@ final readonly class ContextInjector implements Plugin, RuntimePlugin
                 return;
             }
             if ($text !== null && trim($text) !== '') {
+                $last = $event->messages[count($event->messages) - 1] ?? null;
                 $event->messages = MessageInjection::fold($event->messages, $text);
+                if ($last?->role === \Strands\Messages\Role::User) {
+                    $event->dynamicTrailingBlocks++;
+                }
             }
         });
     }

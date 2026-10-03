@@ -47,6 +47,20 @@ final class UpstreamToolingInjectionTest extends TestCase
         }
     }
 
+    public function testMultipleInjectorsMarkTheirDynamicCacheTail(): void
+    {
+        $model = $this->recordingModel();
+        $agent = new Agent(new AgentConfig($model, plugins: [
+            new ContextInjector(static fn(): string => 'first', pluginName: 'first'),
+            new ContextInjector(static fn(): string => 'second', pluginName: 'second'),
+        ]));
+
+        $agent->invoke('question');
+
+        self::assertSame(2, $model->options[0]?->dynamicTrailingBlocks);
+        self::assertSame("question\n\nfirst\n\nsecond", $model->inputs[0][0]->text());
+    }
+
     public function testCallbackFailuresSkipInjectionAndProceedWithModel(): void
     {
         $model = $this->recordingModel();
