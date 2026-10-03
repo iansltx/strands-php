@@ -4,20 +4,30 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Fixtures;
 
+use Strands\Memory\FlushableMemoryStore;
 use Strands\Memory\MemoryEntry;
 use Strands\Memory\MemoryStoreConfig;
 use Strands\Memory\SearchOptions;
 use Strands\Memory\WritableMemoryStore;
 
-final class UpstreamMemoryStore implements WritableMemoryStore
+final class UpstreamMemoryStore implements WritableMemoryStore, FlushableMemoryStore
 {
     /** @var list<string> */
     public array $writes = [];
 
     public ?SearchOptions $lastOptions = null;
+    public int $flushes = 0;
 
     public function __construct(private readonly MemoryStoreConfig $configuration, private readonly bool $fail = false)
     {
+    }
+
+    public function flush(): void
+    {
+        $this->flushes++;
+        if ($this->fail) {
+            throw new \RuntimeException('flush failure');
+        }
     }
 
     public function config(): MemoryStoreConfig

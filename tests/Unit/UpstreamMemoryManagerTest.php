@@ -91,6 +91,21 @@ final class UpstreamMemoryManagerTest extends TestCase
         self::assertSame([], $second->writes);
     }
 
+    public function testFlushAttemptsEveryCapableStoreAndAggregatesFailures(): void
+    {
+        $first = new UpstreamMemoryStore(new MemoryStoreConfig('first'), fail: true);
+        $second = new UpstreamMemoryStore(new MemoryStoreConfig('second'));
+        $manager = new MemoryManager([$first, $second]);
+        try {
+            $manager->flush();
+            self::fail('Expected flush failure.');
+        } catch (AggregateMemoryException $error) {
+            self::assertSame('flush failure', $error->errors[0]->getMessage());
+        }
+        self::assertSame(1, $first->flushes);
+        self::assertSame(1, $second->flushes);
+    }
+
     public function testDuplicateNamesAreRejected(): void
     {
         $store = new UpstreamMemoryStore(new MemoryStoreConfig('same'));

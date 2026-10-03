@@ -91,6 +91,24 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
         }
     }
 
+    public function flush(): void
+    {
+        $errors = [];
+        foreach ($this->stores as $store) {
+            if (!$store instanceof FlushableMemoryStore) {
+                continue;
+            }
+            try {
+                $store->flush();
+            } catch (\Throwable $error) {
+                $errors[] = $error;
+            }
+        }
+        if ($errors !== []) {
+            throw new AggregateMemoryException($errors);
+        }
+    }
+
     /** @return list<MemoryEntry> */
     public function search(string $query, ?MemorySearchOptions $options = null): array
     {
