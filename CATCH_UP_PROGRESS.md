@@ -5,7 +5,7 @@ Checkpoint created on 3 October 2026 at the user's request to stop and let anoth
 ## Resume here
 
 1. Read this file, `AGENTS.md`, and [docs/upstream-sync.md](docs/upstream-sync.md).
-2. Inspect `git status` and the commit log. The last implementation commit is `f3f909b` (Bedrock bearer auth, media wire conversion, Nova tool results, and trace-less guardrail redaction). The previous checkpoint documentation commit is `08a14f5`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
+2. Inspect `git status` and the commit log. The last implementation commit is `9f24209` (AWS binary event stream decoding). The Bedrock request conversion commit is `f3f909b`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
 3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes or active implementation agents at this checkpoint.
 4. Use the source audits and pending-work sections below to continue. All ready agent units were committed before stopping. Preserved drafts are **unapplied and unvalidated**; inspect and adapt them before use.
 5. Continue committing tested units. Push only when the entire catch-up and final audit are complete, as originally requested. A green suite does not establish upstream feature parity.
@@ -33,7 +33,7 @@ The existing upstream clone is `/private/tmp/strands-upstream-20261003`. It is a
 - Development dependencies were restored from the existing `composer.lock`. PHPUnit is **13.1.12**, rather than the previously installed 12.5. The lockfile was not changed.
 - `composer cs`: **passed**, 504 PHP files checked.
 - `composer analyse`: **passed**, no errors.
-- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `f3f909b` the full suite passed with **442 tests / 2,409 assertions**.
+- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `9f24209` the full suite passed with **449 tests / 2,434 assertions**.
 - Each of the six final implementation commits also passed its focused PHPUnit tests immediately before committing. Focused counts: snapshots/lifecycle 13/53; injection 4/11; Anthropic 9/30; file/test memory stores 5/16; flush 7/24; Bedrock memory 4/21.
 - Validation logs, if still present: `/private/tmp/strands-cs.log`, `/private/tmp/strands-analyse.log`, `/private/tmp/strands-test.log`, and `/private/tmp/strands-checkpoint-*-tests.log`. The last documentation-only commit does not change the validated PHP tree.
 
@@ -91,7 +91,7 @@ The audit gap statements describe the state when written and can be stale; recon
 ### Providers and routing
 
 1. Bedrock request/auth/guardrail conversion is landed in `f3f909b`. Guardrail image formats are the documented `png`/`jpeg` allowlist. Media bytes are base64 on the JSON wire. Bearer auth reads the constructor key, then `AWS_BEARER_TOKEN_BEDROCK`.
-2. Add real AWS binary EventStream decoding. PHP currently parses SSE/JSON lines but not framed Bedrock binary event streams. Use deterministic framed-byte tests, including invalid/truncated frames and service errors. The raw Guzzle implementation cannot rely on upstream's vendor SDK to do this.
+2. AWS binary EventStream decoding is landed in `9f24209`. Valid frames, checksum failures, truncated frames, service exceptions, and context-overflow classification are covered. JSON and SSE bodies are unchanged.
 3. Audit remaining OpenAI-compatible document filename/media/cachePoint handling, vLLM reasoning keys, SageMaker multiple SSE events per payload/reasoning, and llama.cpp top-level samplers/trailing usage. See the provider audit for refs. Add an applicable native Mistral HTTP provider rather than assuming its absence is covered by OpenAI compatibility.
 4. Implement Bedrock Mantle endpoint/base path routing and nested model prefixes. Review context overflow classification. Retain LlamaAPI compatibility and document its upstream deprecation.
 5. Add typed ModelRouter, fallback and classifier strategies. Proposed approach, **not yet implemented or validated**: ModelRouter extends Model; immutable candidate/attempt/context values; a per-invocation reset called by Agent keeps a selected model through a tool cycle and resets it for the next invocation. Coordinate Agent integration and utilization/token limits. Buffering failed attempt events has streaming tradeoffs that require tests and an explicit decision.

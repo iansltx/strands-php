@@ -81,8 +81,9 @@ Python and TypeScript have different release schedules. Python's target tree con
 | `e75ae55` | Aggregated memory flushing | Memory store lifecycle and flush contracts |
 | `0673633` | Signed Bedrock knowledge base memory storage | `73a2a46a`, memory store retrieval/ingestion contracts |
 | `f3f909b` | Bedrock bearer auth, media wire conversion, Nova tool results, and trace-less guardrail redaction | `01a5aadb`, `81bccd84`, `5204f764`, `226a0f24`, `26ee1a11`, `589c395c`, `cab36d0a`, `527ad68a`, `6ab71c61`, `7bf43932`, `5c1247e2` |
+| `9f24209` | AWS binary event stream decoding for Bedrock Converse Stream | Bedrock event-stream frames, checksums, truncation, and service errors |
 
-All landed behavior units have focused PHPUnit coverage and pass their style and static analysis checks. Full suite milestones: 296 tests / 1,888 assertions; 320 / 1,965; 342 / 2,067; 353 / 2,111; 386 / 2,215; 421 / 2,344; **442 / 2,409**. `f3f909b` passes focused PHPUnit, `phpcs`, and PHPStan, and the full suite. Guardrail image wrapping uses the documented `png`/`jpeg` allowlist because PHP does not load a botocore service model. Media bytes are base64-encoded in the JSON body. `AWS_BEARER_TOKEN_BEDROCK` is read explicitly because this client does not use boto3.
+All landed behavior units have focused PHPUnit coverage and pass their style and static analysis checks. Full suite milestones: 296 tests / 1,888 assertions; 320 / 1,965; 342 / 2,067; 353 / 2,111; 386 / 2,215; 421 / 2,344; 442 / 2,409; **449 / 2,434**. `f3f909b` and `9f24209` pass focused PHPUnit, `phpcs`, and PHPStan, and the full suite. Guardrail image wrapping uses the documented `png`/`jpeg` allowlist because PHP does not load a botocore service model. Media bytes are base64-encoded in the JSON body. `AWS_BEARER_TOKEN_BEDROCK` is read explicitly because this client does not use boto3.
 
 ## Validation baseline
 
