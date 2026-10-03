@@ -58,7 +58,6 @@ use Strands\Storage\Storage;
 use Strands\Storage\InMemoryStorage;
 use Strands\Telemetry\EventLoopMetrics;
 use Strands\Telemetry\Trace;
-use Strands\Tools\FunctionTool;
 use Strands\Tools\StructuredOutputTool;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolContext;
@@ -118,6 +117,8 @@ final class Agent implements AgentBase
 
     private ?\Strands\Hooks\AfterInvocationEvent $pendingContinuationEvent = null;
 
+    private bool $structuredOutputActive = false;
+
     public readonly StateStore $appState;
 
     public readonly StateStore $modelState;
@@ -173,6 +174,9 @@ final class Agent implements AgentBase
         if ($config->sessionManager instanceof LifecycleSessionManager) {
             $config->sessionManager->initializeSession($this, $config->autoLoadSession, $config->autoSaveSession);
             $this->hooks->addProvider($config->sessionManager);
+        }
+        if (!$this->pluginRegistry->has('strands:agent-delegation')) {
+            $this->pluginRegistry->add(new \Strands\Plugins\AgentDelegation());
         }
         $this->pluginRegistry->initialize($this);
         $initializedInterrupts = $this->hooks->dispatch(
@@ -798,51 +802,26 @@ final class Agent implements AgentBase
         ?string $name = null,
         ?string $description = null,
         bool $preserveContext = false,
-    ): FunctionTool {
+        bool $delegate = false,
+    ): \Strands\Tools\AgentTool {
         if (!$preserveContext && $this->config->sessionManager !== null) {
             throw new ConfigurationException(
                 'preserveContext=false cannot be used when a session manager is configured.',
             );
         }
 
-        $toolName =
-            $name ??
-            preg_replace('/[^a-zA-Z0-9_-]+/', '_', strtolower($this->name()));
-        if (!is_string($toolName) || $toolName === '') {
-            $toolName = 'agent';
-        }
-
-        return new FunctionTool(
-            name: $toolName,
-            description: $description ??
-                ($this->description() ?? 'Invoke the child Strands agent.'),
-            inputSchema: [
-                'type' => 'object',
-                'required' => ['input'],
-                'properties' => ['input' => ['type' => 'string']],
-            ],
-            handler: function (
-                array $input,
-                ToolContext $context,
-            ) use ($preserveContext): string {
-                $snapshot = $this->takeSnapshot();
-                try {
-                    $result = $this->invoke(
-                        (string) $input['input'],
-                        new InvokeOptions(
-                            invocationState: $context->invocationState->all(),
-                        ),
-                    );
-                    $context->invocationState->replace($result->invocationState);
-
-                    return $result->text();
-                } finally {
-                    if (!$preserveContext) {
-                        $this->loadSnapshot($snapshot);
-                    }
-                }
-            },
+        return \Strands\Tools\AgentTool::fromAgent(
+            $this,
+            $name,
+            $description,
+            $preserveContext,
+            $delegate,
         );
+    }
+
+    public function expectsStructuredOutput(): bool
+    {
+        return $this->structuredOutputActive;
     }
 
     /**
@@ -1096,6 +1075,7 @@ final class Agent implements AgentBase
             $options,
             $structuredOutputRequest,
         );
+        $this->structuredOutputActive = $structuredOutputRequest !== null && !$useNativeStructuredOutput;
         $registry = $this->buildInvocationToolRegistry(
             $options,
             $useNativeStructuredOutput ? null : $structuredOutputRequest,
@@ -2046,6 +2026,7 @@ final class Agent implements AgentBase
             }
         }
 
+        $this->structuredOutputActive = false;
         $this->autoSyncSession();
 
         return $afterInvocation->result ?? $agentResult;

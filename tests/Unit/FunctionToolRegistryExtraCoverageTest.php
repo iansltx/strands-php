@@ -12,6 +12,7 @@ use Strands\Agent\AgentConfig;
 use Strands\Agent\StateStore;
 use Strands\Messages\ToolUseBlock;
 use Strands\Tools\FunctionTool;
+use Strands\Tools\Tool;
 use Strands\Tools\ToolContext;
 use Strands\Tools\ToolRegistry;
 use Strands\Tools\ToolSpec;
@@ -295,14 +296,14 @@ final class FunctionToolRegistryExtraCoverageTest extends TestCase
     }
 
     /** @param array<string, mixed>|string $input */
-    private function runTool(FunctionTool $tool, array|string $input): string
+    private function runTool(Tool $tool, array|string $input): string
     {
         return $this->runToolResult($tool, $input)->content[0]->text;
     }
 
     /** @param array<string, mixed>|string $input */
     private function runToolResult(
-        FunctionTool $tool,
+        Tool $tool,
         array|string $input,
     ): \Strands\Messages\ToolResultBlock {
         $generator = $tool->stream(
@@ -326,7 +327,7 @@ final class FunctionToolRegistryExtraCoverageTest extends TestCase
         array $input,
     ): string {
         $tool = $registry->get($name);
-        self::assertInstanceOf(FunctionTool::class, $tool);
+        self::assertInstanceOf(Tool::class, $tool);
 
         return $this->runTool($tool, $input);
     }
