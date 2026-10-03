@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Agent;
 
+use Strands\Experimental\Checkpoint\Checkpoint;
 use Strands\Interrupt\Interrupt;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
@@ -34,6 +35,7 @@ final readonly class AgentResult implements \JsonSerializable
         mixed $state = null,
         ?int $contextSize = null,
         ?int $projectedContextSize = null,
+        public ?Checkpoint $checkpoint = null,
     ) {
         $this->message = $lastMessage;
         $this->metrics = $metrics ?? new EventLoopMetrics();
@@ -120,6 +122,7 @@ final readonly class AgentResult implements \JsonSerializable
                 static fn(Interrupt $interrupt): array => $interrupt->toArray(),
                 $this->interrupts,
             ),
+            "checkpoint" => $this->checkpoint?->toArray(),
         ];
     }
 

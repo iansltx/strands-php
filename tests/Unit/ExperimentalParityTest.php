@@ -94,14 +94,13 @@ final class ExperimentalParityTest extends TestCase
         $checkpoint = new Checkpoint(
             position: CheckpointPosition::AfterModel,
             cycleIndex: 2,
-            snapshot: ["messages" => []],
-            appData: ["workflow" => "wf-1"],
         );
 
         $roundTrip = Checkpoint::fromArray($checkpoint->toArray());
         self::assertSame(CheckpointPosition::AfterModel, $roundTrip->position);
         self::assertSame(2, $roundTrip->cycleIndex);
-        self::assertSame(["workflow" => "wf-1"], $roundTrip->appData);
+        self::assertSame(Checkpoint::SCHEMA_VERSION, $roundTrip->schemaVersion);
+        self::assertArrayNotHasKey("snapshot", $roundTrip->toArray());
 
         $manager = new CheckpointManager();
         $id = $manager->save($checkpoint, "cp-1");

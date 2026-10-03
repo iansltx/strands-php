@@ -9,6 +9,8 @@ use Strands\Conversation\ConversationManager;
 use Strands\Conversation\NullConversationManager;
 use Strands\Conversation\SlidingWindowConversationManager;
 use Strands\Exceptions\ConcurrentInvocationException;
+use Strands\Experimental\Checkpoint\Checkpoint;
+use Strands\Experimental\Checkpoint\CheckpointPosition;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\ContextWindowOverflowException;
 use Strands\Exceptions\JsonValidationError;
@@ -105,7 +107,7 @@ final class Agent implements AgentBase
 
     private ?PendingInvocation $pendingInvocation = null;
 
-    /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>>|null */
+    /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>}|null */
     private string|ContentBlock|array|null $resumeInput = null;
 
     public readonly StateStore $appState;
@@ -114,10 +116,19 @@ final class Agent implements AgentBase
 
     private ?MemoryManager $memoryManager;
 
+    private readonly bool $checkpointing;
+
+    private ?Checkpoint $resumeCheckpoint = null;
+
+    private int $checkpointCycleIndex = 0;
+
+    private ?CheckpointPosition $checkpointResumePosition = null;
+
     public function __construct(private readonly AgentConfig $config)
     {
         $this->pluginRegistry = new PluginRegistry($config->plugins);
         $this->memoryManager = $config->memoryManager;
+        $this->checkpointing = $config->checkpointing;
         if ($this->memoryManager !== null) {
             if ($this->pluginRegistry->has($this->memoryManager->name())) {
                 throw new \InvalidArgumentException(
@@ -329,7 +340,7 @@ final class Agent implements AgentBase
         return $this->eventLoopMetrics;
     }
 
-    /** @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input */
+    /** @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>} $input */
     public function invoke(
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
@@ -344,7 +355,7 @@ final class Agent implements AgentBase
     }
 
     /**
-     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>} $input
      * @return Generator<int, object, mixed, AgentResult>
      */
     public function stream(
@@ -803,7 +814,7 @@ final class Agent implements AgentBase
     }
 
     /**
-     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>} $input
      * @return Generator<int, object, mixed, AgentResult>
      * @phpstan-impure
      */
@@ -815,6 +826,9 @@ final class Agent implements AgentBase
         $invocationState ??= new StateStore(
             $options !== null ? $options->invocationState : [],
         );
+        $this->checkpointCycleIndex = 0;
+        $this->checkpointResumePosition = null;
+        $this->resumeCheckpoint = null;
         $this->invocationCleanupDispatched = false;
         $this->activeInvocationState = $invocationState;
         $this->modelInvocationId = bin2hex(random_bytes(8));
@@ -854,6 +868,23 @@ final class Agent implements AgentBase
                 $cancelMessage,
                 StopReason::EndTurn,
                 $invocationState,
+            );
+        }
+
+        if (is_array($input) && !array_is_list($input)) {
+            if (!$this->consumeCheckpointResume($input)) {
+                throw new \InvalidArgumentException(
+                    'checkpoint | missing required key in checkpointResume block',
+                );
+            }
+
+            return yield from $this->continueModelLoop(
+                startIteration: 1,
+                options: $options,
+                structuredOutputRequest: $this->resolveStructuredOutputRequest($options),
+                invocationState: $invocationState,
+                lastMessage: $this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage(),
+                structuredOutput: null,
             );
         }
 
@@ -963,6 +994,26 @@ final class Agent implements AgentBase
             );
         }
 
+        if ($this->isCancelled()) {
+            return $this->finalizeResult(
+                $toolResultMessage,
+                StopReason::Cancelled,
+                $invocationState,
+                $pendingInvocation->structuredOutput,
+            );
+        }
+
+        $checkpoint = $this->afterToolsCheckpoint();
+        if ($checkpoint instanceof Checkpoint) {
+            return $this->finalizeResult(
+                $toolResultMessage,
+                StopReason::Checkpoint,
+                $invocationState,
+                $pendingInvocation->structuredOutput,
+                $checkpoint,
+            );
+        }
+
         return yield from $this->continueModelLoop(
             startIteration: $pendingInvocation->iteration + 1,
             options: $pendingInvocation->options,
@@ -991,6 +1042,7 @@ final class Agent implements AgentBase
             $useNativeStructuredOutput ? null : $structuredOutputRequest,
         );
         $stopReason = StopReason::EndTurn;
+        $this->applyCheckpointResume();
 
         for ($iteration = $startIteration; $iteration <= $this->config->maxIterations; $iteration++) {
             $limitReason = $options?->limits?->reached($this->eventLoopMetrics->latestAgentInvocation());
@@ -1014,8 +1066,11 @@ final class Agent implements AgentBase
                 $cycleAttributes,
             );
 
+            $replayToolUse = $this->checkpointResumePosition === CheckpointPosition::AfterModel
+                && $lastMessage->toolUses() !== [];
+            $result = new StreamResult($lastMessage, StopReason::ToolUse);
             $modelAttempt = 1;
-            while (true) {
+            while (!$replayToolUse) {
                 if ($this->isCancelled()) {
                     $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
 
@@ -1273,7 +1328,26 @@ final class Agent implements AgentBase
                 break;
             }
 
-            yield $this->appendMessageEvent($assistantMessage, $invocationState);
+            if (!$replayToolUse) {
+                yield $this->appendMessageEvent($assistantMessage, $invocationState);
+            }
+
+            $afterModelCheckpoint = $this->afterModelCheckpoint();
+            if ($afterModelCheckpoint instanceof Checkpoint) {
+                $this->eventLoopMetrics->endCycle(
+                    $cycleStartTime,
+                    $cycleTrace,
+                    $cycleAttributes,
+                );
+
+                return $this->finalizeResult(
+                    $assistantMessage,
+                    StopReason::Checkpoint,
+                    $invocationState,
+                    $structuredOutput,
+                    $afterModelCheckpoint,
+                );
+            }
 
             $toolResults = yield from $this->executeToolUses(
                 assistantMessage: $assistantMessage,
@@ -1342,11 +1416,36 @@ final class Agent implements AgentBase
                 break;
             }
 
+            if ($this->isCancelled()) {
+                $this->eventLoopMetrics->endCycle(
+                    $cycleStartTime,
+                    $cycleTrace,
+                    $cycleAttributes,
+                );
+
+                return $this->finalizeResult(
+                    $lastMessage,
+                    StopReason::Cancelled,
+                    $invocationState,
+                    $structuredOutput,
+                );
+            }
+
+            $afterToolsCheckpoint = $this->afterToolsCheckpoint();
             $this->eventLoopMetrics->endCycle(
                 $cycleStartTime,
                 $cycleTrace,
                 $cycleAttributes,
             );
+            if ($afterToolsCheckpoint instanceof Checkpoint) {
+                return $this->finalizeResult(
+                    $lastMessage,
+                    StopReason::Checkpoint,
+                    $invocationState,
+                    $structuredOutput,
+                    $afterToolsCheckpoint,
+                );
+            }
         }
 
         return $this->finalizeResult(
@@ -1627,11 +1726,81 @@ final class Agent implements AgentBase
         return $generator->getReturn();
     }
 
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>} $input
+     */
+    private function consumeCheckpointResume(string|ContentBlock|array $input): bool
+    {
+        if (!is_array($input) || array_is_list($input) || !array_key_exists('checkpointResume', $input)) {
+            return false;
+        }
+
+        if (!$this->checkpointing) {
+            throw new \InvalidArgumentException(
+                'Received checkpointResume block but agent was created with checkpointing=False. '
+                . 'Pass checkpointing=True when constructing the Agent.',
+            );
+        }
+
+        $payload = $input['checkpointResume'];
+        if (!is_array($payload) || !array_key_exists('checkpoint', $payload) || !is_array($payload['checkpoint'])) {
+            throw new \InvalidArgumentException('checkpoint | missing required key in checkpointResume block');
+        }
+
+        /** @var array<string, mixed> $checkpoint */
+        $checkpoint = $payload['checkpoint'];
+        $this->resumeCheckpoint = Checkpoint::fromArray($checkpoint);
+
+        return true;
+    }
+
+    private function applyCheckpointResume(): void
+    {
+        $resume = $this->resumeCheckpoint;
+        if (!$resume instanceof Checkpoint) {
+            return;
+        }
+
+        $this->resumeCheckpoint = null;
+        $this->checkpointCycleIndex = $resume->position === CheckpointPosition::AfterTools
+            ? $resume->cycleIndex + 1
+            : $resume->cycleIndex;
+        $this->checkpointResumePosition = $resume->position;
+    }
+
+    private function afterModelCheckpoint(): ?Checkpoint
+    {
+        if (!$this->checkpointing || $this->isCancelled()) {
+            return null;
+        }
+
+        $resumePosition = $this->checkpointResumePosition;
+        $this->checkpointResumePosition = null;
+        if ($resumePosition === CheckpointPosition::AfterModel) {
+            return null;
+        }
+
+        return new Checkpoint(CheckpointPosition::AfterModel, $this->checkpointCycleIndex);
+    }
+
+    private function afterToolsCheckpoint(): ?Checkpoint
+    {
+        if (!$this->checkpointing) {
+            return null;
+        }
+
+        $cycleIndex = $this->checkpointCycleIndex;
+        $this->checkpointCycleIndex = $cycleIndex + 1;
+
+        return new Checkpoint(CheckpointPosition::AfterTools, $cycleIndex);
+    }
+
     private function finalizeResult(
         Message $lastMessage,
         StopReason $stopReason,
         StateStore $invocationState,
         mixed $structuredOutput = null,
+        ?Checkpoint $checkpoint = null,
     ): AgentResult {
         $historyMessage = $this->messages[count($this->messages) - 1] ?? null;
         if (
@@ -1652,6 +1821,7 @@ final class Agent implements AgentBase
                 : [],
             metrics: $this->eventLoopMetrics,
             state: $state,
+            checkpoint: $checkpoint,
         );
         $afterInvocation = new AfterInvocationEvent(
             $this,

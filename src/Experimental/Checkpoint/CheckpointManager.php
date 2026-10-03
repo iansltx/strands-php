@@ -4,29 +4,17 @@ declare(strict_types=1);
 
 namespace Strands\Experimental\Checkpoint;
 
-use Strands\Agent\Snapshot;
-
 final class CheckpointManager
 {
     public function __construct(private readonly CheckpointStore $store = new InMemoryCheckpointStore())
     {
     }
 
-    /**
-     * @param Snapshot|array<string, mixed> $snapshot
-     * @param array<string, mixed> $appData
-     */
-    public function create(
-        CheckpointPosition|string $position,
-        int $cycleIndex,
-        Snapshot|array $snapshot = [],
-        array $appData = [],
-    ): Checkpoint {
+    public function create(CheckpointPosition|string $position, int $cycleIndex): Checkpoint
+    {
         return new Checkpoint(
             position: is_string($position) ? CheckpointPosition::from($position) : $position,
             cycleIndex: $cycleIndex,
-            snapshot: $snapshot instanceof Snapshot ? $snapshot->toArray() : $snapshot,
-            appData: $appData,
         );
     }
 

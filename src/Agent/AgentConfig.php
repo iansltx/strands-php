@@ -54,6 +54,7 @@ final readonly class AgentConfig
         public ?Storage $storage = null,
         public ?string $sessionId = null,
         public ?MemoryManager $memoryManager = null,
+        public bool $checkpointing = false,
     ) {
     }
 }

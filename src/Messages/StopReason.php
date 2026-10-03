@@ -7,6 +7,7 @@ namespace Strands\Messages;
 enum StopReason: string
 {
     case Cancelled = 'cancelled';
+    case Checkpoint = 'checkpoint';
     case ContentFiltered = 'contentFiltered';
     case EndTurn = 'endTurn';
     case Error = 'error';

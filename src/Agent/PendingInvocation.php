@@ -13,7 +13,7 @@ use Strands\Models\StructuredOutputRequest;
 final readonly class PendingInvocation
 {
     /**
-     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|null $input
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>}|null $input
      * @param array<string, mixed> $invocationState
      * @param StructuredOutputRequest|null $structuredOutputRequest
      * @param list<ToolResultBlock> $toolResults
