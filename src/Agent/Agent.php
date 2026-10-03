@@ -89,6 +89,10 @@ final class Agent implements AgentBase
 
     private bool $isInvoking = false;
 
+    private int $invocationDepth = 0;
+
+    private InvocationConcurrency $concurrency;
+
     private bool $cancelled = false;
 
     private ?CancellationToken $invocationCancellation = null;
@@ -137,6 +141,7 @@ final class Agent implements AgentBase
 
     public function __construct(private readonly AgentConfig $config)
     {
+        $this->concurrency = new InvocationConcurrency($config->concurrentInvocationMode);
         $this->pluginRegistry = new PluginRegistry($config->plugins);
         $this->memoryManager = $config->memoryManager;
         $this->checkpointing = $config->checkpointing;
@@ -194,6 +199,11 @@ final class Agent implements AgentBase
     public function model(): Model
     {
         return $this->model;
+    }
+
+    public function concurrentInvocationMode(): ConcurrentInvocationMode
+    {
+        return $this->concurrency->mode();
     }
 
     public function memoryManager(): ?MemoryManager
@@ -382,16 +392,14 @@ final class Agent implements AgentBase
             );
         }
 
-        if ($this->isInvoking) {
-            throw new ConcurrentInvocationException(
-                'Agent is already processing an invocation.',
-            );
+        $begin = $this->openInvocation($options?->idempotencyToken);
+        if ($begin->waitingOn instanceof InflightInvocation) {
+            return $this->replayInvocation($begin->waitingOn);
         }
 
-        $this->isInvoking = true;
-        $this->cancelled = false;
-        $this->invocationCleanupDispatched = false;
+        $frame = $this->enterInvocation();
         $error = null;
+        $result = null;
 
         try {
             $this->activeInvocationState = new StateStore($options !== null ? $options->invocationState : []);
@@ -448,10 +456,12 @@ final class Agent implements AgentBase
                     );
                 }
             } finally {
-                $this->cancelled = $this->isCancelled();
-                $this->invocationCancellation = null;
-                $this->activeInvocationState = null;
-                $this->isInvoking = false;
+                $this->concurrency->complete(
+                    $begin->registeredToken,
+                    $error === null ? $result : null,
+                    $error,
+                );
+                $this->leaveInvocation($frame);
             }
         }
     }
@@ -492,16 +502,14 @@ final class Agent implements AgentBase
             throw new ConfigurationException('Agent is not waiting for interrupt responses.');
         }
 
-        if ($this->isInvoking) {
-            throw new ConcurrentInvocationException(
-                'Agent is already processing an invocation.',
-            );
+        $begin = $this->openInvocation($this->pendingInvocation->options?->idempotencyToken);
+        if ($begin->waitingOn instanceof InflightInvocation) {
+            return $this->replayInvocation($begin->waitingOn);
         }
 
-        $this->isInvoking = true;
-        $this->cancelled = false;
-        $this->invocationCleanupDispatched = false;
+        $frame = $this->enterInvocation();
         $error = null;
+        $result = null;
 
         try {
             $this->invocationCancellation = new CancellationToken($this->pendingInvocation->options?->cancellationSignal);
@@ -566,10 +574,12 @@ final class Agent implements AgentBase
                     );
                 }
             } finally {
-                $this->cancelled = $this->isCancelled();
-                $this->invocationCancellation = null;
-                $this->activeInvocationState = null;
-                $this->isInvoking = false;
+                $this->concurrency->complete(
+                    $begin->registeredToken,
+                    $error === null ? $result : null,
+                    $error,
+                );
+                $this->leaveInvocation($frame);
             }
         }
     }
@@ -666,10 +676,35 @@ final class Agent implements AgentBase
         array $input = [],
         bool $record = false,
     ): Generator {
+        $acquiredLock = false;
         if ($record) {
-            $this->assertCanRecordDirectToolCall();
+            $acquiredLock = $this->concurrency->tryAcquireLock();
+            if (!$acquiredLock) {
+                throw new ConcurrentInvocationException(
+                    'Direct tool call cannot be made while the agent is in the middle of an invocation. '
+                    . 'Pass record: false to allow direct tool calls during agent invocation.',
+                );
+            }
         }
 
+        try {
+            return yield from $this->streamRecordedTool($name, $input, $record);
+        } finally {
+            if ($acquiredLock) {
+                $this->concurrency->releaseLock();
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $input
+     * @return Generator<int, ToolStreamEvent, mixed, ToolResultBlock>
+     */
+    private function streamRecordedTool(
+        string $name,
+        array $input,
+        bool $record,
+    ): Generator {
         $normalizedName = $this->normalizeDirectToolName($name);
         $tool = $this->toolRegistry->get($normalizedName);
         if (!$tool instanceof Tool) {
@@ -2294,15 +2329,78 @@ final class Agent implements AgentBase
         return $name;
     }
 
-    private function assertCanRecordDirectToolCall(): void
+    private function openInvocation(mixed $idempotencyToken): InvocationBegin
     {
-        if (!$this->isInvoking) {
+        $begin = $this->concurrency->begin($idempotencyToken);
+        if (!$begin->lockAcquired && !$begin->waitingOn instanceof InflightInvocation) {
+            $exception = new ConcurrentInvocationException(
+                'Agent is already processing an invocation.',
+            );
+            $this->concurrency->complete($begin->registeredToken, error: $exception);
+            throw $exception;
+        }
+
+        return $begin;
+    }
+
+    private function replayInvocation(InflightInvocation $inflight): AgentResult
+    {
+        if (!$inflight->settled()) {
+            throw new ConcurrentInvocationException(
+                'Agent is already processing an invocation.',
+            );
+        }
+        if ($inflight->error !== null) {
+            throw $inflight->error;
+        }
+        if (!$inflight->result instanceof AgentResult) {
+            throw new \Strands\Exceptions\IdempotencyAbortedException(
+                'Primary invocation was aborted before producing a result.',
+            );
+        }
+        ($this->callbackHandler)($inflight->result);
+
+        return $inflight->result;
+    }
+
+    /** @return array{cancelled: bool, cancellation: ?CancellationToken, cleanup: bool, state: ?StateStore} */
+    private function enterInvocation(): array
+    {
+        $frame = [
+            'cancelled' => $this->cancelled,
+            'cancellation' => $this->invocationCancellation,
+            'cleanup' => $this->invocationCleanupDispatched,
+            'state' => $this->activeInvocationState,
+        ];
+        $this->invocationDepth++;
+        $this->isInvoking = true;
+        $this->cancelled = false;
+        $this->invocationCleanupDispatched = false;
+
+        return $frame;
+    }
+
+    /** @param array{cancelled: bool, cancellation: ?CancellationToken, cleanup: bool, state: ?StateStore} $frame */
+    private function leaveInvocation(array $frame): void
+    {
+        if ($this->concurrency->mode() === ConcurrentInvocationMode::Throw) {
+            $this->concurrency->releaseLock();
+        }
+        $this->invocationDepth--;
+        if ($this->invocationDepth > 0) {
+            $this->isInvoking = true;
+            $this->cancelled = $frame['cancelled'];
+            $this->invocationCancellation = $frame['cancellation'];
+            $this->invocationCleanupDispatched = $frame['cleanup'];
+            $this->activeInvocationState = $frame['state'];
+
             return;
         }
 
-        throw new ConcurrentInvocationException(
-            'Cannot record a direct tool call while the agent is processing an invocation.',
-        );
+        $this->isInvoking = false;
+        $this->cancelled = $this->isCancelled();
+        $this->invocationCancellation = null;
+        $this->activeInvocationState = null;
     }
 
     private function unwrapToolResult(ToolResultBlock $result): mixed

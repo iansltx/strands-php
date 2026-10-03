@@ -23,6 +23,7 @@ final readonly class InvokeOptions
         public bool $useNativeStructuredOutput = true,
         public ?Limits $limits = null,
         public ?CancellationSignal $cancellationSignal = null,
+        public mixed $idempotencyToken = null,
     ) {
     }
 }

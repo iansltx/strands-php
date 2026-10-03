@@ -55,6 +55,7 @@ final readonly class AgentConfig
         public ?string $sessionId = null,
         public ?MemoryManager $memoryManager = null,
         public bool $checkpointing = false,
+        public ConcurrentInvocationMode $concurrentInvocationMode = ConcurrentInvocationMode::Throw,
     ) {
     }
 }
