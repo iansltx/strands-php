@@ -45,12 +45,9 @@ final class BedrockPromptCachingParityTest extends TestCase
             ["type" => "default", "ttl" => "1h"],
             $requestBody["toolConfig"]["tools"][1]["cachePoint"],
         );
+        self::assertCount(2, $requestBody["toolConfig"]["tools"]);
         self::assertSame(
             ["type" => "default", "ttl" => "1h"],
-            $requestBody["toolConfig"]["tools"][2]["cachePoint"],
-        );
-        self::assertSame(
-            ["type" => "default", "ttl" => "5m"],
             $requestBody["system"][1]["cachePoint"],
         );
         self::assertSame(
@@ -82,10 +79,7 @@ final class BedrockPromptCachingParityTest extends TestCase
             ["type" => "default"],
             $requestBody["toolConfig"]["tools"][1]["cachePoint"],
         );
-        self::assertSame(
-            ["type" => "default"],
-            $requestBody["toolConfig"]["tools"][2]["cachePoint"],
-        );
+        self::assertCount(2, $requestBody["toolConfig"]["tools"]);
         self::assertSame(
             ["type" => "default"],
             $requestBody["system"][1]["cachePoint"],

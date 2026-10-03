@@ -131,7 +131,7 @@ class OpenAICompatibleModel extends Model
 
         $this->applyCommonConfigFields($body);
 
-        return $this->mergeProviderRequestFields($body);
+        return $this->applyOpenAICacheConfig($this->mergeProviderRequestFields($body), $options);
     }
 
     /** @param array<string, mixed> $body */

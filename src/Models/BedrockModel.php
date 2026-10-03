@@ -176,8 +176,9 @@ final class BedrockModel extends Model
         array $messages,
         ?StreamOptions $options,
     ): array {
+        $options ??= new StreamOptions();
         $body = [
-            "messages" => $this->formatMessages($messages),
+            "messages" => $this->formatMessages($messages, $options->dynamicTrailingBlocks),
         ];
 
         $system = $this->formatSystem($options);
@@ -234,20 +235,40 @@ final class BedrockModel extends Model
     private function formatSystem(?StreamOptions $options): array
     {
         $system = [];
-        if (is_string($options?->systemPrompt)) {
+        if (is_string($options?->systemPrompt) && $options->systemPrompt !== "") {
             $system[] = ["text" => $options->systemPrompt];
+        } elseif (is_array($options?->systemPrompt)) {
+            foreach ($options->systemPrompt as $block) {
+                $system[] = $block->toArray();
+            }
         }
-
-        $cacheConfig = $this->cacheConfig();
-        $messageTtl = $cacheConfig?->ttlForMessages();
-
-        $cachePrompt = $this->configValue("cachePrompt", "cache_prompt");
-        if (is_string($cachePrompt) && $cachePrompt !== "") {
-            $system[] = $this->bedrockCachePoint($cachePrompt, $messageTtl);
+        $cache = $this->cacheConfig();
+        $ttl = $cache?->ttlForSystem();
+        if ($cache !== null && $cache->systemPromptTtl === true && $this->automaticCachingEnabled()) {
+            $legacyTools = $this->configValue("cacheTools", "cache_tools");
+            $cacheTools = $cache->toolsTtl !== null ? $cache->toolsTtl !== false : (is_string($legacyTools) && $legacyTools !== "");
+            $hasTools = $options !== null && $options->toolSpecs !== [];
+            if ($cacheTools && $hasTools && $this->cacheToolsTtl($cache) !== $ttl) {
+                $ttl = null;
+            }
         }
-
-        if ($cacheConfig instanceof CacheConfig) {
-            $system[] = $cacheConfig->toBedrockCachePoint($messageTtl);
+        $hasPoint = false;
+        foreach ($system as &$block) {
+            if (isset($block["cachePoint"])) {
+                $hasPoint = true;
+                if (empty($block["cachePoint"]["ttl"]) && $this->automaticCachingEnabled() && $ttl !== null && $ttl !== "") {
+                    $block["cachePoint"]["ttl"] = $ttl;
+                }
+            }
+        }
+        unset($block);
+        $legacy = $this->configValue("cachePrompt", "cache_prompt");
+        if (!$hasPoint && is_string($legacy) && $legacy !== "") {
+            $system[] = $this->bedrockCachePoint($legacy, $ttl);
+            $hasPoint = true;
+        }
+        if (!$hasPoint && $system !== [] && $cache !== null && $cache->systemPromptTtl !== false && $this->automaticCachingEnabled()) {
+            $system[] = $this->bedrockCachePoint($cache->type, $ttl);
         }
 
         return $system;
@@ -279,15 +300,13 @@ final class BedrockModel extends Model
         }, $toolSpecs);
 
         $cacheConfig = $this->cacheConfig();
-        $toolsTtl = $this->cacheToolsTtl($cacheConfig);
-
         $cacheTools = $this->configValue("cacheTools", "cache_tools");
-        if (is_string($cacheTools) && $cacheTools !== "") {
-            $tools[] = $this->bedrockCachePoint($cacheTools, $toolsTtl);
-        }
-
-        if ($cacheConfig instanceof CacheConfig) {
-            $tools[] = $cacheConfig->toBedrockCachePoint($toolsTtl);
+        if ($cacheConfig !== null && $cacheConfig->toolsTtl !== null) {
+            if ($cacheConfig->toolsTtl !== false && $this->automaticCachingEnabled()) {
+                $tools[] = $cacheConfig->toBedrockCachePoint($cacheConfig->ttlForTools());
+            }
+        } elseif (is_string($cacheTools) && $cacheTools !== "" && ($cacheConfig === null || $this->automaticCachingEnabled())) {
+            $tools[] = $this->bedrockCachePoint($cacheTools, $this->cacheToolsTtl($cacheConfig));
         }
 
         return [
@@ -305,6 +324,20 @@ final class BedrockModel extends Model
         );
     }
 
+    private function automaticCachingEnabled(): bool
+    {
+        $cache = $this->cacheConfig();
+        if ($cache === null) {
+            return false;
+        }
+        if ($cache->strategy === "anthropic") {
+            return true;
+        }
+        $id = strtolower($this->modelId() ?? "");
+
+        return str_contains($id, "claude") || str_contains($id, "anthropic");
+    }
+
     private function cacheToolsTtl(?CacheConfig $cacheConfig): ?string
     {
         $ttl = $this->configValue("cacheToolsTtl", "cache_tools_ttl");
@@ -319,7 +352,7 @@ final class BedrockModel extends Model
     private function bedrockCachePoint(string $type, ?string $ttl = null): array
     {
         $cachePoint = ["type" => $type];
-        if ($ttl !== null) {
+        if ($ttl !== null && $ttl !== "") {
             $cachePoint["ttl"] = $ttl;
         }
 
@@ -416,7 +449,7 @@ final class BedrockModel extends Model
      * @param list<Message> $messages
      * @return list<array<string, mixed>>
      */
-    private function formatMessages(array $messages): array
+    private function formatMessages(array $messages, int $dynamicTrailingBlocks = 0): array
     {
         $formatted = [];
         foreach ($messages as $message) {
@@ -459,39 +492,83 @@ final class BedrockModel extends Model
             ];
         }
 
-        $this->injectMessageCachePoint($formatted);
+        $this->injectMessageCachePoint($formatted, $dynamicTrailingBlocks);
 
         return $formatted;
     }
 
     /** @param list<array<string, mixed>> $messages */
-    private function injectMessageCachePoint(array &$messages): void
+    private function injectMessageCachePoint(array &$messages, int $dynamicTrailingBlocks = 0): void
     {
-        $cacheConfig = $this->cacheConfig();
-        if (!$cacheConfig instanceof CacheConfig) {
+        $cache = $this->cacheConfig();
+        if ($cache === null || !$this->automaticCachingEnabled()) {
             return;
         }
-
         $lastUserIndex = null;
         foreach ($messages as $index => $message) {
             if (($message["role"] ?? null) === Role::User->value) {
                 $lastUserIndex = $index;
             }
         }
-
         if ($lastUserIndex === null) {
             return;
         }
-
+        foreach ($messages as $index => &$message) {
+            if ($index !== $lastUserIndex && is_array($message["content"] ?? null)) {
+                $message["content"] = array_values(array_filter(
+                    $message["content"],
+                    static fn(mixed $block): bool => !is_array($block) || !isset($block["cachePoint"])
+                ));
+            }
+        }
+        unset($message);
         $content = $messages[$lastUserIndex]["content"] ?? [];
         if (!is_array($content) || $content === []) {
             return;
         }
-
-        $content[] = $cacheConfig->toBedrockCachePoint(
-            $cacheConfig->ttlForMessages(),
-        );
-        $messages[$lastUserIndex]["content"] = $content;
+        $placedIndex = null;
+        $point = $cache->toBedrockCachePoint($cache->ttlForMessages());
+        $cleaned = [];
+        foreach ($content as $block) {
+            if (is_array($block) && isset($block["cachePoint"])) {
+                if ($placedIndex === null) {
+                    $placedIndex = count($cleaned);
+                    $ttl = $block["cachePoint"]["ttl"] ?? $cache->ttlForMessages();
+                    $point = $this->bedrockCachePoint((string) ($block["cachePoint"]["type"] ?? "default"), is_string($ttl) ? $ttl : null);
+                }
+            } else {
+                $cleaned[] = $block;
+            }
+        }
+        if ($placedIndex !== null) {
+            $boundary = $placedIndex;
+            while (
+                $boundary > 0 && is_array($cleaned[$boundary - 1]["document"] ?? null)
+                && ($cleaned[$boundary - 1]["document"]["format"] ?? "") !== "pdf"
+            ) {
+                --$boundary;
+            }
+        } elseif ($dynamicTrailingBlocks > 0) {
+            $boundary = max(0, count($cleaned) - $dynamicTrailingBlocks);
+        } else {
+            $boundary = count($cleaned);
+            foreach ($cleaned as $index => $block) {
+                if (is_array($block["document"] ?? null) && ($block["document"]["format"] ?? "") !== "pdf") {
+                    $boundary = $index;
+                    break;
+                }
+            }
+        }
+        while (
+            $boundary > 0 && is_array($cleaned[$boundary - 1]["document"] ?? null)
+            && ($cleaned[$boundary - 1]["document"]["format"] ?? "") !== "pdf"
+        ) {
+            --$boundary;
+        }
+        if ($boundary > 0) {
+            array_splice($cleaned, $boundary, 0, [$point]);
+        }
+        $messages[$lastUserIndex]["content"] = $cleaned;
     }
 
     private function blockText(ContentBlock $block): string

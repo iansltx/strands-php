@@ -145,6 +145,27 @@ abstract class Model
         );
     }
 
+    /**
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    protected function applyOpenAICacheConfig(array $request, ?StreamOptions $options): array
+    {
+        $cache = CacheConfig::from($this->configValue("cacheConfig", "cache_config"));
+        if ($cache === null || $this instanceof LlamaCppModel || $this instanceof WriterModel || $this instanceof LlamaApiModel) {
+            return $request;
+        }
+        $key = $cache->resolvedCacheKey($options?->sessionId);
+        if ($key !== null && $key !== "" && !array_key_exists("prompt_cache_key", $request)) {
+            $request["prompt_cache_key"] = $key;
+        }
+        if (!$this instanceof MistralModel && in_array($cache->ttl, ["in_memory", "24h"], true) && !array_key_exists("prompt_cache_retention", $request)) {
+            $request["prompt_cache_retention"] = $cache->ttl;
+        }
+
+        return $request;
+    }
+
     public function modelId(): ?string
     {
         $modelId = $this->configValue("modelId", "model_id");

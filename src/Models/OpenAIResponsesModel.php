@@ -134,7 +134,7 @@ final class OpenAIResponsesModel extends Model
             $body["service_tier"] = $serviceTier;
         }
 
-        return $this->mergeProviderRequestFields($body);
+        return $this->applyOpenAICacheConfig($this->mergeProviderRequestFields($body), $options);
     }
 
     private function formatToolChoice(?StreamOptions $options): mixed
