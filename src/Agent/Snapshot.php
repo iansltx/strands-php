@@ -20,6 +20,7 @@ final readonly class Snapshot implements \JsonSerializable
     public const FIELD_CONVERSATION_MANAGER_STATE = "conversation_manager_state";
     public const FIELD_INTERRUPT_STATE = "interrupt_state";
     public const FIELD_SYSTEM_PROMPT = "system_prompt";
+    public const FIELD_MODEL_STATE = "model_state";
 
     public const PRESET_SESSION = "session";
     public const SNAPSHOT_SCHEMA_VERSION = self::SCHEMA_VERSION;
@@ -34,6 +35,7 @@ final readonly class Snapshot implements \JsonSerializable
         self::FIELD_CONVERSATION_MANAGER_STATE,
         self::FIELD_INTERRUPT_STATE,
         self::FIELD_SYSTEM_PROMPT,
+        self::FIELD_MODEL_STATE,
     ];
 
     /** @var list<string> */
@@ -46,6 +48,7 @@ final readonly class Snapshot implements \JsonSerializable
             self::FIELD_STATE,
             self::FIELD_CONVERSATION_MANAGER_STATE,
             self::FIELD_INTERRUPT_STATE,
+            self::FIELD_MODEL_STATE,
         ],
     ];
 
@@ -64,6 +67,8 @@ final readonly class Snapshot implements \JsonSerializable
         "interruptState" => self::FIELD_INTERRUPT_STATE,
         "interrupt_state" => self::FIELD_INTERRUPT_STATE,
         "messages" => self::FIELD_MESSAGES,
+        "modelState" => self::FIELD_MODEL_STATE,
+        "model_state" => self::FIELD_MODEL_STATE,
     ];
 
     public string $createdAt;
@@ -197,6 +202,7 @@ final readonly class Snapshot implements \JsonSerializable
                 self::FIELD_SYSTEM_PROMPT => self::serializeSystemPrompt(
                     $this->systemPrompt,
                 ),
+                self::FIELD_MODEL_STATE => $this->modelState,
                 default => throw new SnapshotException(
                     sprintf("Invalid snapshot field: '%s'.", $field),
                 ),

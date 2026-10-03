@@ -57,6 +57,7 @@ final class TypesSnapshotSkillParityTest extends TestCase
                 Snapshot::FIELD_STATE,
                 Snapshot::FIELD_CONVERSATION_MANAGER_STATE,
                 Snapshot::FIELD_SYSTEM_PROMPT,
+                Snapshot::FIELD_MODEL_STATE,
             ],
             Snapshot::resolveFields(
                 preset: Snapshot::PRESET_SESSION,
@@ -83,6 +84,7 @@ final class TypesSnapshotSkillParityTest extends TestCase
                 Snapshot::FIELD_STATE,
                 Snapshot::FIELD_CONVERSATION_MANAGER_STATE,
                 Snapshot::FIELD_SYSTEM_PROMPT,
+                Snapshot::FIELD_MODEL_STATE,
             ],
             array_keys($dict["data"]),
         );
@@ -92,6 +94,7 @@ final class TypesSnapshotSkillParityTest extends TestCase
         );
         self::assertSame(["answer" => 42], $dict["data"]["state"]);
         self::assertSame("Be helpful.", $dict["data"]["system_prompt"]);
+        self::assertSame(["response_id" => "resp_1"], $dict["data"]["model_state"]);
 
         self::assertSame($dict, Snapshot::fromDict($dict)->toDict());
     }

@@ -48,6 +48,7 @@ final readonly class SessionMessage implements \JsonSerializable
     /** @param array<string, mixed> $data */
     public static function fromDict(array $data): self
     {
+        $data = SessionCodec::decode($data);
         $message = $data["message"] ?? null;
         if (!is_array($message)) {
             throw new \InvalidArgumentException(
@@ -105,13 +106,13 @@ final readonly class SessionMessage implements \JsonSerializable
     /** @return array<string, mixed> */
     public function toDict(): array
     {
-        return [
+        return SessionCodec::encode([
             "message" => $this->message->toArray(),
             "message_id" => $this->messageId,
             "redact_message" => $this->redactMessage?->toArray(),
             "created_at" => $this->createdAt,
             "updated_at" => $this->updatedAt,
-        ];
+        ]);
     }
 
     /** @return array<string, mixed> */
@@ -168,6 +169,11 @@ final readonly class SessionMessage implements \JsonSerializable
             /** @var array<string, mixed> $metadata */
             $metadata = $message["metadata"];
             $normalized["metadata"] = $metadata;
+        }
+
+        $trackingId = $message['tracking_id'] ?? ($message['id'] ?? null);
+        if (is_string($trackingId)) {
+            $normalized['tracking_id'] = $trackingId;
         }
 
         return $normalized;
