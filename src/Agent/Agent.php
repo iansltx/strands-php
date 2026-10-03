@@ -20,10 +20,12 @@ use Strands\Handlers\PrintingCallbackHandler;
 use Strands\Hooks\AfterInvocationEvent;
 use Strands\Hooks\AfterModelCallEvent;
 use Strands\Hooks\AfterToolCallEvent;
+use Strands\Hooks\AfterToolsEvent;
 use Strands\Hooks\AgentInitializedEvent;
 use Strands\Hooks\BeforeInvocationEvent;
 use Strands\Hooks\BeforeModelCallEvent;
 use Strands\Hooks\BeforeToolCallEvent;
+use Strands\Hooks\BeforeToolsEvent;
 use Strands\Hooks\HookProvider;
 use Strands\Hooks\HookRegistry;
 use Strands\Hooks\MessageAddedEvent;
@@ -1192,6 +1194,27 @@ final class Agent implements AgentBase
     ): Generator {
         unset($lastMessage);
 
+        $beforeTools = new BeforeToolsEvent($this, $assistantMessage, $invocationState);
+        $interrupts = $this->hooks->dispatch($beforeTools);
+        if ($interrupts !== []) {
+            $this->registerInterrupts($interrupts, new PendingInvocation(
+                stage: 'before_tool_call',
+                snapshot: $this->takeSnapshot(),
+                options: $options,
+                invocationState: $invocationState->all(),
+                iteration: $iteration,
+                structuredOutputRequest: $structuredOutputRequest,
+                lastMessage: $assistantMessage,
+                structuredOutput: $structuredOutput,
+                toolResults: $toolResults,
+                remainingToolUses: $toolUses,
+            ));
+            yield $this->interruptEvent();
+
+            return $this->finalizeResult($assistantMessage, StopReason::Interrupt, $invocationState, $structuredOutput);
+        }
+
+        $completedResults = $toolResults;
         $execute = function (
             ToolUseBlock $toolUse,
             int $index,
@@ -1205,6 +1228,7 @@ final class Agent implements AgentBase
             $structuredOutputRequest,
             $iteration,
             $structuredOutput,
+            &$completedResults,
         ): Generator {
             while (true) {
                 $selectedTool = $registry->get($toolUse->name);
@@ -1233,11 +1257,14 @@ final class Agent implements AgentBase
                     );
                     yield $this->interruptEvent();
 
-                    return $this->finalizeResult(
-                        $assistantMessage,
-                        StopReason::Interrupt,
-                        $invocationState,
-                        $structuredOutput,
+                    return new AgentResult(
+                        lastMessage: $assistantMessage,
+                        stopReason: StopReason::Interrupt,
+                        messages: $this->messages,
+                        invocationState: $invocationState->all(),
+                        structuredOutput: $structuredOutput,
+                        interrupts: $this->interruptState->all(),
+                        metrics: $this->eventLoopMetrics,
                     );
                 }
 
@@ -1294,11 +1321,14 @@ final class Agent implements AgentBase
                     );
                     yield $this->interruptEvent();
 
-                    return $this->finalizeResult(
-                        $assistantMessage,
-                        StopReason::Interrupt,
-                        $invocationState,
-                        $structuredOutput,
+                    return new AgentResult(
+                        lastMessage: $assistantMessage,
+                        stopReason: StopReason::Interrupt,
+                        messages: $this->messages,
+                        invocationState: $invocationState->all(),
+                        structuredOutput: $structuredOutput,
+                        interrupts: $this->interruptState->all(),
+                        metrics: $this->eventLoopMetrics,
                     );
                 }
 
@@ -1331,17 +1361,47 @@ final class Agent implements AgentBase
                     continue;
                 }
 
+                $completedResults[] = $result;
                 yield new AgentEvent('toolResult', $result->toArray());
 
                 return $result;
             }
         };
 
-        return yield from $this->toolExecutor->execute(
-            $toolUses,
-            $toolResults,
-            $execute,
-        );
+        try {
+            if ($beforeTools->cancel !== false || $this->cancelled) {
+                $cancelMessage = is_string($beforeTools->cancel)
+                    ? $beforeTools->cancel
+                    : ($this->cancelled ? 'Tool execution cancelled' : 'Tool cancelled by hook');
+                foreach ($toolUses as $toolUse) {
+                    $result = new ToolResultBlock($toolUse->toolUseId, 'error', [new TextBlock($cancelMessage)]);
+                    $completedResults[] = $result;
+                    yield new AgentEvent('toolResult', $result->toArray());
+                }
+                $results = $completedResults;
+            } else {
+                $results = yield from $this->toolExecutor->execute($toolUses, $toolResults, $execute);
+            }
+        } finally {
+            $afterTools = new AfterToolsEvent($this, new Message(Role::User, $completedResults), $invocationState);
+            $afterInterrupts = $this->hooks->dispatch($afterTools);
+            $this->assertNoUnexpectedInterrupts($afterInterrupts, 'afterTools');
+        }
+
+        if ($results instanceof AgentResult) {
+            return $this->finalizeResult($assistantMessage, StopReason::Interrupt, $invocationState, $structuredOutput);
+        }
+
+        if ($afterTools->endTurn !== false && $afterTools->endTurn !== []) {
+            yield $this->appendMessageEvent(new Message(Role::User, $results), $invocationState);
+            $endTurn = $afterTools->endTurn;
+            $finalMessage = Message::assistant($endTurn === true ? 'Turn ended early by hook after tool execution' : $endTurn);
+            yield $this->appendMessageEvent($finalMessage, $invocationState);
+
+            return $this->finalizeResult($finalMessage, StopReason::EndTurn, $invocationState, $structuredOutput);
+        }
+
+        return $results;
     }
 
     /**
