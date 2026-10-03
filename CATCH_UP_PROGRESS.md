@@ -5,7 +5,7 @@ Checkpoint created on 3 October 2026 at the user's request to stop and let anoth
 ## Resume here
 
 1. Read this file, `AGENTS.md`, and [docs/upstream-sync.md](docs/upstream-sync.md).
-2. Inspect `git status` and the commit log. The last implementation commit is `8bc33db` (OpenAI-compatible providers). The Bedrock event-stream commit is `9f24209`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
+2. Inspect `git status` and the commit log. The last implementation commit is `28dee3a` (Bedrock Mantle routing). The OpenAI-compatible provider commit is `8bc33db`. Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
 3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes or active implementation agents at this checkpoint.
 4. Use the source audits and pending-work sections below to continue. All ready agent units were committed before stopping. Preserved drafts are **unapplied and unvalidated**; inspect and adapt them before use.
 5. Continue committing tested units. Push only when the entire catch-up and final audit are complete, as originally requested. A green suite does not establish upstream feature parity.
@@ -33,7 +33,7 @@ The existing upstream clone is `/private/tmp/strands-upstream-20261003`. It is a
 - Development dependencies were restored from the existing `composer.lock`. PHPUnit is **13.1.12**, rather than the previously installed 12.5. The lockfile was not changed.
 - `composer cs`: **passed**, 504 PHP files checked.
 - `composer analyse`: **passed**, no errors.
-- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `8bc33db` the full suite passed with **454 tests / 2,458 assertions**.
+- `composer test`: **passed** at the October 3 checkpoint, **421 tests / 2,344 assertions**. After `28dee3a` the full suite passed with **462 tests / 2,488 assertions**.
 - Each of the six final implementation commits also passed its focused PHPUnit tests immediately before committing. Focused counts: snapshots/lifecycle 13/53; injection 4/11; Anthropic 9/30; file/test memory stores 5/16; flush 7/24; Bedrock memory 4/21.
 - Validation logs, if still present: `/private/tmp/strands-cs.log`, `/private/tmp/strands-analyse.log`, `/private/tmp/strands-test.log`, and `/private/tmp/strands-checkpoint-*-tests.log`. The last documentation-only commit does not change the validated PHP tree.
 
@@ -93,7 +93,7 @@ The audit gap statements describe the state when written and can be stale; recon
 1. Bedrock request/auth/guardrail conversion is landed in `f3f909b`. Guardrail image formats are the documented `png`/`jpeg` allowlist. Media bytes are base64 on the JSON wire. Bearer auth reads the constructor key, then `AWS_BEARER_TOKEN_BEDROCK`.
 2. AWS binary EventStream decoding is landed in `9f24209`. Valid frames, checksum failures, truncated frames, service exceptions, and context-overflow classification are covered. JSON and SSE bodies are unchanged.
 3. OpenAI-compatible document filenames, tool media, cache-point skipping, vLLM reasoning, SageMaker batched SSE lines, llama.cpp top-level samplers, trailing usage, and Mistral image/tool-name formatting are landed in `8bc33db`. The native Mistral HTTP client already existed.
-4. Implement Bedrock Mantle endpoint/base path routing and nested model prefixes. Review context overflow classification. Retain LlamaAPI compatibility and document its upstream deprecation.
+4. Bedrock Mantle and bedrock-runtime OpenAI routing, nested model prefixes, SigV4 bearer tokens, and the Mantle/vLLM overflow phrases are landed in `28dee3a`. `LlamaApiModel` remains and is marked deprecated. PHP resolves regions from config and environment variables, and allows an injected HTTP client.
 5. Add typed ModelRouter, fallback and classifier strategies. Proposed approach, **not yet implemented or validated**: ModelRouter extends Model; immutable candidate/attempt/context values; a per-invocation reset called by Agent keeps a selected model through a tool cycle and resets it for the next invocation. Coordinate Agent integration and utilization/token limits. Buffering failed attempt events has streaming tradeoffs that require tests and an explicit decision.
 6. Inspect citation stream aggregation. `CitationsBlock` exists, but the generic aggregator currently handles text/tool/reasoning and still lacks the new citation behavior.
 
