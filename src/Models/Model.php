@@ -206,6 +206,15 @@ abstract class Model
         return $inputTokens / ($this->contextWindowLimit() ?? ModelMetadata::DEFAULT_CONTEXT_WINDOW_LIMIT);
     }
 
+    /**
+     * @param list<Message> $messages
+     */
+    public function prepareModelCall(
+        array $messages,
+        ?StreamOptions $options = null,
+    ): void {
+    }
+
     public function isStateful(): bool
     {
         return false;

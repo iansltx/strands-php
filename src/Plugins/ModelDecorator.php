@@ -38,6 +38,19 @@ abstract class ModelDecorator extends Model
         return $this->inner->modelId();
     }
 
+    public function contextWindowLimit(): ?int
+    {
+        return $this->inner->contextWindowLimit();
+    }
+
+    /** @param list<Message> $messages */
+    public function prepareModelCall(
+        array $messages,
+        ?StreamOptions $options = null,
+    ): void {
+        $this->inner->prepareModelCall($messages, $options);
+    }
+
     public function isStateful(): bool
     {
         return $this->inner->isStateful();

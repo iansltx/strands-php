@@ -95,6 +95,8 @@ final class Agent implements AgentBase
 
     private ?StateStore $activeInvocationState = null;
 
+    private ?string $modelInvocationId = null;
+
     /** @var string|list<ContentBlock>|null */
     private string|array|null $systemPrompt;
 
@@ -777,6 +779,7 @@ final class Agent implements AgentBase
         );
         $this->invocationCleanupDispatched = false;
         $this->activeInvocationState = $invocationState;
+        $this->modelInvocationId = bin2hex(random_bytes(8));
         $beforeInvocation = new BeforeInvocationEvent(
             $this,
             $invocationState,
@@ -989,7 +992,9 @@ final class Agent implements AgentBase
                     toolChoice: $options?->toolChoice,
                     modelState: $this->modelState,
                     structuredOutput: $useNativeStructuredOutput ? $structuredOutputRequest : null,
+                    invocationId: $this->modelInvocationId,
                 );
+                $this->model->prepareModelCall($messagesForModel, $streamOptions);
                 $beforeModelCall = new BeforeModelCallEvent(
                     $this,
                     $messagesForModel,
@@ -1015,6 +1020,7 @@ final class Agent implements AgentBase
                         sessionId: $streamOptions->sessionId,
                         dynamicTrailingBlocks: $dynamicTrailingBlocks,
                         cancellationSignal: $streamOptions->cancellationSignal,
+                        invocationId: $streamOptions->invocationId,
                     );
                 }
                 if ($interrupts !== []) {

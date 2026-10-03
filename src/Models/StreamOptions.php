@@ -23,6 +23,7 @@ final readonly class StreamOptions
         public ?string $sessionId = null,
         public int $dynamicTrailingBlocks = 0,
         public ?\Strands\Agent\CancellationSignal $cancellationSignal = null,
+        public ?string $invocationId = null,
     ) {
     }
 }
