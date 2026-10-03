@@ -29,8 +29,8 @@
     "test": "phpunit",
     "test-coverage": "@php -d xdebug.mode=coverage vendor/bin/phpunit --coverage-html=coverage",
     "analyse": "@php -d xdebug.mode=off vendor/bin/phpstan analyse --memory-limit=4G --verbose",
-    "cs": "php -d xdebug.mode=off vendor/bin/phpcs --parallel=$(nproc --ignore=2) --report=full",
-    "cbf": "@php -d xdebug.mode=off vendor/bin/phpcbf --parallel=$(nproc --ignore=2) --report=full",
+    "cs": "@php -d xdebug.mode=off vendor/bin/phpcs --report=full",
+    "cbf": "@php -d xdebug.mode=off vendor/bin/phpcbf --report=full",
     "check": [
       "@cs",
       "@analyse",
