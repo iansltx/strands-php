@@ -16,6 +16,7 @@ use Strands\Telemetry\Telemetry;
 use Strands\Telemetry\TelemetryConfig;
 use Strands\Telemetry\TelemetryModel;
 use Strands\Tests\Fixtures\Events;
+use Strands\Tests\Fixtures\FlakyStreamingModel;
 use Strands\Tests\Fixtures\ScriptedModel;
 use Strands\Tools\FunctionTool;
 
@@ -48,6 +49,25 @@ final class UpstreamToolingTelemetryTest extends TestCase
         self::assertSame('success', $toolSpans[0]->attributes['gen_ai.tool.call.status']);
         self::assertSame('[REDACTED]', $agentSpans[0]->attributes['gen_ai.system_instructions']);
         self::assertStringContainsString('done', (string) $agentSpans[0]->attributes['gen_ai.output.messages']);
+    }
+
+    public function testFailedInvocationEndsAgentSpanAndRecordsException(): void
+    {
+        $tracer = new InMemoryTracer();
+        $telemetry = new Telemetry(new TelemetryConfig(), $tracer, new InMemoryMeter());
+        $agent = new Agent(new AgentConfig(
+            new FlakyStreamingModel(1),
+            plugins: [$telemetry->plugin()],
+            retryStrategy: null
+        ));
+        try {
+            $agent->invoke('hello');
+            self::fail('Expected model failure.');
+        } catch (\RuntimeException) {
+            $agents = array_values(array_filter($tracer->spans(), static fn($span): bool => $span->name === 'invoke_agent'));
+            self::assertCount(1, $agents);
+            self::assertCount(1, $agents[0]->exceptions);
+        }
     }
 
     public function testCacheUsageDualEmitsStableAndLegacyNames(): void

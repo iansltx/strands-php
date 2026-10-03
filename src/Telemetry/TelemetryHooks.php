@@ -47,6 +47,9 @@ final class TelemetryHooks implements HookProvider
                 TelemetryUsage::record($span, $event->result->metrics->accumulatedUsage);
             }
             foreach ($this->spans as $active) {
+                if ($event->error !== null) {
+                    $active->recordException($event->error);
+                }
                 $active->end();
             }
             $this->spans = [];
