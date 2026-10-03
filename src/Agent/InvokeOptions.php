@@ -21,6 +21,7 @@ final readonly class InvokeOptions
         public array $invocationState = [],
         public ?string $structuredOutputPrompt = null,
         public bool $useNativeStructuredOutput = true,
+        public ?Limits $limits = null,
     ) {
     }
 }

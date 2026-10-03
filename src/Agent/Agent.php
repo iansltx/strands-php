@@ -842,6 +842,12 @@ final class Agent implements AgentBase
         $stopReason = StopReason::EndTurn;
 
         for ($iteration = $startIteration; $iteration <= $this->config->maxIterations; $iteration++) {
+            $limitReason = $options?->limits?->reached($this->eventLoopMetrics->latestAgentInvocation());
+            if ($limitReason !== null) {
+                $stopReason = $limitReason;
+                break;
+            }
+
             if ($this->cancelled) {
                 $stopReason = StopReason::Cancelled;
                 break;

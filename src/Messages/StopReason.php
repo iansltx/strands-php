@@ -12,6 +12,9 @@ enum StopReason: string
     case Error = 'error';
     case GuardrailIntervened = 'guardrailIntervened';
     case Interrupt = 'interrupt';
+    case LimitTurns = 'limit_turns';
+    case LimitTotalTokens = 'limit_total_tokens';
+    case LimitOutputTokens = 'limit_output_tokens';
     case MaxTokens = 'maxTokens';
     case StopSequence = 'stopSequence';
     case ToolUse = 'toolUse';
@@ -28,6 +31,9 @@ enum StopReason: string
             'stop_sequence', 'stop-sequence', 'stopSequence' => self::StopSequence,
             'model_context_window_exceeded', 'model-context-window-exceeded', 'modelContextWindowExceeded' => self::ModelContextWindowExceeded,
             'cancelled' => self::Cancelled,
+            'limit_turns', 'limitTurns' => self::LimitTurns,
+            'limit_total_tokens', 'limitTotalTokens' => self::LimitTotalTokens,
+            'limit_output_tokens', 'limitOutputTokens' => self::LimitOutputTokens,
             default => self::EndTurn,
         };
     }
