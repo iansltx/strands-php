@@ -106,7 +106,10 @@ final class UpstreamResumeCancellationTest extends TestCase
                 ),
             ],
             hooks: [
-                BeforeToolCallEvent::class => static function (BeforeToolCallEvent $event): void {
+                BeforeToolCallEvent::class => static function (object $event): void {
+                    if (!$event instanceof BeforeToolCallEvent) {
+                        return;
+                    }
                     $interrupts = $event->agent->interrupts();
                     if ($interrupts === [] || $interrupts[0]->response === null) {
                         throw new InterruptException(new Interrupt('approval-1', 'approval', [

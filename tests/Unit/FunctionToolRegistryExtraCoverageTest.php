@@ -50,7 +50,9 @@ final class FunctionToolRegistryExtraCoverageTest extends TestCase
         self::assertSame("invokable", $this->runTool($invokableTool, []));
 
         $annotationOnly = new class {
-            /** @return string */
+            /** @return string
+             * @param list<mixed> $items
+             */
             public function annotationOnly(
                 bool $flag,
                 array $items,
@@ -131,9 +133,12 @@ final class FunctionToolRegistryExtraCoverageTest extends TestCase
             }
         };
         $loaderProvider = new class {
+            /** @var list<mixed> */
             public array $added = [];
+            /** @var list<mixed> */
             public array $removed = [];
 
+            /** @return list<Tool> */
             public function loadTools(): iterable
             {
                 return [
