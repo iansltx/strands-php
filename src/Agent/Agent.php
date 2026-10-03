@@ -110,6 +110,14 @@ final class Agent implements AgentBase
     /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>}|null */
     private string|ContentBlock|array|null $resumeInput = null;
 
+    /** @var list<ContinuationInput> */
+    private array $deferredContinuations = [];
+
+    /** @var list<Message>|null */
+    private ?array $pendingContinuationMessages = null;
+
+    private ?\Strands\Hooks\AfterInvocationEvent $pendingContinuationEvent = null;
+
     public readonly StateStore $appState;
 
     public readonly StateStore $modelState;
@@ -385,22 +393,31 @@ final class Agent implements AgentBase
             $this->eventLoopMetrics->resetUsageMetrics();
             $currentInput = $input;
 
+            $continuationMessages = null;
             while (true) {
-                $this->resumeInput = null;
+                $prompt = $continuationMessages !== null ? '' : $currentInput;
                 $invocation = $this->runFreshInvocation(
-                    $currentInput,
+                    $prompt,
                     $options,
+                    continuationMessages: $continuationMessages,
                 );
                 foreach ($invocation as $event) {
                     yield $this->emit($event);
                 }
 
                 $result = $invocation->getReturn();
+                if ($this->pendingContinuationMessages !== null) {
+                    $continuationMessages = $this->pendingContinuationMessages;
+                    $this->pendingContinuationMessages = null;
+                    continue;
+                }
                 if ($this->resumeInput === null) {
                     return $result;
                 }
 
                 $currentInput = $this->resumeInput;
+                $this->resumeInput = null;
+                $continuationMessages = null;
             }
         } catch (\Throwable $exception) {
             $error = $exception;
@@ -417,6 +434,12 @@ final class Agent implements AgentBase
                     );
                     $interrupts = $this->hooks->dispatch($event);
                     $this->assertNoUnexpectedInterrupts($interrupts, 'afterInvocation');
+                    Continuation::abandon(
+                        $event,
+                        new \RuntimeException(
+                            'Agent stream closed before continuation input was incorporated into agent history',
+                        ),
+                    );
                 }
             } finally {
                 $this->cancelled = $this->isCancelled();
@@ -497,12 +520,15 @@ final class Agent implements AgentBase
             }
 
             $result = $invocation->getReturn();
-            while ($this->resumeInput !== null) {
-                $currentInput = $this->resumeInput;
+            while ($this->pendingContinuationMessages !== null || $this->resumeInput !== null) {
+                $continuationMessages = $this->pendingContinuationMessages;
+                $this->pendingContinuationMessages = null;
+                $currentInput = $this->resumeInput ?? '';
                 $this->resumeInput = null;
                 $freshInvocation = $this->runFreshInvocation(
-                    $currentInput,
+                    $continuationMessages !== null ? '' : $currentInput,
                     null,
+                    continuationMessages: $continuationMessages,
                 );
                 foreach ($freshInvocation as $event) {
                     yield $this->emit($event);
@@ -526,6 +552,12 @@ final class Agent implements AgentBase
                     );
                     $interrupts = $this->hooks->dispatch($event);
                     $this->assertNoUnexpectedInterrupts($interrupts, 'afterInvocation');
+                    Continuation::abandon(
+                        $event,
+                        new \RuntimeException(
+                            'Agent stream closed before continuation input was incorporated into agent history',
+                        ),
+                    );
                 }
             } finally {
                 $this->cancelled = $this->isCancelled();
@@ -815,6 +847,7 @@ final class Agent implements AgentBase
 
     /**
      * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>} $input
+     * @param list<Message>|null $continuationMessages
      * @return Generator<int, object, mixed, AgentResult>
      * @phpstan-impure
      */
@@ -822,6 +855,7 @@ final class Agent implements AgentBase
         string|ContentBlock|array $input,
         ?InvokeOptions $options,
         ?StateStore $invocationState = null,
+        ?array $continuationMessages = null,
     ): Generator {
         $invocationState ??= new StateStore(
             $options !== null ? $options->invocationState : [],
@@ -838,6 +872,7 @@ final class Agent implements AgentBase
         );
         $interrupts = $this->hooks->dispatch($beforeInvocation);
         if ($interrupts !== []) {
+            $this->abandonPendingContinuation();
             $this->registerInterrupts(
                 $interrupts,
                 new PendingInvocation(
@@ -858,6 +893,7 @@ final class Agent implements AgentBase
         }
 
         if ($beforeInvocation->cancel !== false) {
+            $this->abandonPendingContinuation();
             $cancelText = is_string($beforeInvocation->cancel)
                 ? $beforeInvocation->cancel
                 : 'invocation denied by hook';
@@ -868,6 +904,29 @@ final class Agent implements AgentBase
                 $cancelMessage,
                 StopReason::EndTurn,
                 $invocationState,
+            );
+        }
+
+        if ($continuationMessages !== null) {
+            foreach (
+                $this->appendContinuationMessages(
+                    $continuationMessages,
+                    $invocationState,
+                    $this->pendingContinuationEvent,
+                ) as $continuationEvent
+            ) {
+                yield $continuationEvent;
+            }
+            $this->pendingContinuationEvent = null;
+            $lastMessage = $this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage();
+
+            return yield from $this->continueModelLoop(
+                startIteration: 1,
+                options: $options,
+                structuredOutputRequest: $this->resolveStructuredOutputRequest($options),
+                invocationState: $invocationState,
+                lastMessage: $lastMessage,
+                structuredOutput: null,
             );
         }
 
@@ -1098,7 +1157,44 @@ final class Agent implements AgentBase
                         $streamOptions,
                     ),
                 );
-                $interrupts = $this->hooks->dispatch($beforeModelCall);
+                try {
+                    $interrupts = $this->hooks->dispatch($beforeModelCall);
+                    $modelContinuation = $this->prepareModelContinuation($beforeModelCall);
+                } catch (\Throwable $error) {
+                    Continuation::abandon($beforeModelCall, $error);
+                    throw $error;
+                }
+                if ($modelContinuation === null) {
+                    Continuation::abandon(
+                        $beforeModelCall,
+                        new \RuntimeException(
+                            'Agent stream closed before continuation input was incorporated into agent history',
+                        ),
+                    );
+                } elseif ($interrupts !== [] || $beforeModelCall->cancel !== false) {
+                    Continuation::abandon(
+                        $beforeModelCall,
+                        new \RuntimeException('Continuation abandoned by BeforeModelCallEvent'),
+                    );
+                } else {
+                    foreach (
+                        $this->appendContinuationMessages(
+                            $modelContinuation,
+                            $invocationState,
+                            $beforeModelCall,
+                        ) as $continuationEvent
+                    ) {
+                        yield $continuationEvent;
+                    }
+                    $messagesForModel = $this->messagesForModel();
+                    $beforeModelCall->messages = $messagesForModel;
+                    $beforeModelCall->projectedInputTokens = $this->projectedInputTokens(
+                        $messagesForModel,
+                        $streamOptions,
+                    );
+                    $this->model->prepareModelCall($messagesForModel, $streamOptions);
+                    $lastMessage = $messagesForModel[count($messagesForModel) - 1] ?? $lastMessage;
+                }
                 $dynamicTrailingBlocks = max(
                     $beforeModelCall->dynamicTrailingBlocks,
                     $this->dynamicTrailingBlockCount($messagesForModel, $beforeModelCall->messages),
@@ -1795,6 +1891,110 @@ final class Agent implements AgentBase
         return new Checkpoint(CheckpointPosition::AfterTools, $cycleIndex);
     }
 
+    private function abandonPendingContinuation(): void
+    {
+        Continuation::abandon(
+            $this->pendingContinuationEvent,
+            new \RuntimeException('Continuation was not incorporated into agent history'),
+        );
+        $this->pendingContinuationEvent = null;
+        $this->pendingContinuationMessages = null;
+    }
+
+    /** @return list<Message>|null */
+    private function prepareModelContinuation(BeforeModelCallEvent $event): ?array
+    {
+        $deferred = [];
+        try {
+            return Continuation::prepare($event, $deferred, null);
+        } catch (\Throwable $error) {
+            Continuation::abandon($event, $error);
+            throw $error;
+        }
+    }
+
+    private function settleContinuation(AfterInvocationEvent $event, StopReason $stopReason): void
+    {
+        if (
+            $stopReason !== StopReason::EndTurn
+            && $stopReason !== StopReason::StopSequence
+            && $stopReason !== StopReason::Interrupt
+        ) {
+            Continuation::abandon(
+                $event,
+                new \RuntimeException('Continuation abandoned after ' . $stopReason->value),
+            );
+        }
+
+        try {
+            $messages = Continuation::prepare($event, $this->deferredContinuations, $stopReason) ?? [];
+            if ($event->resume !== null && !$this->interruptState->isActivated()) {
+                $messages = [...$messages, ...Continuation::normalize($event->resume)];
+            }
+            if ($messages !== []) {
+                $this->pendingContinuationMessages = $messages;
+                $this->pendingContinuationEvent = $event;
+
+                return;
+            }
+            if ($event->resume !== null) {
+                $this->resumeInput = $event->resume;
+            }
+        } catch (\Throwable $error) {
+            Continuation::abandon($event, $error);
+            $this->pendingContinuationEvent = null;
+            $this->pendingContinuationMessages = null;
+            throw $error;
+        }
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return list<AgentEvent>
+     */
+    private function appendContinuationMessages(
+        array $messages,
+        ?StateStore $invocationState,
+        ?\Strands\Hooks\ContinuationHost $event,
+    ): array {
+        $added = [];
+        foreach ($messages as $message) {
+            $last = $this->messages[count($this->messages) - 1] ?? null;
+            if (!$last instanceof Message || $last->role !== $message->role) {
+                $stored = $this->withMessageId($message);
+                $this->messages[] = $stored;
+                $added[] = $stored;
+                continue;
+            }
+
+            $merged = $this->withMessageId(new Message(
+                $last->role,
+                [...$last->content, ...$message->content],
+                $last->metadata,
+                $last->trackingId,
+            ));
+            $this->messages[count($this->messages) - 1] = $merged;
+            if ($added !== [] && $added[array_key_last($added)] === $last) {
+                $added[array_key_last($added)] = $merged;
+            } else {
+                $added[] = $merged;
+            }
+        }
+
+        Continuation::markAppended($event);
+        $events = [];
+        foreach ($added as $message) {
+            $this->autoSyncSession();
+            $messageAddedInterrupts = $this->hooks->dispatch(
+                new MessageAddedEvent($this, $message, $invocationState),
+            );
+            $this->assertNoUnexpectedInterrupts($messageAddedInterrupts, 'messageAdded');
+            $events[] = new AgentEvent('messageAdded', $message->toArray());
+        }
+
+        return $events;
+    }
+
     private function finalizeResult(
         Message $lastMessage,
         StopReason $stopReason,
@@ -1835,9 +2035,7 @@ final class Agent implements AgentBase
             $afterInvocationInterrupts,
             'afterInvocation',
         );
-        if ($afterInvocation->resume !== null) {
-            $this->resumeInput = $afterInvocation->resume;
-        }
+        $this->settleContinuation($afterInvocation, $stopReason);
 
         if ($stopReason !== StopReason::Interrupt) {
             $this->interruptState->clear();

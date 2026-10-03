@@ -9,8 +9,10 @@ use Strands\Agent\StateStore;
 use Strands\Messages\Message;
 use Strands\Models\Model;
 
-final class BeforeModelCallEvent extends HookEvent
+final class BeforeModelCallEvent extends HookEvent implements ContinuationHost
 {
+    use AcceptsContinuation;
+
     /** @param list<Message> $messages */
     public function __construct(
         public Agent $agent,

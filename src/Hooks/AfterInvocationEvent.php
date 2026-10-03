@@ -10,8 +10,10 @@ use Strands\Agent\StateStore;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
 
-final class AfterInvocationEvent extends HookEvent
+final class AfterInvocationEvent extends HookEvent implements ContinuationHost
 {
+    use AcceptsContinuation;
+
     /** @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|null $resume */
     public function __construct(
         public Agent $agent,
