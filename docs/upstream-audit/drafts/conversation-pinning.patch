@@ -1,0 +1,181 @@
+--- src/Conversation/SlidingWindowConversationManager.php
++++ src/Conversation/SlidingWindowConversationManager.php
+@@ -12,6 +12,8 @@
+     private int $removedMessageCount = 0;
+ 
+     private ?float $compressionThreshold;
++
++    private bool $pinFirstApplied = false;
+ 
+     /**
+      * @param array<string, mixed>|bool|null $proactiveCompression
+@@ -22,6 +24,7 @@
+         array|bool|null $proactiveCompression = null,
+         private ?Model $tokenCountingModel = null,
+         private ?int $contextWindowLimit = null,
++        private int $pinFirst = 0,
+     ) {
+         if ($windowSize < 1) {
+             throw new \InvalidArgumentException(
+@@ -41,6 +44,9 @@
+     public function prepareMessages(array $messages): array
+     {
+         $prepared = array_values($messages);
++        if (!$this->pinFirstApplied) {
++            $prepared = MessagePinning::applyPinFirst($prepared, $this->pinFirst);
++        }
+         if (
+             ConversationMessageUtils::shouldProactivelyCompress(
+                 $prepared,
+@@ -76,6 +82,10 @@
+         ?\Throwable $overflow = null,
+     ): array {
+         $messages = array_values($messages);
++        if (!$this->pinFirstApplied) {
++            $messages = MessagePinning::applyPinFirst($messages, $this->pinFirst);
++            $this->pinFirstApplied = true;
++        }
+ 
+         if ($overflow !== null && $this->shouldTruncateResults) {
+             $truncated = ConversationMessageUtils::truncateOldestToolResult(
+@@ -127,6 +137,10 @@
+     {
+         return [
+             "__name__" => self::class,
++            "pinFirst" => $this->pinFirst,
++            "pin_first" => $this->pinFirst,
++            "pinFirstApplied" => $this->pinFirstApplied,
++            "pin_first_applied" => $this->pinFirstApplied,
+             "windowSize" => $this->windowSize,
+             "window_size" => $this->windowSize,
+             "shouldTruncateResults" => $this->shouldTruncateResults,
+@@ -143,6 +157,14 @@
+     /** @param array<string, mixed> $state */
+     public function importState(array $state): void
+     {
++        $pinFirst = $state['pinFirst'] ?? $state['pin_first'] ?? null;
++        if (is_int($pinFirst)) {
++            $this->pinFirst = max(0, $pinFirst);
++        }
++        $applied = $state['pinFirstApplied'] ?? $state['pin_first_applied'] ?? null;
++        if (is_bool($applied)) {
++            $this->pinFirstApplied = $applied;
++        }
+         $windowSizeValue =
+             $state["windowSize"] ?? ($state["window_size"] ?? null);
+         if (is_numeric($windowSizeValue)) {
+--- src/Conversation/SummarizingConversationManager.php
++++ src/Conversation/SummarizingConversationManager.php
+@@ -39,6 +39,8 @@
+ 
+     private ?float $compressionThreshold;
+ 
++    private bool $pinFirstApplied = false;
++
+     /**
+      * @param array<string, mixed>|bool|null $proactiveCompression
+      */
+@@ -49,6 +51,7 @@
+         array|bool|null $proactiveCompression = null,
+         private ?Model $tokenCountingModel = null,
+         private ?int $contextWindowLimit = null,
++        private int $pinFirst = 0,
+     ) {
+         if ($windowSize < 1) {
+             throw new \InvalidArgumentException(
+@@ -77,6 +80,10 @@
+                 $this->compressionThreshold,
+             );
+ 
++        if (!$this->pinFirstApplied && $shouldSummarize) {
++            $messages = MessagePinning::applyPinFirst($messages, $this->pinFirst);
++        }
++
+         if (!$shouldSummarize) {
+             return $this->withSummaryMessage($messages);
+         }
+@@ -100,6 +107,10 @@
+         ?\Throwable $overflow = null,
+     ): array {
+         try {
++            if (!$this->pinFirstApplied) {
++                $messages = MessagePinning::applyPinFirst(array_values($messages), $this->pinFirst);
++                $this->pinFirstApplied = true;
++            }
+             return $this->summarizeOldest(
+                 array_values($messages),
+                 recordRemoval: true,
+@@ -144,6 +155,10 @@
+ 
+         return [
+             "__name__" => self::class,
++            "pinFirst" => $this->pinFirst,
++            "pin_first" => $this->pinFirst,
++            "pinFirstApplied" => $this->pinFirstApplied,
++            "pin_first_applied" => $this->pinFirstApplied,
+             "windowSize" => $this->windowSize,
+             "window_size" => $this->windowSize,
+             "summary" => $this->summary,
+@@ -161,6 +176,14 @@
+     /** @param array<string, mixed> $state */
+     public function importState(array $state): void
+     {
++        $pinFirst = $state['pinFirst'] ?? $state['pin_first'] ?? null;
++        if (is_int($pinFirst)) {
++            $this->pinFirst = max(0, $pinFirst);
++        }
++        $applied = $state['pinFirstApplied'] ?? $state['pin_first_applied'] ?? null;
++        if (is_bool($applied)) {
++            $this->pinFirstApplied = $applied;
++        }
+         $windowSizeValue =
+             $state["windowSize"] ?? ($state["window_size"] ?? null);
+         if (is_numeric($windowSizeValue)) {
+@@ -239,9 +262,18 @@
+             );
+         }
+ 
+-        $messagesToSummarize = array_values(
+-            array_slice($messages, 0, $splitPoint),
+-        );
++        $protected = [];
++        $messagesToSummarize = [];
++        for ($index = 0; $index < $splitPoint; $index++) {
++            if (MessagePinning::isPinned($messages, $index)) {
++                $protected[] = $messages[$index];
++            } else {
++                $messagesToSummarize[] = $messages[$index];
++            }
++        }
++        if ($messagesToSummarize === []) {
++            throw new \RuntimeException('Cannot summarize: all messages in the summarize range are pinned.');
++        }
+         $remainingMessages = array_values(array_slice($messages, $splitPoint));
+ 
+         $this->summaryMessage = $this->generateSummary($messagesToSummarize);
+@@ -252,7 +284,7 @@
+         }
+ 
+         return array_values(
+-            array_merge([$this->summaryMessage], $remainingMessages),
++            array_merge($protected, [$this->summaryMessage], $remainingMessages),
+         );
+     }
+ 
+@@ -356,12 +388,10 @@
+             return $messages;
+         }
+ 
+-        $firstMessage = $messages[0] ?? null;
+-        if (
+-            $firstMessage instanceof Message &&
+-            $firstMessage->toArray() === $this->summaryMessage->toArray()
+-        ) {
+-            return $messages;
++        foreach ($messages as $message) {
++            if ($message->toArray() === $this->summaryMessage->toArray()) {
++                return $messages;
++            }
+         }
+ 
+         return array_values(array_merge([$this->summaryMessage], $messages));

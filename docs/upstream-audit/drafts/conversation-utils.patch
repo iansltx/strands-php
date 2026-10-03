@@ -1,0 +1,162 @@
+--- src/Conversation/ConversationMessageUtils.php
++++ src/Conversation/ConversationMessageUtils.php
+@@ -6,6 +6,8 @@
+ 
+ use Strands\Messages\ContentBlock;
+ use Strands\Messages\ImageBlock;
++use Strands\Messages\DocumentBlock;
++use Strands\Messages\VideoBlock;
+ use Strands\Messages\JsonBlock;
+ use Strands\Messages\Message;
+ use Strands\Messages\TextBlock;
+@@ -19,8 +21,6 @@
+     public const DEFAULT_COMPRESSION_THRESHOLD = 0.7;
+     public const DEFAULT_CONTEXT_WINDOW_LIMIT = 200_000;
+     public const DEFAULT_TOOL_RESULT_PRESERVE_CHARS = 200;
+-
+-    private const TRUNCATION_MARKER = "... [truncated:";
+ 
+     private function __construct()
+     {
+@@ -135,7 +135,14 @@
+             return null;
+         }
+ 
+-        return array_values(array_slice($messages, $validTrimIndex));
++        $retained = [];
++        foreach ($messages as $index => $message) {
++            if ($index >= $validTrimIndex || MessagePinning::isPinned($messages, $index)) {
++                $retained[] = $message;
++            }
++        }
++
++        return $retained;
+     }
+ 
+     /**
+@@ -231,7 +238,7 @@
+         int $preserveChars = self::DEFAULT_TOOL_RESULT_PRESERVE_CHARS,
+     ): ?array {
+         foreach ($messages as $messageIndex => $message) {
+-            if (!self::hasToolResult($message)) {
++            if (!self::hasToolResult($message) || MessagePinning::isPinned($messages, $messageIndex)) {
+                 continue;
+             }
+ 
+@@ -345,31 +352,57 @@
+         if ($block instanceof ImageBlock) {
+             return new TextBlock(self::imagePlaceholder($block));
+         }
+-
+-        if (!$block instanceof TextBlock) {
+-            return $block;
+-        }
+-
+-        $text = $block->text;
+-        if (
+-            str_contains($text, self::TRUNCATION_MARKER) ||
+-            strlen($text) <= 2 * $preserveChars
+-        ) {
+-            return $block;
+-        }
+-
+-        $prefix = substr($text, 0, $preserveChars);
+-        $suffix = substr($text, -$preserveChars);
+-        $removed = strlen($text) - 2 * $preserveChars;
+-
+-        return new TextBlock(
+-            sprintf(
+-                "%s...\n\n... [truncated: %d chars removed] ...\n\n...%s",
+-                $prefix,
+-                $removed,
+-                $suffix,
+-            ),
++        if ($block instanceof VideoBlock) {
++            $source = isset($block->source['bytes']) ? 'bytes, ' . strlen($block->source['bytes']) . ' bytes' : 's3';
++
++            return new TextBlock(sprintf('[video: %s, source: %s]', $block->format, $source));
++        }
++        if ($block instanceof JsonBlock) {
++            $length = strlen(Json::encode($block->json));
++
++            return $length > 2 * $preserveChars + 50 ? new TextBlock(sprintf('[json: %d chars]', $length)) : $block;
++        }
++        if ($block instanceof DocumentBlock) {
++            $source = $block->source;
++            if (isset($source['text'])) {
++                $source['text'] = self::truncateText($source['text'], $preserveChars);
++            } elseif (isset($source['content'])) {
++                foreach ($source['content'] as $index => $content) {
++                    $source['content'][$index]['text'] = self::truncateText($content['text'], $preserveChars);
++                }
++            } else {
++                $kind = isset($source['bytes']) ? 'bytes, ' . strlen($source['bytes']) . ' bytes' : 's3';
++
++                return new TextBlock(sprintf('[document: %s, %s, source: %s]', $block->name, $block->format, $kind));
++            }
++            if ($source === $block->source) {
++                return $block;
++            }
++
++            return new DocumentBlock($block->name, $block->format, $source, $block->citations, $block->context);
++        }
++        if ($block instanceof TextBlock) {
++            $text = self::truncateText($block->text, $preserveChars);
++
++            return $text !== $block->text ? new TextBlock($text) : $block;
++        }
++
++        return $block;
++    }
++
++    private static function truncateText(string $text, int $preserveChars): string
++    {
++        if (strlen($text) <= 2 * $preserveChars + 50) {
++            return $text;
++        }
++        $replacement = sprintf(
++            "%s...\n\n... [truncated: %d chars removed] ...\n\n...%s",
++            substr($text, 0, $preserveChars),
++            strlen($text) - 2 * $preserveChars,
++            $preserveChars > 0 ? substr($text, -$preserveChars) : '',
+         );
++
++        return strlen($replacement) < strlen($text) ? $replacement : $text;
+     }
+ 
+     private static function imagePlaceholder(ImageBlock $block): string
+@@ -377,7 +410,10 @@
+         $bytes = $block->source["bytes"] ?? "";
+         $byteCount = is_string($bytes) ? strlen($bytes) : 0;
+ 
+-        return sprintf("[image: %s, %d bytes]", $block->format, $byteCount);
++        $kind = isset($block->source['bytes']) ? 'bytes, ' . $byteCount . ' bytes'
++            : (isset($block->source['url']) ? 'url' : 's3');
++
++        return sprintf('[image: %s, source: %s]', $block->format, $kind);
+     }
+ 
+     /**
+@@ -422,19 +458,9 @@
+             return $contextWindowLimit;
+         }
+ 
+-        $config = $model?->getConfig() ?? [];
+-        foreach (
+-            [
+-                "contextWindowLimit",
+-                "context_window_limit",
+-                "maxContextTokens",
+-                "max_context_tokens",
+-            ] as $key
+-        ) {
+-            $value = $config[$key] ?? null;
+-            if (is_numeric($value) && (int) $value > 0) {
+-                return (int) $value;
+-            }
++        $modelLimit = $model?->contextWindowLimit();
++        if ($modelLimit !== null && $modelLimit > 0) {
++            return $modelLimit;
+         }
+ 
+         return self::DEFAULT_CONTEXT_WINDOW_LIMIT;

@@ -1,0 +1,142 @@
+from pathlib import Path
+p=Path('src/Models/BedrockModel.php');s=p.read_text().replace('use Strands\\Messages\\ContentBlock;','use Strands\\Messages\\AudioBlock;\nuse Strands\\Messages\\ContentBlock;\nuse Strands\\Messages\\JsonBlock;\nuse Strands\\Messages\\ReasoningBlock;').replace('    private ?string $sessionToken;', '    private ?string $sessionToken;\n    private ?string $apiKey;')
+s=s.replace('        array $additionalConfig = [],\n', '        array $additionalConfig = [],\n        ?string $apiKey = null,\n',1)
+s=s.replace('''        $this->accessKeyId =''','''        if (preg_match('/\\A[a-z]{2}(?:-[a-z]+)+-[0-9]+\\z/', $this->region) !== 1) {
+            throw new ConfigurationException("Invalid AWS region: " . $this->region);
+        }
+        $apiKey ??= getenv("AWS_BEARER_TOKEN_BEDROCK") !== false ? (string) getenv("AWS_BEARER_TOKEN_BEDROCK") : null;
+        $this->apiKey = $apiKey === "" ? null : $apiKey;
+        $this->accessKeyId =''',1)
+s=s.replace('if ($this->accessKeyId === "" || $this->secretAccessKey === "") {','if ($this->apiKey === null && ($this->accessKeyId === "" || $this->secretAccessKey === "")) {')
+s=s.replace('$this->bedrockRequest(', '$this->formatRequest(').replace('private function bedrockRequest(', 'public function formatRequest(').replace('''        ?StreamOptions $options,
+    ): array {
+        $options ??= new StreamOptions();''','''        ?StreamOptions $options = null,
+    ): array {
+        $options ??= new StreamOptions();''',1)
+s=s.replace('''        $host = "bedrock-runtime." . $this->region . ".amazonaws.com";''','''        $host = "bedrock-runtime." . $this->region . ".amazonaws.com";
+        if ($this->apiKey !== null) {
+            return ["content-type" => "application/json", "host" => $host, "authorization" => "Bearer " . $this->apiKey];
+        }''')
+a=s.index('            foreach ($message->content as $block) {',s.index('private function formatMessages'));b=s.index('            $formatted[] = [',a)
+s=s[:a]+'''            foreach ($message->content as $block) {
+                $formattedBlock = $this->formatBedrockBlock($block);
+                if ($formattedBlock !== null) {
+                    $content[] = $formattedBlock;
+                }
+            }
+            if ($content === []) {
+                continue;
+            }
+''' +s[b:]
+a=s.index('        $this->injectMessageCachePoint($formatted, $dynamicTrailingBlocks);')
+s=s[:a]+'''        $guardrail = $this->guardrailConfig();
+        if ($guardrail?->latestMessageOnly === true) {
+            $lastUser = null;
+            foreach ($formatted as $index => $message) {
+                if ($message["role"] === "user") {
+                    foreach ($message["content"] as $block) {
+                        if (isset($block["text"]) || isset($block["image"])) {
+                            $lastUser = $index;
+                        }
+                    }
+                }
+            }
+            if ($lastUser !== null) {
+                foreach ($formatted[$lastUser]["content"] as &$block) {
+                    if (isset($block["text"])) {
+                        $block = ["guardContent" => ["text" => ["text" => $block["text"]]]];
+                    } elseif (isset($block["image"]) && in_array($block["image"]["format"] ?? null, ["png", "jpeg"], true)) {
+                        $block = ["guardContent" => ["image" => $block["image"]]];
+                    }
+                }
+                unset($block);
+            }
+        }
+''' +s[a:]
+a=s.index('    /** @param list<array<string, mixed>> $messages */\n    private function injectMessageCachePoint')
+s=s[:a]+'''    /** @return array<string, mixed>|null */
+    private function formatBedrockBlock(ContentBlock $block, bool $toolResult = false): ?array
+    {
+        if ($block instanceof TextBlock) {
+            return ["text" => $block->text];
+        }
+        if ($block instanceof JsonBlock) {
+            return $toolResult && !str_contains($this->modelId() ?? "", "amazon.nova")
+                ? ["json" => $block->json] : ["text" => Json::encode($block->json)];
+        }
+        if ($block instanceof ToolUseBlock) {
+            $input = is_array($block->input) && !array_is_list($block->input) ? $block->input : new \\stdClass();
+
+            return ["toolUse" => ["toolUseId" => $block->toolUseId, "name" => $block->name, "input" => $input]];
+        }
+        if ($block instanceof ToolResultBlock) {
+            $content = [];
+            foreach ($block->content as $item) {
+                $part = $this->formatBedrockBlock($item, true);
+                if ($part !== null) {
+                    $content[] = $part;
+                }
+            }
+            $result = ["toolUseId" => $block->toolUseId, "content" => $content === [] ? [["text" => ""]] : $content];
+            $includeStatus = $this->configValue("includeToolResultStatus", "include_tool_result_status", "auto");
+            if ($includeStatus === true || ($includeStatus === "auto" && str_contains($this->modelId() ?? "", "anthropic.claude"))) {
+                $result["status"] = $block->status;
+            }
+
+            return ["toolResult" => $result];
+        }
+        if ($block instanceof ReasoningBlock && str_contains(strtolower($this->modelId() ?? ""), "deepseek")) {
+            return null;
+        }
+        $serialized = $block->toArray();
+        foreach (["audio", "image", "video", "document"] as $kind) {
+            if (is_array($serialized[$kind] ?? null)) {
+                $source = $serialized[$kind]["source"] ?? [];
+                if (!is_array($source)) {
+                    return null;
+                }
+                if (isset($source["location"])) {
+                    $location = $source["location"];
+                    if (!is_array($location) || !is_string($location["uri"] ?? null) || !str_starts_with($location["uri"], "s3://")) {
+                        return null;
+                    }
+                    $serialized[$kind]["source"] = ["s3Location" => Json::omitNull(["uri" => $location["uri"], "bucketOwner" => $location["bucketOwner"] ?? null])];
+                } elseif (is_string($source["bytes"] ?? null)) {
+                    $serialized[$kind]["source"] = ["bytes" => base64_encode($source["bytes"])];
+                } elseif ($kind !== "document") {
+                    return null;
+                }
+                if ($kind === "video" && in_array($serialized[$kind]["format"] ?? null, ["3gp", "3gpp"], true)) {
+                    $serialized[$kind]["format"] = "three_gp";
+                }
+                if ($kind === "image" && ($serialized[$kind]["format"] ?? null) === "jpg") {
+                    $serialized[$kind]["format"] = "jpeg";
+                }
+
+                return $serialized;
+            }
+        }
+        if (is_array($serialized["cachePoint"] ?? null) && empty($serialized["cachePoint"]["ttl"])) {
+            unset($serialized["cachePoint"]["ttl"]);
+        }
+
+        return $this->isBedrockContentBlock($serialized) ? $serialized : ["text" => Json::encode($serialized)];
+    }
+
+''' +s[a:]
+s=s.replace('                "cachePoint",','                "audio",\n                "cachePoint",',1)
+a=s.index('            if (is_array($block["toolUse"] ?? null)) {',s.index('private function emitBedrockResponse'))
+s=s[:a]+'''            if (is_array($block["reasoningContent"] ?? null)) {
+                $reasoning = $block["reasoningContent"];
+                $text = is_array($reasoning["reasoningText"] ?? null) ? $reasoning["reasoningText"] : [];
+                yield new ModelContentBlockStartEvent();
+                yield new ModelContentBlockDeltaEvent(Json::omitNull(["type" => "reasoningContentDelta",
+                    "text" => $text["text"] ?? null, "signature" => $text["signature"] ?? null,
+                    "redactedContent" => $reasoning["redactedContent"] ?? null]));
+                yield new ModelContentBlockStopEvent();
+            }
+''' +s[a:]
+s=s.replace('''                        "signature" =>
+                            $delta["reasoningContent"]["signature"] ?? null,''','''                        "signature" => $delta["reasoningContent"]["signature"] ?? null,
+                        "redactedContent" => $delta["reasoningContent"]["redactedContent"] ?? null,''')
+p.write_text(s)

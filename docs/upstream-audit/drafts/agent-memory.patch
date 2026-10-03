@@ -1,0 +1,85 @@
+--- src/Agent/Agent.php
++++ src/Agent/Agent.php
+@@ -35,6 +35,7 @@
+ use Strands\Messages\ContentBlock;
+ use Strands\Messages\JsonBlock;
+ use Strands\Messages\Message;
++use Strands\Memory\MemoryManager;
+ use Strands\Messages\Role;
+ use Strands\Messages\StopReason;
+ use Strands\Messages\TextBlock;
+@@ -112,6 +113,9 @@
+     public function __construct(private readonly AgentConfig $config)
+     {
+         $this->pluginRegistry = new PluginRegistry($config->plugins);
++        if ($config->memoryManager !== null && $this->pluginRegistry->get($config->memoryManager->name()) !== $config->memoryManager) {
++            $this->pluginRegistry->add($config->memoryManager);
++        }
+         $this->model = $this->pluginRegistry->decorateModel($config->model);
+         $this->eventLoopMetrics = new EventLoopMetrics();
+         $this->messages = array_map($this->withMessageId(...), $config->messages);
+@@ -157,6 +161,18 @@
+         return $this->model;
+     }
+ 
++    public function memoryManager(): ?MemoryManager
++    {
++        $manager = $this->pluginRegistry->get('strands:memory-manager');
++
++        return $manager instanceof MemoryManager ? $manager : null;
++    }
++
++    public function shutdown(): void
++    {
++        $this->memoryManager()?->flush();
++    }
++
+     public function storage(): Storage
+     {
+         return $this->storage;
+@@ -310,11 +326,17 @@
+         string|ContentBlock|array $input,
+         ?InvokeOptions $options = null,
+     ): AgentResult {
+-        $stream = $this->stream($input, $options);
+-        foreach ($stream as $_) {
+-        }
+-
+-        return $stream->getReturn();
++        try {
++            $stream = $this->stream($input, $options);
++            foreach ($stream as $_) {
++            }
++
++            return $stream->getReturn();
++        } finally {
++            if ($this->config->memoryAutoFlush) {
++                $this->memoryManager()?->flush();
++            }
++        }
+     }
+ 
+     /**
+@@ -395,11 +417,17 @@
+      */
+     public function resume(array $responses): AgentResult
+     {
+-        $stream = $this->streamResume($responses);
+-        foreach ($stream as $_) {
+-        }
+-
+-        return $stream->getReturn();
++        try {
++            $stream = $this->streamResume($responses);
++            foreach ($stream as $_) {
++            }
++
++            return $stream->getReturn();
++        } finally {
++            if ($this->config->memoryAutoFlush) {
++                $this->memoryManager()?->flush();
++            }
++        }
+     }
+ 
+     /**

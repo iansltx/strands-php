@@ -2,6 +2,8 @@
 
 This checklist tracks the PHP SDK catch-up from its May 2026 implementation to the upstream SDK releases available on 3 October 2026. Each implementation unit needs deterministic PHPUnit coverage, code style validation, PHPStan validation, and a separate commit. Push only after the implementation and final audit are complete.
 
+Work stopped at the user's request after the current tested batch. Read [CATCH_UP_PROGRESS.md](../CATCH_UP_PROGRESS.md) for the takeover instructions, remaining gaps, and preserved source audits/drafts. The catch-up remains incomplete and nothing has been pushed.
+
 ## Sources and history
 
 - PHP starting commit: `b91d286` (29 May 2026); behavior originated in `d775eda` (25 May 2026).
@@ -63,8 +65,23 @@ Python and TypeScript have different release schedules. Python's target tree con
 | `80d11d3` | Agent and tool tracing, cache usage, content redaction | `2d6e6502`, `5cadef43`, `cd98383d`, `e5ebbd67` |
 | `fd97b29` | Signed S3 storage, custom endpoints and pagination | Unified storage S3 implementation |
 | `69f5466` | Selective offloading, shared storage and retrieval failures | `6a925de6`, `d7233297`, unified storage migration |
+| `5179342` | Provider context limits and utilization estimates | `c84b618a`, `dc10b50d`, `c93666c6`, `0ab57b24` |
+| `404841c` | Agent storage, session identity and tracking IDs | `0b296c37`, `1e5ff586`, `130633fc`, `a1915b6c` |
+| `2bffe72` | Bounded cancellable sleep tool | `d9f93147` |
+| `addea9c` | External cancellation and guaranteed invocation cleanup | `726b71a5`, `0ca278c4`, `e7fd22b6` |
+| `b273310` | Versioned model-state snapshots and portable binary sessions | Snapshot/session model-state and binary payload changes |
+| `7d62225` | Ephemeral context injection | `a111c5d2` |
+| `83a07ed` | Scoped memory search, write and injection management | `713a6de3`, `a111c5d2` |
+| `003a6db` | Close failed invocation telemetry spans | `ed05dcff` |
+| `668eacd` | Cache strategies, TTLs and session-derived keys | `f34de8c0`, `8e403d78`, `7462908f`, `697c833d`, `d2567ce5` |
+| `57cd259` | Snapshot session lifecycle, immutable time travel and redaction | `a059fb91`, `69a465e5`, `6d6c8fce`, `b070786e` |
+| `56645d4` | Injection cache-tail counts | `d2567ce5` |
+| `05d5234` | Anthropic reasoning, media, native tools, caching and usage | `a0cbf29f`, `651f771b`, `d2d1cd20`, `21b314f0` |
+| `10d902f` | File and persistent test memory stores | `51811335`, memory store contracts |
+| `e75ae55` | Aggregated memory flushing | Memory store lifecycle and flush contracts |
+| `0673633` | Signed Bedrock knowledge base memory storage | `73a2a46a`, memory store retrieval/ingestion contracts |
 
-All landed behavior units have focused PHPUnit coverage and pass their style and static analysis checks. Full suite milestones: 296 tests / 1,888 assertions; 320 / 1,965; 342 / 2,067. The offloader follow-up additionally passed 4 focused tests / 10 assertions. Latest complete full-suite milestone remains 342 until the next gates finish.
+All landed behavior units have focused PHPUnit coverage and pass their style and static analysis checks. Full suite milestones: 296 tests / 1,888 assertions; 320 / 1,965; 342 / 2,067; 353 / 2,111; 386 / 2,215; **421 / 2,344**. The final implementation batch passes `composer cs` (504 PHP files), `composer analyse` (no errors), and `composer test`. The following checkpoint documentation does not change the validated PHP tree.
 
 ## Validation baseline
 
