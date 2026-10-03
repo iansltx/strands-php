@@ -119,6 +119,8 @@ final class Agent implements AgentBase
 
     private bool $structuredOutputActive = false;
 
+    private bool $toolBatchSkipped = false;
+
     public readonly StateStore $appState;
 
     public readonly StateStore $modelState;
@@ -1010,6 +1012,19 @@ final class Agent implements AgentBase
             return $toolResults;
         }
 
+        if ($this->toolBatchSkipped && $this->isCancelled()) {
+            $this->toolBatchSkipped = false;
+            $this->pendingInvocation = $pendingInvocation;
+
+            return $this->finalizeResult(
+                $assistantMessage,
+                StopReason::Cancelled,
+                $invocationState,
+                $pendingInvocation->structuredOutput,
+                preservePending: true,
+            );
+        }
+
         $toolResultMessage = new Message(Role::User, $toolResults);
         yield $this->appendMessageEvent($toolResultMessage, $invocationState);
 
@@ -1550,6 +1565,7 @@ final class Agent implements AgentBase
         array $toolResults = [],
     ): Generator {
         unset($lastMessage);
+        $this->toolBatchSkipped = false;
 
         $beforeTools = new BeforeToolsEvent($this, $assistantMessage, $invocationState);
         $interrupts = $this->hooks->dispatch($beforeTools);
@@ -1734,6 +1750,7 @@ final class Agent implements AgentBase
 
         try {
             if ($beforeTools->cancel !== false || $this->isCancelled()) {
+                $this->toolBatchSkipped = $this->isCancelled();
                 $cancelMessage = is_string($beforeTools->cancel)
                     ? $beforeTools->cancel
                     : ($this->isCancelled() ? 'Tool execution cancelled' : 'Tool cancelled by hook');
@@ -1981,6 +1998,7 @@ final class Agent implements AgentBase
         StateStore $invocationState,
         mixed $structuredOutput = null,
         ?Checkpoint $checkpoint = null,
+        bool $preservePending = false,
     ): AgentResult {
         $historyMessage = $this->messages[count($this->messages) - 1] ?? null;
         if (
@@ -2017,7 +2035,7 @@ final class Agent implements AgentBase
         );
         $this->settleContinuation($afterInvocation, $stopReason);
 
-        if ($stopReason !== StopReason::Interrupt) {
+        if ($stopReason !== StopReason::Interrupt && !$preservePending) {
             $this->interruptState->clear();
             $this->pendingInvocation = null;
 
