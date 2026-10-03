@@ -7,7 +7,9 @@ namespace Strands\Models;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
+use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
@@ -207,34 +209,38 @@ final class GeminiModel extends Model
      */
     private function formatContents(array $messages): array
     {
-        return array_map(
-            fn(Message $message): array => [
-                "role" => $message->role === Role::Assistant ? "model" : "user",
-                "parts" => $this->formatParts($message->content),
-            ],
-            $messages,
-        );
-    }
-
-    /**
-     * @param list<ContentBlock> $blocks
-     * @return list<array<string, mixed>>
-     */
-    private function formatParts(array $blocks): array
-    {
-        $parts = [];
-        foreach ($blocks as $block) {
-            foreach ($this->formatGeminiBlockParts($block) as $part) {
-                $parts[] = $part;
+        $contents = [];
+        $toolNames = [];
+        foreach ($messages as $message) {
+            $parts = [];
+            foreach ($message->content as $block) {
+                if ($block instanceof ToolUseBlock) {
+                    $toolNames[$block->toolUseId] = $block->name;
+                }
+                foreach ($this->formatGeminiBlockParts($block) as $part) {
+                    if ($block instanceof ToolResultBlock && isset($part["functionResponse"])) {
+                        $part["functionResponse"]["name"] = $toolNames[$block->toolUseId] ?? $block->toolUseId;
+                    }
+                    $parts[] = $part;
+                }
+            }
+            if ($parts !== []) {
+                $contents[] = ["role" => $message->role === Role::Assistant ? "model" : "user", "parts" => $parts];
             }
         }
 
-        return $parts;
+        return $contents;
     }
 
     /** @return list<array<string, mixed>> */
     private function formatGeminiBlockParts(ContentBlock $block): array
     {
+        if ($block instanceof CachePointBlock) {
+            return [];
+        }
+        if ($block instanceof ReasoningBlock) {
+            return [Json::omitNull(["text" => $block->text, "thought" => true, "thoughtSignature" => $block->signature])];
+        }
         if ($block instanceof TextBlock) {
             return [["text" => $block->text]];
         }
@@ -268,14 +274,14 @@ final class GeminiModel extends Model
         }
 
         if ($block instanceof ToolUseBlock) {
-            return [
-                [
-                    "functionCall" => [
-                        "name" => $block->name,
-                        "args" => is_array($block->input) ? $block->input : [],
-                    ],
+            return [Json::omitNull([
+                "functionCall" => [
+                    "name" => $block->name,
+                    "id" => $block->toolUseId,
+                    "args" => is_array($block->input) ? $block->input : [],
                 ],
-            ];
+                "thoughtSignature" => $block->reasoningSignature,
+            ])];
         }
 
         if ($block instanceof ToolResultBlock) {
@@ -423,6 +429,7 @@ final class GeminiModel extends Model
         $parts[] = [
             "functionResponse" => [
                 "name" => $block->toolUseId,
+                "id" => $block->toolUseId,
                 "response" => [
                     "content" =>
                         $text === "" && count($parts) > 0
@@ -527,33 +534,11 @@ final class GeminiModel extends Model
             : [];
 
         yield new ModelMessageStartEvent(Role::Assistant);
+        $openType = null;
         $toolUse = false;
-        foreach ($parts as $index => $part) {
-            if (!is_array($part)) {
-                continue;
-            }
-            if (isset($part["text"])) {
-                yield new ModelContentBlockStartEvent();
-                yield new ModelContentBlockDeltaEvent([
-                    "type" => "textDelta",
-                    "text" => (string) $part["text"],
-                ]);
-                yield new ModelContentBlockStopEvent();
-            }
-            if (is_array($part["functionCall"] ?? null)) {
-                $toolUse = true;
-                $functionCall = $part["functionCall"];
-                yield new ModelContentBlockStartEvent([
-                    "type" => "toolUseStart",
-                    "name" => (string) ($functionCall["name"] ?? ""),
-                    "toolUseId" => "gemini_tool_" . (string) $index,
-                ]);
-                yield new ModelContentBlockDeltaEvent([
-                    "type" => "toolUseInputDelta",
-                    "input" => Json::encode($functionCall["args"] ?? []),
-                ]);
-                yield new ModelContentBlockStopEvent();
-            }
+        yield from $this->emitGeminiParts($parts, $openType, $toolUse);
+        if ($openType !== null) {
+            yield new ModelContentBlockStopEvent();
         }
         yield new ModelMessageStopEvent(
             $toolUse
@@ -578,8 +563,11 @@ final class GeminiModel extends Model
     private function usageFromGemini(array $usage): Usage
     {
         return new Usage(
-            inputTokens: (int) ($usage["promptTokenCount"] ?? 0),
-            outputTokens: (int) ($usage["candidatesTokenCount"] ?? 0),
+            inputTokens: (int) ($usage["promptTokenCount"] ?? 0) + (int) ($usage["toolUsePromptTokenCount"] ?? 0),
+            outputTokens: isset($usage["candidatesTokenCount"])
+                ? (int) $usage["candidatesTokenCount"] + (int) ($usage["thoughtsTokenCount"] ?? 0)
+                : max(0, (int) ($usage["totalTokenCount"] ?? 0)
+                    - (int) ($usage["promptTokenCount"] ?? 0) - (int) ($usage["toolUsePromptTokenCount"] ?? 0)),
             cacheReadInputTokens: isset($usage["cachedContentTokenCount"])
                 ? (int) $usage["cachedContentTokenCount"]
                 : null,
@@ -590,7 +578,7 @@ final class GeminiModel extends Model
     private function streamGeminiSse(string $body, int|float $started): iterable
     {
         yield new ModelMessageStartEvent(Role::Assistant);
-        $textOpen = false;
+        $openType = null;
         $toolUse = false;
         $finishReason = "STOP";
         $usage = null;
@@ -613,46 +601,14 @@ final class GeminiModel extends Model
             $parts = is_array($candidate["content"]["parts"] ?? null)
                 ? $candidate["content"]["parts"]
                 : [];
-            foreach ($parts as $index => $part) {
-                if (!is_array($part)) {
-                    continue;
-                }
-                if (isset($part["text"]) && (string) $part["text"] !== "") {
-                    if (!$textOpen) {
-                        yield new ModelContentBlockStartEvent();
-                        $textOpen = true;
-                    }
-                    yield new ModelContentBlockDeltaEvent([
-                        "type" => "textDelta",
-                        "text" => (string) $part["text"],
-                    ]);
-                }
-                if (is_array($part["functionCall"] ?? null)) {
-                    if ($textOpen) {
-                        yield new ModelContentBlockStopEvent();
-                        $textOpen = false;
-                    }
-                    $toolUse = true;
-                    $functionCall = $part["functionCall"];
-                    yield new ModelContentBlockStartEvent([
-                        "type" => "toolUseStart",
-                        "name" => (string) ($functionCall["name"] ?? ""),
-                        "toolUseId" => "gemini_tool_" . (string) $index,
-                    ]);
-                    yield new ModelContentBlockDeltaEvent([
-                        "type" => "toolUseInputDelta",
-                        "input" => Json::encode($functionCall["args"] ?? []),
-                    ]);
-                    yield new ModelContentBlockStopEvent();
-                }
-            }
+            yield from $this->emitGeminiParts($parts, $openType, $toolUse);
 
             if (is_array($payload["usageMetadata"] ?? null)) {
                 $usage = $this->usageFromGemini($payload["usageMetadata"]);
             }
         }
 
-        if ($textOpen) {
+        if ($openType !== null) {
             yield new ModelContentBlockStopEvent();
         }
 
@@ -669,6 +625,61 @@ final class GeminiModel extends Model
                     ((float) hrtime(true) - (float) $started) / 1_000_000,
                 ),
             );
+        }
+    }
+
+    /**
+     * @param array<array-key, mixed> $parts
+     * @return iterable<ModelStreamEvent>
+     */
+    private function emitGeminiParts(array $parts, ?string &$openType, bool &$toolUse): iterable
+    {
+        foreach ($parts as $part) {
+            if (!is_array($part)) {
+                continue;
+            }
+            if (is_array($part["functionCall"] ?? null)) {
+                if ($openType !== null) {
+                    yield new ModelContentBlockStopEvent();
+                    $openType = null;
+                }
+                $toolUse = true;
+                $call = $part["functionCall"];
+                yield new ModelContentBlockStartEvent(Json::omitNull([
+                    "type" => "toolUseStart",
+                    "name" => (string) ($call["name"] ?? ""),
+                    "toolUseId" => (string) ($call["id"] ?? uniqid("gemini_tool_", true)),
+                    "reasoningSignature" => $part["thoughtSignature"] ?? null,
+                ]));
+                yield new ModelContentBlockDeltaEvent(["type" => "toolUseInputDelta", "input" => Json::encode($call["args"] ?? [])]);
+                yield new ModelContentBlockStopEvent();
+                continue;
+            }
+            $text = (string) ($part["text"] ?? "");
+            if ($text !== "") {
+                $type = ($part["thought"] ?? false) === true ? "reasoning" : "text";
+                if ($type !== $openType) {
+                    if ($openType !== null) {
+                        yield new ModelContentBlockStopEvent();
+                    }
+                    yield new ModelContentBlockStartEvent();
+                    $openType = $type;
+                }
+                yield new ModelContentBlockDeltaEvent([
+                    "type" => $type === "reasoning" ? "reasoningContentDelta" : "textDelta",
+                    "text" => $text,
+                ]);
+            }
+            if (isset($part["thoughtSignature"]) && $part["thoughtSignature"] !== "") {
+                if ($openType !== "reasoning") {
+                    if ($openType !== null) {
+                        yield new ModelContentBlockStopEvent();
+                    }
+                    yield new ModelContentBlockStartEvent();
+                    $openType = "reasoning";
+                }
+                yield new ModelContentBlockDeltaEvent(["type" => "reasoningContentDelta", "signature" => $part["thoughtSignature"]]);
+            }
         }
     }
 }
