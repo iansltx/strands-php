@@ -17,6 +17,8 @@ use Strands\Models\Model;
 use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
 use Strands\Support\Json;
+use Strands\Exceptions\ToolException;
+use Strands\Storage\Storage;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolName;
@@ -28,14 +30,23 @@ final readonly class ContextOffloader implements
     RuntimePlugin,
     ToolProvider
 {
+    private OffloadedContentStore $store;
+
+    /** @var \Closure(string, int): bool|null */
+    private ?\Closure $offloadPredicate;
+
+    /** @param callable(string, int): bool|null $shouldOffload */
     public function __construct(
-        private OffloadedContentStore $store = new InMemoryOffloadedContentStore(),
+        OffloadedContentStore|Storage $store = new InMemoryOffloadedContentStore(),
         private int $maxResultTokens = 2_500,
         private int $previewTokens = 1_000,
         private bool $includeRetrievalTool = true,
         private string $retrievalToolName = "retrieve_offloaded_content",
         private string $pluginName = "context_offloader",
+        ?callable $shouldOffload = null,
     ) {
+        $this->store = $store instanceof Storage ? new StorageOffloadedContentStore($store) : $store;
+        $this->offloadPredicate = $shouldOffload === null ? null : \Closure::fromCallable($shouldOffload);
         if ($this->maxResultTokens <= 0) {
             throw new \InvalidArgumentException(
                 "maxResultTokens must be positive.",
@@ -113,9 +124,14 @@ final readonly class ContextOffloader implements
     public function maybeOffload(
         ToolResultBlock $result,
         Model $model,
+        string $toolName = '',
     ): ToolResultBlock {
         $tokenCount = $this->countResultTokens($result, $model);
         if ($tokenCount <= $this->maxResultTokens) {
+            return $result;
+        }
+
+        if (!$this->permitsOffloading($toolName, $tokenCount)) {
             return $result;
         }
 
@@ -132,10 +148,23 @@ final readonly class ContextOffloader implements
         return $this->store->get($reference);
     }
 
-    public function shouldOffload(ToolResultBlock $result, Model $model): bool
+    public function shouldOffload(ToolResultBlock $result, Model $model, string $toolName = ''): bool
     {
-        return $this->countResultTokens($result, $model) >
-            $this->maxResultTokens;
+        $count = $this->countResultTokens($result, $model);
+
+        return $count > $this->maxResultTokens && $this->permitsOffloading($toolName, $count);
+    }
+
+    private function permitsOffloading(string $toolName, int $tokenCount): bool
+    {
+        if ($this->offloadPredicate === null) {
+            return true;
+        }
+        try {
+            return ($this->offloadPredicate)($toolName, $tokenCount);
+        } catch (\Throwable) {
+            return true;
+        }
     }
 
     private function retrievalTool(): Tool
@@ -153,14 +182,11 @@ final readonly class ContextOffloader implements
                     ],
                 ],
             ],
-            function (array $input): array|string {
+            function (array $input): array {
                 $reference = (string) ($input["reference"] ?? "");
                 $offloaded = $this->store->get($reference);
                 if (!$offloaded instanceof OffloadedContent) {
-                    return sprintf(
-                        "Error: reference not found: %s",
-                        $reference,
-                    );
+                    throw new ToolException(sprintf('Reference not found: %s', $reference));
                 }
 
                 return $offloaded->blocks();

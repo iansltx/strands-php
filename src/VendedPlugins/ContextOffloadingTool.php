@@ -44,6 +44,7 @@ final readonly class ContextOffloadingTool implements Tool
         return $this->offloader->maybeOffload(
             $generator->getReturn(),
             $context->agent->model(),
+            $this->inner->name(),
         );
     }
 }
