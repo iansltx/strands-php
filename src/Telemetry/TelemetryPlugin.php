@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Strands\Telemetry;
 
+use Strands\Agent\Agent;
 use Strands\Models\Model;
+use Strands\Plugins\RuntimePlugin;
 use Strands\Plugins\Plugin;
 
-final readonly class TelemetryPlugin implements Plugin
+final readonly class TelemetryPlugin implements Plugin, RuntimePlugin
 {
     private Telemetry $telemetry;
     private string $pluginName;
@@ -69,6 +71,13 @@ final readonly class TelemetryPlugin implements Plugin
     public function telemetry(): Telemetry
     {
         return $this->telemetry;
+    }
+
+    public function initialize(Agent $agent): void
+    {
+        if ($this->telemetry->config->enabled) {
+            $agent->addHookProvider(new TelemetryHooks($this->telemetry));
+        }
     }
 
     public function decorateModel(Model $model): Model

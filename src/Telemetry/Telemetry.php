@@ -123,6 +123,7 @@ final readonly class Telemetry
                 enabled: $this->config->enabled,
                 serviceName: $serviceName,
                 attributes: $this->config->attributes,
+                unredactedAttributes: $this->config->unredactedAttributes,
             ),
         );
     }
@@ -137,6 +138,7 @@ final readonly class Telemetry
                 enabled: $this->config->enabled,
                 serviceName: $this->config->serviceName,
                 attributes: $attributes,
+                unredactedAttributes: $this->config->unredactedAttributes,
             ),
         );
     }

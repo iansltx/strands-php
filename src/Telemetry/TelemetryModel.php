@@ -7,6 +7,8 @@ namespace Strands\Telemetry;
 use Strands\Messages\Message;
 use Strands\Models\Model;
 use Strands\Models\ModelStreamEvent;
+use Strands\Models\ModelMetadataEvent;
+use Strands\Support\Json;
 use Strands\Models\StreamOptions;
 use Strands\Plugins\ModelDecorator;
 
@@ -39,6 +41,16 @@ final class TelemetryModel extends ModelDecorator
         }
 
         $attributes = $this->streamAttributes();
+        $attributes['gen_ai.input.messages'] = $this->telemetry->config->redact(
+            'gen_ai.input.messages',
+            Json::encode($messages),
+        );
+        if ($options?->systemPrompt !== null) {
+            $attributes['gen_ai.system_instructions'] = $this->telemetry->config->redact(
+                'gen_ai.system_instructions',
+                Json::encode($options->systemPrompt),
+            );
+        }
         $span = $this->telemetry->tracer->startSpan(
             'model.stream',
             $attributes,
@@ -48,6 +60,9 @@ final class TelemetryModel extends ModelDecorator
         try {
             foreach ($this->inner->stream($messages, $options) as $event) {
                 $eventCount++;
+                if ($event instanceof ModelMetadataEvent && $event->usage !== null) {
+                    TelemetryUsage::record($span, $event->usage);
+                }
                 yield $event;
             }
 
