@@ -45,10 +45,11 @@ final class TelemetryModel extends ModelDecorator
             'gen_ai.input.messages',
             Json::encode($messages),
         );
-        if ($options?->systemPrompt !== null) {
+        $systemInstructions = ContentParts::systemInstructions($options?->systemPrompt);
+        if ($systemInstructions !== null) {
             $attributes['gen_ai.system_instructions'] = $this->telemetry->config->redact(
                 'gen_ai.system_instructions',
-                Json::encode($options->systemPrompt),
+                $systemInstructions,
             );
         }
         $span = $this->telemetry->tracer->startSpan(
@@ -56,6 +57,8 @@ final class TelemetryModel extends ModelDecorator
             $attributes,
         );
         $eventCount = 0;
+        $completed = false;
+        $cancellationStamped = false;
 
         try {
             foreach ($this->inner->stream($messages, $options) as $event) {
@@ -66,6 +69,7 @@ final class TelemetryModel extends ModelDecorator
                 yield $event;
             }
 
+            $completed = true;
             $span->setAttribute('stream.event_count', $eventCount);
             $this->telemetry->meter->increment(
                 'model.stream.calls',
@@ -78,17 +82,49 @@ final class TelemetryModel extends ModelDecorator
                 $attributes,
             );
         } catch (\Throwable $exception) {
-            $span->recordException($exception);
-            $this->telemetry->meter->increment(
-                'model.stream.calls',
-                1,
-                array_replace($attributes, ['status' => 'error']),
-            );
+            $cancellation = self::cancelledType($options);
+            if ($cancellation !== null) {
+                // Cancellation is neither success nor failure: close the span without an
+                // error marker, mirroring upstream end_span_with_cancellation.
+                SpanCancellation::endWithCancellation($span, $cancellation);
+                $cancellationStamped = true;
+            } else {
+                $span->recordException($exception);
+                $this->telemetry->meter->increment(
+                    'model.stream.calls',
+                    1,
+                    array_replace($attributes, ['status' => 'error']),
+                );
+            }
 
             throw $exception;
         } finally {
-            $span->end();
+            if (!$cancellationStamped) {
+                $cancellation = $completed ? null : self::cancelledType($options);
+                if ($cancellation === null) {
+                    $span->end();
+                } else {
+                    SpanCancellation::endWithCancellation($span, $cancellation);
+                }
+            }
         }
+    }
+
+    /**
+     * Cancellation type when the stream option's cancellation signal reports cancelled.
+     */
+    private static function cancelledType(?StreamOptions $options): ?string
+    {
+        if ($options === null) {
+            return null;
+        }
+
+        $signal = $options->cancellationSignal;
+        if ($signal === null || !$signal->isCancelled()) {
+            return null;
+        }
+
+        return SpanCancellation::typeFor($signal);
     }
 
     /** @return array<string, bool|int|float|string|null> */

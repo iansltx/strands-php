@@ -31,9 +31,10 @@ final class TelemetryHooks implements HookProvider
             }
             $attributes = $this->attributes('invoke_agent');
             $attributes['gen_ai.agent.name'] = $event->agent->name();
-            $prompt = $event->agent->systemPrompt();
-            if ($prompt !== null) {
-                $attributes['gen_ai.system_instructions'] = $this->content('gen_ai.system_instructions', $prompt);
+            $systemInstructions = ContentParts::systemInstructions($event->agent->systemPrompt());
+            if ($systemInstructions !== null) {
+                $attributes['gen_ai.system_instructions'] =
+                    $this->telemetry->config->redact('gen_ai.system_instructions', $systemInstructions);
             }
             $this->spans['agent'] = $this->telemetry->tracer->startSpan('invoke_agent', $attributes);
         });
@@ -46,9 +47,16 @@ final class TelemetryHooks implements HookProvider
                 $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
                 TelemetryUsage::record($span, $event->result->metrics->accumulatedUsage);
             }
-            foreach ($this->spans as $active) {
+            $cancellationType = $this->cancellationType($event);
+            foreach ($this->spans as $key => $active) {
                 if ($event->error !== null) {
                     $active->recordException($event->error);
+                }
+                if ($key === 'agent' && $cancellationType !== null) {
+                    // Cancelled invocations end the agent trace span without an error marker,
+                    // mirroring upstream end_span_with_cancellation on BaseException aborts.
+                    SpanCancellation::endWithCancellation($active, $cancellationType);
+                    continue;
                 }
                 $active->end();
             }
@@ -103,8 +111,12 @@ final class TelemetryHooks implements HookProvider
             if ($span === null) {
                 return;
             }
-            $span->setAttribute('gen_ai.tool.call.result', $this->content('gen_ai.tool.call.result', $event->result->content));
             $span->setAttribute('gen_ai.tool.call.status', $event->result->status);
+            // The execute_tool convention scopes gen_ai.tool.call.result to successful
+            // executions; failures are recorded on the span as the exception instead.
+            if ($event->result->status !== 'error') {
+                $span->setAttribute('gen_ai.tool.call.result', $this->content('gen_ai.tool.call.result', $event->result->content));
+            }
             if ($event->duration !== null) {
                 $span->setAttribute('gen_ai.tool.call.duration', $event->duration);
             }
@@ -123,6 +135,20 @@ final class TelemetryHooks implements HookProvider
             'service.name' => $this->telemetry->config->serviceName,
             'gen_ai.operation.name' => $operation,
         ]);
+    }
+
+    /**
+     * Cancellation type when the invocation settled by cancellation instead of an error.
+     */
+    private function cancellationType(AfterInvocationEvent $event): ?string
+    {
+        if ($event->error !== null) {
+            return null;
+        }
+
+        return SpanCancellation::typeFor($event->agent->isCancelled()
+            ? $event->agent->currentCancellationSignal()
+            : null);
     }
 
     private function content(string $attribute, mixed $value): string

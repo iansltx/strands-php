@@ -26,7 +26,10 @@ final readonly class TelemetryConfig
                 if (str_starts_with($token, 'gen_ai_unredacted_attributes=')) {
                     $value = substr($token, strlen('gen_ai_unredacted_attributes='));
                     $unredactedAttributes = array_values(array_filter(
-                        explode(';', $value),
+                        array_map(
+                            static fn(string $pattern): string => trim($pattern),
+                            explode(';', $value)
+                        ),
                         static fn(string $pattern): bool => $pattern !== ''
                     ));
                     break;

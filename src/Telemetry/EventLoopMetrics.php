@@ -58,8 +58,9 @@ final class EventLoopMetrics implements \JsonSerializable
             return null;
         }
 
-        return $invocation->cycles[count($invocation->cycles) - 1]->usage
-            ->inputTokens;
+        return TelemetryUsage::totalPromptTokens(
+            $invocation->cycles[count($invocation->cycles) - 1]->usage,
+        );
     }
 
     public function projectedContextSize(): ?int
@@ -74,7 +75,7 @@ final class EventLoopMetrics implements \JsonSerializable
 
         $usage = $invocation->cycles[count($invocation->cycles) - 1]->usage;
 
-        return $usage->inputTokens + $usage->outputTokens;
+        return TelemetryUsage::totalPromptTokens($usage) + $usage->outputTokens;
     }
 
     public function metricsClient(): MetricsClient
@@ -141,7 +142,7 @@ final class EventLoopMetrics implements \JsonSerializable
         float $duration,
         Trace $toolTrace,
         bool $success,
-        Message $message,
+        ?Message $message = null,
     ): void {
         $toolData = [
             "name" => $tool->name,
@@ -158,7 +159,11 @@ final class EventLoopMetrics implements \JsonSerializable
             "tool_name" => $tool->name,
         ]);
         $toolTrace->rawName = sprintf("%s - %s", $tool->name, $tool->toolUseId);
-        $toolTrace->addMessage($message);
+        if ($message !== null) {
+            // Interrupted calls end without a tool result message; the trace keeps its
+            // prior state, mirroring upstream EventLoopMetrics.add_tool_usage(message=None).
+            $toolTrace->addMessage($message);
+        }
 
         $metrics =
             $this->toolMetrics[$tool->name] ?? new ToolMetrics($toolData);
