@@ -11,6 +11,7 @@ use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
 use Strands\Models\Metrics;
 use Strands\Models\Usage;
+use Strands\Session\SnapshotSessionManager;
 
 final readonly class Graph implements MultiAgentOrchestrator
 {
@@ -35,6 +36,8 @@ final readonly class Graph implements MultiAgentOrchestrator
 
     private RestoredMultiAgentState $restoredState;
 
+    private LatestRunState $latestRunState;
+
     /** @var list<string> */
     private array $entryNodeIds;
 
@@ -58,6 +61,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         bool $resetOnRevisit = false,
         ?SharedContext $sharedContext = null,
         array $entryNodeIds = [],
+        private readonly ?SnapshotSessionManager $sessionManager = null,
     ) {
         if ($nodes === []) {
             throw new \InvalidArgumentException(
@@ -176,6 +180,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         $this->initialSharedContext =
             $sharedContext?->copy() ?? new SharedContext();
         $this->restoredState = new RestoredMultiAgentState();
+        $this->latestRunState = new LatestRunState();
         $this->entryNodeIds = in_array(
             $startNodeId,
             $normalizedEntries,
@@ -183,6 +188,12 @@ final readonly class Graph implements MultiAgentOrchestrator
         )
             ? $normalizedEntries
             : [$startNodeId, ...$normalizedEntries];
+
+        // The snapshot session manager wires its hooks at this init point, mirroring
+        // upstream's MultiAgentInitializedEvent registration on the graph's hook registry.
+        if ($this->sessionManager !== null) {
+            $this->hooks->addPlugin($this->sessionManager, $this);
+        }
     }
 
     public function id(): string
@@ -270,7 +281,24 @@ final readonly class Graph implements MultiAgentOrchestrator
     ): Generator {
         $invocationState =
             ExecutionSupport::mergeInvocationState($options, []);
+
+        // Lifecycle hooks run before the run consumes restored state, mirroring upstream
+        // `5d5ffd2b`: the before-invocation event is dispatched before the orchestrator reads
+        // its in-memory state, so a snapshot session manager restores the persisted state
+        // lazily on this first invocation and the resume machinery applies it (together with
+        // the caller's interrupt response) instead of starting from scratch.
+        yield $this->event("multiAgentBeforeInvocation", [
+            "type" => "graph",
+            "id" => $this->graphId,
+            "input" => ExecutionSupport::inputToText($input),
+            "restored" => $this->restoredState->payload() !== null,
+            "invocationState" => $invocationState,
+        ]);
+
         $restored = $this->restoredState->consume();
+        if ($restored === null) {
+            $this->latestRunState->clear();
+        }
         $history = $this->restoredGraphHistory($restored);
         $shared =
             $this->restoredSharedContext($restored) ??
@@ -283,20 +311,21 @@ final readonly class Graph implements MultiAgentOrchestrator
         $failed = $this->indexStatus($history, MultiAgentStatus::Failed);
         $visited = $completed;
 
+        // Nodes interrupted in the restored state re-run with the caller's response as
+        // their input, mirroring upstream `resume(task)` applying the interrupt response
+        // after the state restore.
+        $resumedInterrupted =
+            $restored !== null &&
+            $this->statusFromPayload($restored) === MultiAgentStatus::Interrupted
+                ? $this->indexStatus($history, MultiAgentStatus::Interrupted)
+                : [];
+
         $accumulatedUsage = $this->restoredUsage($restored);
         $accumulatedMetrics = $this->restoredMetrics($restored);
         $executionCount = $this->restoredExecutionCount($restored);
         $committedExecutionTime = $this->restoredExecutionTime($restored);
 
         $startedAt = microtime(true);
-
-        yield $this->event("multiAgentBeforeInvocation", [
-            "type" => "graph",
-            "id" => $this->graphId,
-            "input" => ExecutionSupport::inputToText($input),
-            "restored" => $restored !== null,
-            "invocationState" => $invocationState,
-        ]);
 
         if (
             $restored !== null &&
@@ -382,13 +411,15 @@ final readonly class Graph implements MultiAgentOrchestrator
                     "step" => $step,
                 ]);
 
-                $nodeInput = $this->buildNodeInput(
-                    $nodeId,
-                    $task,
-                    $results,
-                    $completed,
-                    $invocationState,
-                );
+                $nodeInput = isset($resumedInterrupted[$nodeId])
+                    ? $task
+                    : $this->buildNodeInput(
+                        $nodeId,
+                        $task,
+                        $results,
+                        $completed,
+                        $invocationState,
+                    );
 
                 $nodeStartedAt = microtime(true);
                 $executionStream = ExecutionSupport::stream(
@@ -441,6 +472,23 @@ final readonly class Graph implements MultiAgentOrchestrator
                     $nodeMetrics,
                 );
                 $executionCount += $nodeExecutionCount;
+
+                // Commit the mid-run state before the node-stop event so lifecycle hooks
+                // (snapshot session persistence under the "node" strategy) capture live
+                // state rather than a stale or empty serialization.
+                $this->latestRunState->record(
+                    $this->buildResult(
+                        history: $history,
+                        status: MultiAgentStatus::Executing,
+                        shared: $shared,
+                        accumulatedUsage: $accumulatedUsage,
+                        accumulatedMetrics: $accumulatedMetrics,
+                        executionCount: $executionCount,
+                        executionTimeMs: $committedExecutionTime +
+                            $this->elapsedMilliseconds($startedAt),
+                    ),
+                    $invocationState,
+                );
 
                 yield $this->event("multiAgentNodeStop", [
                     "nodeId" => $nodeId,
@@ -555,6 +603,17 @@ final readonly class Graph implements MultiAgentOrchestrator
         ?GraphRunResult $result = null,
         array $invocationState = [],
     ): array {
+        if ($result === null) {
+            // Prefer the latest committed run state (mid- or post-run) over re-serializing
+            // a restored payload, mirroring upstream reading its live GraphState.
+            $live = $this->latestRunState->latest();
+            if ($live instanceof GraphRunResult) {
+                $result = $live;
+                $invocationState = $invocationState !== []
+                    ? $invocationState
+                    : $this->latestRunState->invocationState();
+            }
+        }
         $restored = $result === null ? $this->restoredState->payload() : null;
         $nodeResults =
             $result instanceof GraphRunResult
@@ -693,6 +752,9 @@ final readonly class Graph implements MultiAgentOrchestrator
             );
         }
 
+        // A restored payload replaces the committed run state, mirroring upstream
+        // deserialize_state overwriting the live GraphState.
+        $this->latestRunState->clear();
         $this->restoredState->restore($payload);
     }
 
@@ -791,6 +853,16 @@ final readonly class Graph implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         array $history,
     ): string|ContentBlock|array {
+        // An interrupted run resumes with the caller's response as the pending task,
+        // mirroring upstream `resume(task)` applying the interrupt response to the
+        // restored state rather than reusing the interrupted node's recorded output.
+        if (
+            $payload !== null &&
+            $this->statusFromPayload($payload) === MultiAgentStatus::Interrupted
+        ) {
+            return $input;
+        }
+
         $currentInput = $this->stringOrNull($payload["currentInput"] ?? null);
         if ($currentInput !== null) {
             return $currentInput;
@@ -1313,6 +1385,11 @@ final readonly class Graph implements MultiAgentOrchestrator
      */
     private function finalize(GraphRunResult $result): Generator
     {
+        // Commit the final result before the after-invocation hooks run, so snapshot
+        // session persistence captures the completed state, mirroring upstream ordering
+        // (AfterMultiAgentInvocationEvent fires after the final state is settled).
+        $this->latestRunState->record($result);
+
         yield $this->event("multiAgentAfterInvocation", [
             "status" => $result->status()->value,
             "reason" => $result->failureReason(),
@@ -1505,7 +1582,7 @@ final readonly class Graph implements MultiAgentOrchestrator
 
     private function event(string $type, mixed $data = null): MultiAgentEvent
     {
-        $event = new MultiAgentEvent($type, $data);
+        $event = new MultiAgentEvent($type, $data, $this);
         $this->hooks->dispatch($event);
 
         return $event;

@@ -13,6 +13,12 @@ use Strands\Hooks\AgentInitializedEvent;
 use Strands\Hooks\HookRegistry;
 use Strands\Hooks\MessageAddedEvent;
 use Strands\Messages\Message;
+use Strands\MultiAgent\Graph;
+use Strands\MultiAgent\MultiAgentEvent;
+use Strands\MultiAgent\MultiAgentOrchestrator;
+use Strands\MultiAgent\MultiAgentPlugin;
+use Strands\MultiAgent\MultiAgentSnapshot;
+use Strands\MultiAgent\Swarm;
 use Strands\Storage\LocalFileStorage;
 use Strands\Storage\NamespacedStorage;
 use Strands\Storage\Storage;
@@ -20,8 +26,11 @@ use Strands\Support\Identifier;
 use Strands\Support\Json;
 use Strands\Types\SnapshotException;
 
-final class SnapshotSessionManager implements LifecycleSessionManager
+final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgentPlugin
 {
+    /** Stable plugin name under which this manager registers on an orchestrator. */
+    public const PLUGIN_NAME = "snapshot_session";
+
     private ?Storage $storage;
 
     /** Raw (pre-namespace) storage, so stash data outside the session namespace stays reachable. */
@@ -35,12 +44,21 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     /** @var \WeakMap<Agent, array{load: bool, save: bool}> */
     private \WeakMap $agents;
 
-    /** @param callable(Agent): bool|null $snapshotTrigger */
+    /** @var array<string, Graph|Swarm> Orchestrators initialized with this manager, by id. */
+    private array $multiAgentOrchestrators = [];
+
+    /** @var array<string, true> Orchestrator ids restored this process, keyed by id. */
+    private array $multiAgentRestoredIds = [];
+
+    /**
+     * @param callable(Agent): bool|null $snapshotTrigger
+     */
     public function __construct(
         private readonly string $sessionId = 'default-session',
         Storage|string|null $storage = null,
         private readonly SaveLatestStrategy $saveLatestOn = SaveLatestStrategy::Invocation,
         ?callable $snapshotTrigger = null,
+        private readonly MultiAgentSaveLatestStrategy $multiAgentSaveLatestOn = MultiAgentSaveLatestStrategy::Node,
     ) {
         Identifier::validate($sessionId);
         $storage = is_string($storage) ? new LocalFileStorage($storage) : $storage;
@@ -182,6 +200,9 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     public function save(string $sessionId, Snapshot $snapshot, ?string $snapshotId = null): string
     {
         $this->assertSession($sessionId);
+        if ($snapshot->scope === Snapshot::SCOPE_MULTI_AGENT) {
+            return $this->saveMultiAgentScope($snapshot, $snapshotId);
+        }
         $agentId = $this->onlyAgentId();
         $id = $snapshotId === '__latest__' ? null : ($snapshotId ?? Identifier::uuid7());
         $this->resolvedStorage()->write($this->key($agentId, $id), $this->encode($snapshot));
@@ -192,6 +213,21 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     public function load(string $sessionId, string $snapshotId): Snapshot
     {
         $this->assertSession($sessionId);
+        if ($this->usesMultiAgentScope()) {
+            if ($snapshotId !== '__latest__') {
+                throw new \InvalidArgumentException(
+                    'Multi-agent snapshots are latest-only; there is no immutable history to load.',
+                );
+            }
+            $data = $this->resolvedStorage()->read(
+                $this->multiAgentKey($this->onlyMultiAgentId()),
+            );
+            if ($data === null) {
+                throw new SnapshotException('Requested session snapshot does not exist.');
+            }
+
+            return $this->decode($data);
+        }
         $data = $this->resolvedStorage()->read($this->key($this->onlyAgentId(), $snapshotId === '__latest__' ? null : $snapshotId));
         if ($data === null) {
             throw new SnapshotException('Requested session snapshot does not exist.');
@@ -203,6 +239,12 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     public function loadLatest(string $sessionId): ?Snapshot
     {
         $this->assertSession($sessionId);
+        if ($this->usesMultiAgentScope()) {
+            $data = $this->resolvedStorage()->read(
+                $this->multiAgentKey($this->onlyMultiAgentId()),
+            );
+            return $data === null ? null : $this->decode($data);
+        }
         $data = $this->resolvedStorage()->read($this->key($this->onlyAgentId()));
         return $data === null ? null : $this->decode($data);
     }
@@ -211,6 +253,10 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     public function list(string $sessionId): array
     {
         $this->assertSession($sessionId);
+        if ($this->usesMultiAgentScope()) {
+            // Orchestrators are latest-only: no immutable history to list.
+            return [];
+        }
         return array_reverse($this->listSnapshotIds($this->onlyAgentId()));
     }
 
@@ -226,6 +272,307 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     public function deleteSession(): void
     {
         $this->delete($this->sessionId);
+    }
+
+    // -- Multi-agent persistence (Graph/Swarm, upstream 5d5ffd2b) --
+
+    public function name(): string
+    {
+        return self::PLUGIN_NAME;
+    }
+
+    /**
+     * Wire orchestrator snapshot persistence at init.
+     *
+     * An orchestrator has no agent to lazily resolve storage from, so storage must be
+     * provided in the constructor. Mirrors upstream `_init_multi_agent`.
+     */
+    public function initializeMultiAgent(MultiAgentOrchestrator $orchestrator): void
+    {
+        if (!$orchestrator instanceof Graph && !$orchestrator instanceof Swarm) {
+            throw new \InvalidArgumentException(
+                'Snapshot session persistence supports Graph and Swarm orchestrators.',
+            );
+        }
+
+        if ($this->storage === null) {
+            throw new \RuntimeException(
+                'SnapshotSessionManager requires a storage backend for multi-agent orchestrators. '
+                . 'Provide storage in the constructor.',
+            );
+        }
+
+        $this->multiAgentOrchestrators[$orchestrator->id()] = $orchestrator;
+    }
+
+    /**
+     * Lifecycle hooks this manager contributes to an orchestrator.
+     *
+     * The before-invocation hook restores the orchestrator's persisted state lazily, once
+     * per orchestrator; the node-stop hook (registered under the default "node" strategy)
+     * saves after each node; the after-invocation hook always saves when the invocation
+     * ends. Mirrors upstream `_init_multi_agent` hook registration.
+     *
+     * @return array<string, callable(MultiAgentEvent): void>
+     */
+    public function hooks(): array
+    {
+        $hooks = [
+            'multiAgentBeforeInvocation' => function (MultiAgentEvent $event): void {
+                $orchestrator = $this->eventOrchestrator($event);
+                if (
+                    $orchestrator === null ||
+                    isset($this->multiAgentRestoredIds[$orchestrator->id()])
+                ) {
+                    return;
+                }
+
+                // Restore runs once per orchestrator, lazily on its first invocation,
+                // rather than on every invocation.
+                $this->multiAgentRestoredIds[$orchestrator->id()] = true;
+                $this->restoreMultiAgentSnapshot($orchestrator);
+            },
+            'multiAgentAfterInvocation' => function (MultiAgentEvent $event): void {
+                $orchestrator = $this->eventOrchestrator($event);
+                if ($orchestrator !== null) {
+                    $this->saveMultiAgentSnapshot($orchestrator);
+                }
+            },
+        ];
+
+        if ($this->multiAgentSaveLatestOn === MultiAgentSaveLatestStrategy::Node) {
+            $hooks['multiAgentNodeStop'] = function (MultiAgentEvent $event): void {
+                $orchestrator = $this->eventOrchestrator($event);
+                if ($orchestrator !== null) {
+                    $this->saveMultiAgentSnapshot($orchestrator);
+                }
+            };
+        }
+
+        return $hooks;
+    }
+
+    /**
+     * Capture the orchestrator and overwrite its `snapshot_latest`.
+     *
+     * The public multi-agent counterpart of {@see saveSnapshot()}, mirroring upstream
+     * `_save_multi_agent_latest`.
+     */
+    public function saveMultiAgentSnapshot(Graph|Swarm $orchestrator): void
+    {
+        $snapshot = MultiAgentSnapshot::takeSnapshot($orchestrator);
+        $snapshot = $this->includeMultiAgentStashData($orchestrator, $snapshot);
+        $this->resolvedStorage()->write(
+            $this->multiAgentKey($orchestrator->id()),
+            $this->encode($snapshot),
+        );
+    }
+
+    /**
+     * Load an orchestrator's latest snapshot into it. Returns false if none exists.
+     *
+     * The public multi-agent counterpart of {@see restoreSnapshot()}, mirroring upstream
+     * `_restore_multi_agent`.
+     */
+    public function restoreMultiAgentSnapshot(Graph|Swarm $orchestrator): bool
+    {
+        $data = $this->resolvedStorage()->read(
+            $this->multiAgentKey($orchestrator->id()),
+        );
+        if ($data === null) {
+            return false;
+        }
+
+        $snapshot = $this->decode($data);
+        MultiAgentSnapshot::loadSnapshot($orchestrator, $snapshot);
+        $this->restoreMultiAgentStashData($orchestrator, $snapshot);
+
+        return true;
+    }
+
+    /**
+     * Persist a multi-agent-scope snapshot through the shared SessionManager API.
+     *
+     * Orchestrators are latest-only, so the snapshot is always written to
+     * `snapshot_latest` under the orchestrator id embedded in the snapshot data.
+     */
+    private function saveMultiAgentScope(
+        Snapshot $snapshot,
+        ?string $snapshotId,
+    ): string {
+        if ($snapshotId !== null && $snapshotId !== '__latest__') {
+            throw new \InvalidArgumentException(
+                'Multi-agent snapshots are latest-only; there is no immutable history to write.',
+            );
+        }
+
+        $this->resolvedStorage()->write(
+            $this->multiAgentKey($this->multiAgentSnapshotOrchestratorId($snapshot)),
+            $this->encode($snapshot),
+        );
+
+        return '__latest__';
+    }
+
+    /**
+     * Include member-agent stash data in a multi-agent snapshot during save.
+     *
+     * Mirrors the agent-side inline/external split: a member with durable stash storage
+     * contributes only a lightweight external reference, and a member with an ephemeral
+     * stash contributes its entries inline under its member id. Errors from takeSnapshot
+     * propagate so a snapshot is never persisted missing stash data.
+     */
+    private function includeMultiAgentStashData(
+        Graph|Swarm $orchestrator,
+        Snapshot $snapshot,
+    ): Snapshot {
+        $inlineEntries = [];
+        $durableType = null;
+        foreach ($this->orchestratorMembers($orchestrator) as $memberId => $member) {
+            if (!$member instanceof Agent) {
+                continue;
+            }
+
+            $contextManager = $member->contextManager();
+            if ($contextManager === null) {
+                continue;
+            }
+
+            $stash = $contextManager->stash();
+            if ($stash === null) {
+                continue;
+            }
+
+            if ($contextManager->stashIsDurable()) {
+                $durableType ??= $stash->storageTypeName();
+                continue;
+            }
+
+            $memberEntries = $stash->takeSnapshot();
+            if ($memberEntries !== []) {
+                $inlineEntries[$memberId] = $memberEntries;
+            }
+        }
+
+        if ($inlineEntries !== []) {
+            return $snapshot->withAppData([
+                ...$snapshot->appData,
+                'stash' => [
+                    'location' => 'inline',
+                    'entries' => $inlineEntries,
+                ],
+            ]);
+        }
+
+        if ($durableType !== null) {
+            return $snapshot->withAppData([
+                ...$snapshot->appData,
+                'stash' => [
+                    'location' => 'external',
+                    'storage_type' => $durableType,
+                ],
+            ]);
+        }
+
+        return $snapshot;
+    }
+
+    /**
+     * Restore member-agent stash data from a multi-agent snapshot.
+     *
+     * Storage errors are swallowed so a stash failure never prevents session restore,
+     * mirroring the agent-side restore semantics.
+     */
+    private function restoreMultiAgentStashData(
+        Graph|Swarm $orchestrator,
+        Snapshot $snapshot,
+    ): void {
+        $stashData = $snapshot->appData['stash'] ?? null;
+        if (!is_array($stashData) || ($stashData['location'] ?? null) !== 'inline') {
+            return;
+        }
+
+        $entries = $stashData['entries'] ?? null;
+        if (!is_array($entries)) {
+            return;
+        }
+
+        $members = $this->orchestratorMembers($orchestrator);
+        foreach ($entries as $memberId => $memberEntries) {
+            if (
+                !is_string($memberId) ||
+                !is_array($memberEntries) ||
+                !isset($members[$memberId])
+            ) {
+                continue;
+            }
+
+            $member = $members[$memberId];
+            if (!$member instanceof Agent) {
+                continue;
+            }
+
+            $stash = $member->contextManager()?->stash();
+            if ($stash === null) {
+                continue;
+            }
+
+            try {
+                $stash->loadSnapshot($memberEntries);
+            } catch (\Throwable) {
+                // Never break session restore over a stash failure.
+            }
+        }
+    }
+
+    /** @return array<string, Agent|MultiAgentOrchestrator> */
+    private function orchestratorMembers(Graph|Swarm $orchestrator): array
+    {
+        return $orchestrator instanceof Graph
+            ? $orchestrator->nodes()
+            : $orchestrator->agents();
+    }
+
+    private function eventOrchestrator(MultiAgentEvent $event): Graph|Swarm|null
+    {
+        if ($event->source instanceof Graph || $event->source instanceof Swarm) {
+            return $event->source;
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether this manager serves a multi-agent scope rather than registered agents.
+     */
+    private function usesMultiAgentScope(): bool
+    {
+        return count($this->agents) === 0 && $this->multiAgentOrchestrators !== [];
+    }
+
+    private function onlyMultiAgentId(): string
+    {
+        if (count($this->multiAgentOrchestrators) !== 1) {
+            throw new \LogicException(
+                'Use orchestrator-scoped snapshot methods when a session manager is shared by multiple orchestrators.',
+            );
+        }
+
+        return (string) array_key_first($this->multiAgentOrchestrators);
+    }
+
+    private function multiAgentSnapshotOrchestratorId(Snapshot $snapshot): string
+    {
+        $data = $snapshot->data();
+        $orchestratorId =
+            $data['orchestratorId'] ?? ($data['orchestrator_id'] ?? null);
+        if (!is_string($orchestratorId) || $orchestratorId === '') {
+            throw new SnapshotException(
+                'Multi-agent snapshot data must carry an orchestrator id.',
+            );
+        }
+
+        return $orchestratorId;
     }
 
     private function resolvedStorage(): Storage
@@ -358,6 +705,21 @@ final class SnapshotSessionManager implements LifecycleSessionManager
         return $this->sessionId . '/scopes/agent/' . Identifier::validate($agentId) . '/snapshots/';
     }
 
+    /**
+     * Storage key for an orchestrator's `snapshot_latest`.
+     *
+     * Mirrors upstream `_multi_agent_latest_key`: byte-identical on-disk layout under the
+     * shared "session" namespace, scoped to `scopes/multiAgent/`. Orchestrators are
+     * latest-only, so there is no immutable-history key.
+     */
+    private function multiAgentKey(string $orchestratorId): string
+    {
+        return $this->sessionId
+            . '/scopes/multiAgent/'
+            . Identifier::validate($orchestratorId)
+            . '/snapshots/snapshot_latest.json';
+    }
+
     private function key(string $agentId, ?string $snapshotId = null): string
     {
         if ($snapshotId !== null) {
@@ -376,7 +738,12 @@ final class SnapshotSessionManager implements LifecycleSessionManager
     private function encode(Snapshot $snapshot): string
     {
         $data = $snapshot->toStorageArray();
-        $data['data']['conversation_manager_class'] = $snapshot->conversationManagerClass;
+        // The conversation-manager class rides inside data for agent-scope snapshots
+        // (the legacy storage shape); a multi-agent snapshot's data is the orchestrator
+        // envelope and must not be extended.
+        if ($snapshot->scope === Snapshot::SCOPE_AGENT) {
+            $data['data']['conversation_manager_class'] = $snapshot->conversationManagerClass;
+        }
         return Json::encode(SessionCodec::encode($data));
     }
 

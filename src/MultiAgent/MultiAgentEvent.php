@@ -9,6 +9,7 @@ final readonly class MultiAgentEvent implements \JsonSerializable
     public function __construct(
         public string $type,
         public mixed $data = null,
+        public readonly ?MultiAgentOrchestrator $source = null,
     ) {
         if ($type === "") {
             throw new \InvalidArgumentException(

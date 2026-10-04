@@ -9,6 +9,7 @@ use Strands\Agent\Agent;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
+use Strands\Session\SnapshotSessionManager;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\ToolContext;
 
@@ -54,6 +55,8 @@ final readonly class Swarm implements MultiAgentOrchestrator
 
     private RestoredMultiAgentState $restoredState;
 
+    private LatestRunState $latestRunState;
+
     /**
      * @param list<Agent|MultiAgentOrchestrator>|array<string, Agent|MultiAgentOrchestrator> $agents
      * @param (callable(SwarmMemberResult, SwarmContext): ?SwarmHandoff)|null $handoffDecider
@@ -80,6 +83,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         ?int $maxHandoffs = null,
         ?int $maxIterations = null,
         array $plugins = [],
+        private readonly ?SnapshotSessionManager $sessionManager = null,
     ) {
         if ($agents === []) {
             throw new \InvalidArgumentException(
@@ -191,6 +195,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         $this->seedSharedContext = $this->initialSharedContext->copy();
         $this->injectCoordinationTools = $injectCoordinationTools;
         $this->restoredState = new RestoredMultiAgentState();
+        $this->latestRunState = new LatestRunState();
 
         foreach ($plugins as $plugin) {
             if (!$plugin instanceof MultiAgentPlugin) {
@@ -200,6 +205,12 @@ final readonly class Swarm implements MultiAgentOrchestrator
             }
 
             $this->hooks->addPlugin($plugin, $this);
+        }
+
+        // The snapshot session manager wires its hooks at this init point, mirroring
+        // upstream's MultiAgentInitializedEvent registration on the swarm's hook registry.
+        if ($this->sessionManager !== null) {
+            $this->hooks->addPlugin($this->sessionManager, $this);
         }
     }
 
@@ -266,7 +277,22 @@ final readonly class Swarm implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
+        // Lifecycle hooks run before the run consumes restored state, mirroring upstream
+        // `5d5ffd2b`: the before-invocation event is dispatched before the orchestrator reads
+        // its in-memory state, so a snapshot session manager restores the persisted state
+        // lazily on this first invocation and the resume machinery applies it (together with
+        // the caller's interrupt response) instead of starting from scratch.
+        yield $this->event("multiAgentBeforeInvocation", [
+            "type" => "swarm",
+            "id" => $this->swarmId,
+            "input" => ExecutionSupport::inputToText($input),
+            "restored" => $this->restoredState->payload() !== null,
+        ]);
+
         $restored = $this->restoredState->consume();
+        if ($restored === null) {
+            $this->latestRunState->clear();
+        }
         $history = $this->restoredSwarmHistory($restored);
         $sharedOutputs = $this->restoredSharedOutputs($restored, $history);
         $shared = $this->restoredSharedContext($restored) ?? $this->seedSharedContext->copy();
@@ -317,13 +343,6 @@ final readonly class Swarm implements MultiAgentOrchestrator
             $visited[$memberResult->memberId] = true;
         }
         $startedAt = microtime(true);
-
-        yield $this->event("multiAgentBeforeInvocation", [
-            "type" => "swarm",
-            "id" => $this->swarmId,
-            "input" => ExecutionSupport::inputToText($input),
-            "restored" => $restored !== null,
-        ]);
 
         if ($completedReplay) {
             return yield from $this->finish(
@@ -455,6 +474,20 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 $currentMemberId,
                 "output",
                 $memberResult->text(),
+            );
+
+            // Commit the mid-run state before the node-stop event so lifecycle hooks
+            // (snapshot session persistence under the "node" strategy) capture live
+            // state rather than a stale or empty serialization.
+            $this->latestRunState->record(
+                $this->result(
+                    $history,
+                    $sharedOutputs,
+                    $handoffs,
+                    MultiAgentStatus::Executing,
+                    null,
+                    $shared,
+                ),
             );
 
             yield $this->event("multiAgentNodeStop", [
@@ -623,6 +656,11 @@ final readonly class Swarm implements MultiAgentOrchestrator
             $shared,
         );
 
+        // Commit the final result before the after-invocation hooks run, so snapshot
+        // session persistence captures the completed state, mirroring upstream ordering
+        // (AfterMultiAgentInvocationEvent fires after the final state is settled).
+        $this->latestRunState->record($result);
+
         if ($detail instanceof MultiAgentEvent) {
             yield $detail;
         }
@@ -640,6 +678,14 @@ final readonly class Swarm implements MultiAgentOrchestrator
     /** @return array<string, mixed> */
     public function serializeState(?SwarmResult $result = null): array
     {
+        if ($result === null) {
+            // Prefer the latest committed run state (mid- or post-run) over re-serializing
+            // a restored payload, mirroring upstream reading its live SwarmState.
+            $live = $this->latestRunState->latest();
+            if ($live instanceof SwarmResult) {
+                $result = $live;
+            }
+        }
         $restored = $result === null ? $this->restoredState->payload() : null;
         $memberResults =
             $result instanceof SwarmResult
@@ -739,6 +785,9 @@ final readonly class Swarm implements MultiAgentOrchestrator
             );
         }
 
+        // A restored payload replaces the committed run state, mirroring upstream
+        // deserialize_state overwriting the live SwarmState.
+        $this->latestRunState->clear();
         $this->restoredState->restore($payload);
     }
 
@@ -1396,7 +1445,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
 
     private function event(string $type, mixed $data = null): MultiAgentEvent
     {
-        $event = new MultiAgentEvent($type, $data);
+        $event = new MultiAgentEvent($type, $data, $this);
         $this->hooks->dispatch($event);
 
         return $event;

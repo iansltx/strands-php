@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\MultiAgent;
 
 use Strands\Agent\Agent;
+use Strands\Session\SnapshotSessionManager;
 
 final class GraphBuilder
 {
@@ -34,6 +35,8 @@ final class GraphBuilder
     private bool $resetOnRevisit = false;
 
     private ?SharedContext $sharedContext = null;
+
+    private ?SnapshotSessionManager $sessionManager = null;
 
     public static function create(): self
     {
@@ -172,6 +175,31 @@ final class GraphBuilder
         return $this;
     }
 
+    /**
+     * Attach a snapshot session manager to the built graph.
+     *
+     * Mirrors upstream `set_session_manager`: the orchestrator (not its member agents)
+     * owns session persistence.
+     */
+    public function sessionManager(
+        ?SnapshotSessionManager $sessionManager,
+    ): self {
+        $this->sessionManager = $sessionManager;
+
+        return $this;
+    }
+
+    /**
+     * Attach a snapshot session manager to the built graph.
+     *
+     * Upstream alias for `set_session_manager`.
+     */
+    public function setSessionManager(
+        ?SnapshotSessionManager $sessionManager,
+    ): self {
+        return $this->sessionManager($sessionManager);
+    }
+
     public function setNodeTimeout(float $seconds): self
     {
         return $this->nodeTimeout($seconds);
@@ -253,6 +281,7 @@ final class GraphBuilder
             resetOnRevisit: $this->resetOnRevisit,
             sharedContext: $this->sharedContext,
             entryNodeIds: $this->entryNodeIds,
+            sessionManager: $this->sessionManager,
         );
     }
 

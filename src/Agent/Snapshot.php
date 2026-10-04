@@ -633,10 +633,9 @@ final readonly class Snapshot implements \JsonSerializable
         array $state = [],
         ?array $appData = null,
     ): self {
-        $data = ["orchestratorId" => $orchestratorId];
-        if ($state !== []) {
-            $data["state"] = $state;
-        }
+        // Upstream always embeds the serialized orchestrator state under `state`, even
+        // when it is empty, so loaders can rely on the key being present.
+        $data = ["orchestratorId" => $orchestratorId, "state" => $state];
 
         return new self(
             messages: [],
