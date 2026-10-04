@@ -62,6 +62,7 @@ final class McpConfigLoader
                     self::buildTransport(
                         $server,
                         $clientConfig->requestTimeoutSeconds,
+                        $name,
                     ),
                     $clientConfig,
                     $continueOnError,
@@ -187,6 +188,7 @@ final class McpConfigLoader
     private static function buildTransport(
         array $server,
         int $timeoutSeconds,
+        string $name,
     ): McpTransport {
         $hasCommand = array_key_exists("command", $server);
         $hasUrl = array_key_exists("url", $server);
@@ -205,8 +207,8 @@ final class McpConfigLoader
             "http",
             "streamable-http",
             "streamable_http"
-                => self::buildHttpTransport($server, $timeoutSeconds),
-            "sse" => self::buildSseTransport($server, $timeoutSeconds),
+                => self::buildHttpTransport($server, $timeoutSeconds, $name),
+            "sse" => self::buildSseTransport($server, $timeoutSeconds, $name),
             null => throw new \InvalidArgumentException(
                 'MCP server config must include either "command" or "url".',
             ),
@@ -238,6 +240,7 @@ final class McpConfigLoader
     private static function buildHttpTransport(
         array $server,
         int $timeoutSeconds,
+        string $name,
     ): HttpMcpTransport {
         return new HttpMcpTransport(
             self::requiredInterpolatedString(
@@ -247,6 +250,7 @@ final class McpConfigLoader
             ),
             headers: self::optionalInterpolatedStringMap($server, "headers"),
             timeoutSeconds: $timeoutSeconds,
+            credentials: self::buildCredentials($server, $name),
         );
     }
 
@@ -254,6 +258,7 @@ final class McpConfigLoader
     private static function buildSseTransport(
         array $server,
         int $timeoutSeconds,
+        string $name,
     ): SseMcpTransport {
         return new SseMcpTransport(
             self::requiredInterpolatedString(
@@ -263,7 +268,51 @@ final class McpConfigLoader
             ),
             headers: self::optionalInterpolatedStringMap($server, "headers"),
             timeoutSeconds: $timeoutSeconds,
+            credentials: self::buildCredentials($server, $name),
         );
+    }
+
+    /**
+     * Build OAuth client credentials from a server entry's `auth` key.
+     *
+     * `auth` holds client credentials for the OAuth machine-to-machine
+     * (client_credentials grant) and is only supported for HTTP transports.
+     *
+     * @param array<string, mixed> $server
+     */
+    private static function buildCredentials(
+        array $server,
+        string $name,
+    ): ?McpOAuthCredentials {
+        if (!array_key_exists("auth", $server)) {
+            return null;
+        }
+
+        if ($server["auth"] === null) {
+            return null;
+        }
+
+        if (
+            !is_array($server["auth"])
+            || ($server["auth"] !== [] && array_is_list($server["auth"]))
+        ) {
+            throw new \InvalidArgumentException(
+                sprintf(
+                    "server '%s': 'auth' must be an object with 'client_id' and 'client_secret'",
+                    $name,
+                ),
+            );
+        }
+
+        /** @var array<string, mixed> $auth */
+        $auth = [];
+        /** @var mixed $value */
+        foreach ($server["auth"] as $authKey => $value) {
+            $authKey = (string) $authKey;
+            $auth[$authKey] = is_string($value) ? self::interpolateEnv($value) : $value;
+        }
+
+        return McpOAuthCredentials::fromArray($auth, $name);
     }
 
     /** @param array<string, mixed> $server */

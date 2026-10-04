@@ -10,6 +10,12 @@ use Strands\Tools\ToolName;
 final readonly class McpClientConfig
 {
     /**
+     * The shared default for SEP-2322 multi round-trip input-required retries,
+     * matching the official SDKs.
+     */
+    public const DEFAULT_INPUT_REQUIRED_MAX_ROUNDS = 10;
+
+    /**
      * @param array<string, mixed> $clientInfo
      * @param array<string, mixed> $capabilities
      */
@@ -28,6 +34,10 @@ final readonly class McpClientConfig
         public ?HookRegistry $hooks = null,
         public ?McpTaskExecutionConfig $taskExecution = null,
         public bool $continueOnError = false,
+        public ?McpProgressHandler $progressHandler = null,
+        public ?McpToolsChangedHandler $onToolsChanged = null,
+        public bool $useServerDiscovery = false,
+        public int $inputRequiredMaxRounds = self::DEFAULT_INPUT_REQUIRED_MAX_ROUNDS,
     ) {
         if ($serverName === "") {
             throw new \InvalidArgumentException(
@@ -44,6 +54,12 @@ final readonly class McpClientConfig
         if ($protocolVersion === "") {
             throw new \InvalidArgumentException(
                 "MCP protocol version must not be empty.",
+            );
+        }
+
+        if ($inputRequiredMaxRounds < 1) {
+            throw new \InvalidArgumentException(
+                "MCP input-required round cap must be at least one round.",
             );
         }
 

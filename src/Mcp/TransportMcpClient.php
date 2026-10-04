@@ -9,12 +9,37 @@ use Strands\Types\PaginatedList;
 
 final class TransportMcpClient implements McpClient
 {
+    /**
+     * The finalized SEP-2663 tasks extension identifier.
+     *
+     * MCP 1.x advertises the legacy task capability under `tasks`; the 2026-07-28
+     * spec advertises finalized support through the extension registry instead.
+     */
+    public const TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
+
+    /** Round cap for SEP-2322 input-required retries. */
+    public const INPUT_REQUIRED_MAX_ROUNDS = McpClientConfig::DEFAULT_INPUT_REQUIRED_MAX_ROUNDS;
+
+    /** Verbatim upstream cancellation wording for a locally cancelled call. */
+    public const CANCELLED_MESSAGE =
+        "Tool execution cancelled locally; remote execution may have continued";
+
+    /** Verbatim upstream reason sent with notifications/cancelled. */
+    public const CANCELLED_REASON = "Strands agent invocation cancelled";
+
     private ?McpInitializeResult $initializeResult = null;
 
     /** @var array<string, string> */
     private array $toolTaskSupport = [];
 
     private bool $closed = false;
+
+    /** @var list<McpTool>|null */
+    private ?array $loadedTools = null;
+
+    private ?McpProgressHandler $activeProgressHandler = null;
+
+    private ?string $activeProgressToken = null;
 
     public function __construct(
         private McpTransport $transport,
@@ -36,9 +61,7 @@ final class TransportMcpClient implements McpClient
         }
 
         $this->closed = false;
-        $result = McpInitializeResult::fromArray(
-            $this->request("initialize", $this->config->initializeParams()),
-        );
+        $result = $this->negotiateSession();
         $this->initializeResult = $result;
 
         if ($this->transport instanceof McpNotificationTransport) {
@@ -51,6 +74,31 @@ final class TransportMcpClient implements McpClient
         );
 
         return $result;
+    }
+
+    /**
+     * Probe `server/discover` (SEP-2575), falling back to the legacy
+     * `initialize` handshake for pre-2026 servers.
+     */
+    private function negotiateSession(): McpInitializeResult
+    {
+        if ($this->config->useServerDiscovery) {
+            try {
+                $this->initializeResult = McpInitializeResult::fromArray(
+                    $this->request("server/discover"),
+                );
+
+                return $this->initializeResult;
+            } catch (McpProtocolException $exception) {
+                if (!in_array($exception->jsonRpcCode, [-32601, -32000], true)) {
+                    throw $exception;
+                }
+            }
+        }
+
+        return McpInitializeResult::fromArray(
+            $this->request("initialize", $this->config->initializeParams()),
+        );
     }
 
     public function close(): void
@@ -66,6 +114,9 @@ final class TransportMcpClient implements McpClient
 
         $this->initializeResult = null;
         $this->toolTaskSupport = [];
+        $this->loadedTools = null;
+        $this->activeProgressHandler = null;
+        $this->activeProgressToken = null;
         $this->closed = true;
         $this->dispatchEvent("mcp.client.closed");
     }
@@ -111,7 +162,45 @@ final class TransportMcpClient implements McpClient
             $paginationToken = $page->paginationToken();
         } while ($paginationToken !== null);
 
+        $this->loadedTools = $tools;
+
         return $tools;
+    }
+
+    /**
+     * The tool list cached by the most recent {@see self::listTools()} call.
+     *
+     * @return list<McpTool>
+     */
+    public function cachedTools(): array
+    {
+        return $this->loadedTools ?? [];
+    }
+
+    /**
+     * Re-list every tool page after a list-changed notification and invoke the
+     * registered tools-changed handler with the previous and refreshed names.
+     *
+     * @return list<McpTool>
+     */
+    public function refreshTools(): array
+    {
+        $previousNames = array_map(
+            static fn(McpTool $tool): string => $tool->name,
+            $this->cachedTools(),
+        );
+        $refreshed = $this->listTools();
+        $this->dispatchEvent(
+            "mcp.tools.refreshed",
+            result: ["previousNames" => $previousNames, "tools" => $refreshed],
+        );
+
+        $handler = $this->config->onToolsChanged;
+        if ($handler !== null) {
+            $handler->handle($previousNames, $refreshed);
+        }
+
+        return $refreshed;
     }
 
     /** @return PaginatedList<McpTool> */
@@ -158,6 +247,8 @@ final class TransportMcpClient implements McpClient
         string $name,
         array $arguments,
         ?array $meta = null,
+        ?McpCancellationToken $cancellation = null,
+        ?McpProgressHandler $progress = null,
     ): McpToolResult {
         if ($name === "") {
             throw new \InvalidArgumentException(
@@ -165,17 +256,84 @@ final class TransportMcpClient implements McpClient
             );
         }
 
+        // A pre-set token cancels before the MCP request starts.
+        if ($cancellation !== null && $cancellation->isCancelled()) {
+            return $this->cancelledResult();
+        }
+
         if ($this->shouldUseTask($name)) {
             return $this->callToolAsTask($name, $arguments, $meta);
         }
 
+        $effectiveProgress = $progress ?? $this->config->progressHandler;
+        $previousHandler = $this->activeProgressHandler;
+        $previousToken = $this->activeProgressToken;
+        if ($effectiveProgress !== null) {
+            $this->activeProgressHandler = $effectiveProgress;
+            $this->activeProgressToken = $this->nextProgressToken();
+        }
+
         try {
-            return McpToolResult::fromArray(
-                $this->request(
-                    "tools/call",
-                    $this->toolCallParams($name, $arguments, $meta),
+            $result = McpToolResult::fromArray(
+                $this->driveInputRequired(
+                    fn (?array $responses, ?string $requestState): array => $this->callToolRound(
+                        $name,
+                        $arguments,
+                        $meta,
+                        $responses,
+                        $requestState,
+                    ),
                 ),
             );
+
+            // Cancellation observed while the request was in flight wins over a
+            // concurrently arriving result; the remote cancel is best-effort.
+            if ($cancellation !== null && $cancellation->isCancelled()) {
+                $this->notifyCancelled($name);
+
+                return $this->cancelledResult();
+            }
+
+            return $result;
+        } finally {
+            $this->activeProgressHandler = $previousHandler;
+            $this->activeProgressToken = $previousToken;
+        }
+    }
+
+    /**
+     * Send one `tools/call` round, carrying input responses and request state.
+     *
+     * @param array<string, mixed> $arguments
+     * @param array<string, mixed>|null $meta
+     * @param array<string, mixed>|null $inputResponses
+     * @return array<string, mixed>
+     */
+    private function callToolRound(
+        string $name,
+        array $arguments,
+        ?array $meta,
+        ?array $inputResponses,
+        ?string $requestState,
+    ): array {
+        $params = $this->toolCallParams($name, $arguments, $meta);
+        if ($this->activeProgressToken !== null) {
+            $params["_meta"] = array_replace(
+                $params["_meta"] ?? [],
+                ["progressToken" => $this->activeProgressToken],
+            );
+        }
+
+        if ($inputResponses !== null) {
+            $params["inputResponses"] = $inputResponses;
+        }
+
+        if ($requestState !== null) {
+            $params["requestState"] = $requestState;
+        }
+
+        try {
+            return $this->request("tools/call", $params);
         } catch (McpProtocolException $exception) {
             if (
                 $exception->jsonRpcCode === -32042 &&
@@ -186,6 +344,140 @@ final class TransportMcpClient implements McpClient
 
             throw $exception;
         }
+    }
+
+    /**
+     * Retry a request until it stops returning an input-required result.
+     *
+     * The 2026-07-28 spec (SEP-2322) replaced server-initiated requests with
+     * multi round-trip requests: instead of sending `elicitation/create` back to
+     * the client mid-call, the server returns an input-required result from
+     * `tools/call`, `prompts/get`, or `resources/read`, and the client resolves
+     * the embedded input requests and retries the call carrying the responses
+     * and the echoed opaque request state.
+     *
+     * @param callable(array<string, mixed>|null, string|null): array<string, mixed> $callOnce
+     * @return array<string, mixed>
+     */
+    private function driveInputRequired(callable $callOnce): array
+    {
+        $result = $callOnce(null, null);
+        for ($round = 0; $round < $this->config->inputRequiredMaxRounds; $round++) {
+            if (!$this->isInputRequired($result)) {
+                return $result;
+            }
+
+            $responses = [];
+            foreach ($this->inputRequests($result) as $key => $request) {
+                $responses[$key] = $this->resolveInputRequest($request);
+            }
+
+            $result = $callOnce(
+                $responses === [] ? null : $responses,
+                $this->requestState($result),
+            );
+        }
+
+        if ($this->isInputRequired($result)) {
+            throw new McpInputRequiredRoundsExceededException(
+                $this->config->inputRequiredMaxRounds,
+            );
+        }
+
+        return $result;
+    }
+
+    /** @param array<string, mixed> $result */
+    private function isInputRequired(array $result): bool
+    {
+        // A state-only result (no embedded requests) is still an input-required
+        // result: it asks the client to poll, so it must not be mistaken for a
+        // terminal response.
+        return array_key_exists("inputRequests", $result) ||
+            array_key_exists("input_requests", $result) ||
+            $this->requestState($result) !== null;
+    }
+
+    /** @param array<string, mixed> $result */
+    private function requestState(array $result): ?string
+    {
+        $state = $result["requestState"] ?? ($result["request_state"] ?? null);
+
+        return is_string($state) && $state !== "" ? $state : null;
+    }
+
+    /**
+     * @param array<string, mixed> $result
+     * @return array<string, McpElicitationRequest>
+     */
+    private function inputRequests(array $result): array
+    {
+        $requests = $result["inputRequests"] ?? ($result["input_requests"] ?? []);
+        if (!is_array($requests)) {
+            return [];
+        }
+
+        $parsed = [];
+        foreach ($requests as $key => $request) {
+            if (!is_array($request)) {
+                continue;
+            }
+
+            /** @var array<string, mixed> $request */
+            $parsed[(string) $key] = McpElicitationRequest::fromArray($request);
+        }
+
+        return $parsed;
+    }
+
+    /** @return array<string, mixed> */
+    private function resolveInputRequest(McpElicitationRequest $request): array
+    {
+        $handler = $this->config->elicitationHandler;
+        if ($handler === null) {
+            throw new McpProtocolException(
+                0,
+                "MCP server requested additional input but no elicitation handler is configured.",
+                $request->toArray(),
+            );
+        }
+
+        return $handler->handle($request)->toArray();
+    }
+
+    private function cancelledResult(): McpToolResult
+    {
+        return new McpToolResult(
+            content: [new TextBlock(self::CANCELLED_MESSAGE)],
+            isError: true,
+            metadata: ["cancelled" => true],
+        );
+    }
+
+    private function notifyCancelled(string $name): void
+    {
+        if (!$this->transport instanceof McpNotificationTransport) {
+            return;
+        }
+
+        try {
+            $this->transport->notify("notifications/cancelled", [
+                "reason" => self::CANCELLED_REASON,
+            ]);
+        } catch (\Throwable $exception) {
+            $this->dispatchEvent(
+                "mcp.request.failed",
+                "notifications/cancelled",
+                ["tool" => $name],
+                null,
+                $exception,
+            );
+        }
+    }
+
+    private function nextProgressToken(): string
+    {
+        return 'strands-' . bin2hex(random_bytes(8));
     }
 
     /** @return PaginatedList<McpPrompt> */
@@ -229,11 +521,44 @@ final class TransportMcpClient implements McpClient
         }
 
         return McpPromptResult::fromArray(
-            $this->request("prompts/get", [
-                "name" => $name,
-                "arguments" => $arguments,
-            ]),
+            $this->driveInputRequired(
+                fn (?array $responses, ?string $requestState): array => $this->promptRound(
+                    $name,
+                    $arguments,
+                    $responses,
+                    $requestState,
+                ),
+            ),
         );
+    }
+
+    /**
+     * Send one `prompts/get` round, carrying input responses and request state.
+     *
+     * @param array<string, mixed> $arguments
+     * @param array<string, mixed>|null $inputResponses
+     * @return array<string, mixed>
+     */
+    private function promptRound(
+        string $name,
+        array $arguments,
+        ?array $inputResponses,
+        ?string $requestState,
+    ): array {
+        $params = [
+            "name" => $name,
+            "arguments" => $arguments,
+        ];
+
+        if ($inputResponses !== null) {
+            $params["inputResponses"] = $inputResponses;
+        }
+
+        if ($requestState !== null) {
+            $params["requestState"] = $requestState;
+        }
+
+        return $this->request("prompts/get", $params);
     }
 
     /** @param array<string, mixed> $arguments */
@@ -283,8 +608,38 @@ final class TransportMcpClient implements McpClient
         }
 
         return McpReadResourceResult::fromArray(
-            $this->request("resources/read", ["uri" => $uri]),
+            $this->driveInputRequired(
+                fn (?array $responses, ?string $requestState): array => $this->resourceRound(
+                    $uri,
+                    $responses,
+                    $requestState,
+                ),
+            ),
         );
+    }
+
+    /**
+     * Send one `resources/read` round, carrying input responses and request state.
+     *
+     * @param array<string, mixed>|null $inputResponses
+     * @return array<string, mixed>
+     */
+    private function resourceRound(
+        string $uri,
+        ?array $inputResponses,
+        ?string $requestState,
+    ): array {
+        $params = ["uri" => $uri];
+
+        if ($inputResponses !== null) {
+            $params["inputResponses"] = $inputResponses;
+        }
+
+        if ($requestState !== null) {
+            $params["requestState"] = $requestState;
+        }
+
+        return $this->request("resources/read", $params);
     }
 
     /** @return PaginatedList<McpResourceTemplate> */
@@ -416,6 +771,7 @@ final class TransportMcpClient implements McpClient
                 null,
                 $durationMs,
             );
+            $this->handleServerNotifications();
 
             return $result;
         } catch (\Throwable $exception) {
@@ -431,6 +787,79 @@ final class TransportMcpClient implements McpClient
 
             throw $exception;
         }
+    }
+
+    /**
+     * Drain and dispatch server-pushed notifications.
+     *
+     * A connection drop surfaces here rather than at the next request: the
+     * transport reports it, and callers waiting on the next wake-up see a
+     * failure instead of a silently stalled session.
+     */
+    private function handleServerNotifications(): void
+    {
+        if (!$this->transport instanceof McpServerNotificationTransport) {
+            return;
+        }
+
+        foreach ($this->transport->drainNotifications() as $notification) {
+            $this->dispatchEvent(
+                "mcp.server.notification",
+                $notification['method'],
+                $notification['params'],
+            );
+
+            $this->handleServerNotification(
+                $notification['method'],
+                $notification['params'],
+            );
+        }
+    }
+
+    /** @param array<string, mixed> $params */
+    private function handleServerNotification(string $method, array $params): void
+    {
+        if ($method === "notifications/progress") {
+            $this->handleProgress($params);
+
+            return;
+        }
+
+        if (
+            $method === "notifications/tools/list_changed" &&
+            $this->config->onToolsChanged !== null
+        ) {
+            try {
+                $this->refreshTools();
+            } catch (\Throwable $exception) {
+                $this->dispatchEvent(
+                    "mcp.request.failed",
+                    "tools/list",
+                    [],
+                    null,
+                    $exception,
+                );
+            }
+        }
+    }
+
+    /** @param array<string, mixed> $params */
+    private function handleProgress(array $params): void
+    {
+        $handler = $this->activeProgressHandler;
+        if ($handler === null) {
+            return;
+        }
+
+        $progress = McpProgress::fromArray($params);
+        if (
+            $this->activeProgressToken !== null &&
+            $progress->progressToken !== $this->activeProgressToken
+        ) {
+            return;
+        }
+
+        $handler->handle($progress);
     }
 
     /**
@@ -522,6 +951,11 @@ final class TransportMcpClient implements McpClient
     private function hasServerTaskSupport(): bool
     {
         $capabilities = $this->serverCapabilities();
+
+        if ($this->advertisesTasksExtension($capabilities)) {
+            return true;
+        }
+
         $tasks =
             $capabilities["tasks"] ??
             ($capabilities["experimental"]["tasks"] ?? null);
@@ -552,6 +986,21 @@ final class TransportMcpClient implements McpClient
         }
 
         return ($tools["call"] ?? false) === true;
+    }
+
+    /**
+     * Check the 2026-07-28 extension registry for finalized tasks support.
+     *
+     * @param array<string, mixed> $capabilities
+     */
+    private function advertisesTasksExtension(array $capabilities): bool
+    {
+        $extensions = $capabilities["extensions"] ?? null;
+        if (!is_array($extensions)) {
+            return false;
+        }
+
+        return array_key_exists(self::TASKS_EXTENSION, $extensions);
     }
 
     /** @param array<string, mixed> $response */
@@ -640,9 +1089,18 @@ final class TransportMcpClient implements McpClient
         return McpToolResult::fromArray($result);
     }
 
+    /**
+     * Resolve a `-32042` elicitation error into a tool-result payload.
+     *
+     * Returned in raw response shape rather than as an `McpToolResult` so the
+     * content block's `type` discriminator survives the round trip through
+     * {@see McpToolResult::fromArray()}.
+     *
+     * @return array<string, mixed>
+     */
     private function handleElicitation(
         McpProtocolException $exception,
-    ): McpToolResult {
+    ): array {
         $handler = $this->config->elicitationHandler;
         if ($handler === null) {
             throw $exception;
@@ -656,12 +1114,17 @@ final class TransportMcpClient implements McpClient
             ];
         }
 
-        return new McpToolResult(
-            content: [new TextBlock("MCP elicitation handled.")],
-            isError: true,
-            structuredContent: ["elicitations" => $responses],
-            metadata: ["mcpErrorCode" => $exception->jsonRpcCode],
-        );
+        return [
+            "content" => [
+                [
+                    "type" => "text",
+                    "text" => "MCP elicitation handled.",
+                ],
+            ],
+            "isError" => true,
+            "structuredContent" => ["elicitations" => $responses],
+            "metadata" => ["mcpErrorCode" => $exception->jsonRpcCode],
+        ];
     }
 
     /** @return list<McpElicitationRequest> */

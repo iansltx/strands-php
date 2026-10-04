@@ -24,13 +24,15 @@ interface McpClient
     ): PaginatedList;
 
     /**
-     * @param array<string, mixed> $arguments
-     * @param array<string, mixed>|null $meta
+         * @param array<string, mixed> $arguments
+         * @param array<string, mixed>|null $meta
      */
     public function callTool(
         string $name,
         array $arguments,
         ?array $meta = null,
+        ?McpCancellationToken $cancellation = null,
+        ?McpProgressHandler $progress = null,
     ): McpToolResult;
 
     /** @return PaginatedList<McpPrompt> */

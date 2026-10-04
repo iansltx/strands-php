@@ -9,11 +9,20 @@ use GuzzleHttp\ClientInterface;
 use Psr\Http\Message\ResponseInterface;
 use Strands\Support\Json;
 
-class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClosableTransport
+class HttpMcpTransport implements
+    McpTransport,
+    McpNotificationTransport,
+    McpClosableTransport,
+    McpServerNotificationTransport
 {
     private ClientInterface $client;
 
     private int $nextId = 1;
+
+    private ?McpOAuthTokenProvider $tokenProvider = null;
+
+    /** @var list<array{method: string, params: array<string, mixed>}> */
+    private array $notifications = [];
 
     /** @param array<string, string> $headers */
     public function __construct(
@@ -22,6 +31,7 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
         private readonly array $headers = [],
         private readonly int $timeoutSeconds = 30,
         private readonly string $acceptHeader = 'application/json',
+        ?McpOAuthCredentials $credentials = null,
     ) {
         if ($endpoint === '') {
             throw new \InvalidArgumentException('MCP HTTP endpoint must not be empty.');
@@ -38,6 +48,23 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
         }
 
         $this->client = $client ?? new Client();
+
+        if ($credentials !== null) {
+            $this->tokenProvider = new McpOAuthTokenProvider(
+                $this->endpoint,
+                $credentials,
+                $this->client,
+            );
+        }
+    }
+
+    /** @return list<array{method: string, params: array<string, mixed>}> */
+    public function drainNotifications(): array
+    {
+        $drained = $this->notifications;
+        $this->notifications = [];
+
+        return $drained;
     }
 
     /**
@@ -51,12 +78,15 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
         }
 
         $id = $this->nextId++;
-        $response = $this->sendJsonRpc([
-            'jsonrpc' => '2.0',
-            'id' => $id,
-            'method' => $method,
-            'params' => (object) $params,
-        ]);
+        $response = $this->sendJsonRpc(
+            [
+                'jsonrpc' => '2.0',
+                'id' => $id,
+                'method' => $method,
+                'params' => (object) $params,
+            ],
+            $id,
+        );
 
         if (isset($response['error']) && is_array($response['error'])) {
             $this->throwProtocolError($response['error']);
@@ -79,11 +109,15 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
             throw new \InvalidArgumentException('MCP JSON-RPC notification method must not be empty.');
         }
 
-        $this->sendJsonRpc([
-            'jsonrpc' => '2.0',
-            'method' => $method,
-            'params' => (object) $params,
-        ], expectsBody: false);
+        $this->sendJsonRpc(
+            [
+                'jsonrpc' => '2.0',
+                'method' => $method,
+                'params' => (object) $params,
+            ],
+            null,
+            expectsBody: false,
+        );
     }
 
     public function close(): void
@@ -94,8 +128,11 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */
-    protected function sendJsonRpc(array $payload, bool $expectsBody = true): array
-    {
+    protected function sendJsonRpc(
+        array $payload,
+        ?int $requestId = null,
+        bool $expectsBody = true,
+    ): array {
         $response = $this->client->request('POST', $this->endpoint, [
             'headers' => $this->requestHeaders(),
             'body' => Json::encode($payload),
@@ -116,24 +153,30 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
             throw new \RuntimeException('MCP HTTP response body was empty.');
         }
 
-        return $this->decodeResponseBody($response, $body);
+        return $this->decodeResponseBody($response, $body, $requestId);
     }
 
     /** @return array<string, string> */
     protected function requestHeaders(): array
     {
+        $auth = $this->tokenProvider?->authorizationHeaders() ?? [];
+
         return array_replace(
             [
                 'Accept' => $this->acceptHeader,
                 'Content-Type' => 'application/json',
             ],
+            $auth,
             $this->headers,
         );
     }
 
     /** @return array<string, mixed> */
-    private function decodeResponseBody(ResponseInterface $response, string $body): array
-    {
+    private function decodeResponseBody(
+        ResponseInterface $response,
+        string $body,
+        ?int $requestId = null,
+    ): array {
         $contentType = strtolower($response->getHeaderLine('Content-Type'));
         $trimmed = ltrim($body);
         if (
@@ -141,15 +184,21 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
             str_starts_with($trimmed, 'data:') ||
             str_starts_with($trimmed, 'event:')
         ) {
-            return $this->decodeSseBody($body);
+            return $this->decodeSseBody($body, $requestId);
         }
 
         return Json::decodeObject($body);
     }
 
-    /** @return array<string, mixed> */
-    private function decodeSseBody(string $body): array
+    /**
+     * Decode an SSE body, returning the event matching `$requestId` and
+     * queueing any server notifications seen along the way.
+     *
+     * @return array<string, mixed>
+     */
+    private function decodeSseBody(string $body, ?int $requestId): array
     {
+        $matched = null;
         $dataLines = [];
         $events = preg_split("/\r?\n/", $body);
         if ($events === false) {
@@ -160,9 +209,10 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
             $line = rtrim($line, "\r");
             if ($line === '') {
                 if ($dataLines !== []) {
-                    return Json::decodeObject(implode("\n", $dataLines));
+                    $matched = $this->acceptSseEvent(implode("\n", $dataLines), $requestId, $matched);
                 }
 
+                $dataLines = [];
                 continue;
             }
 
@@ -177,10 +227,50 @@ class HttpMcpTransport implements McpTransport, McpNotificationTransport, McpClo
         }
 
         if ($dataLines !== []) {
-            return Json::decodeObject(implode("\n", $dataLines));
+            $matched = $this->acceptSseEvent(implode("\n", $dataLines), $requestId, $matched);
+        }
+
+        if ($matched !== null) {
+            return $matched;
         }
 
         throw new \RuntimeException('MCP SSE response did not contain a data event.');
+    }
+
+    /**
+     * Fold one SSE payload into the running result.
+     *
+     * A payload carrying a `method` and no `id` is a server notification, so it
+     * is queued rather than returned. Otherwise it is the response for
+     * `$requestId` (or the only response, when no id was recorded).
+     *
+     * @param array<string, mixed>|null $matched
+     * @return array<string, mixed>|null
+     */
+    private function acceptSseEvent(
+        string $payload,
+        ?int $requestId,
+        ?array $matched,
+    ): ?array {
+        $message = Json::decodeObject($payload);
+
+        if (isset($message['method']) && !isset($message['id'])) {
+            $params = $message['params'] ?? [];
+            $method = $message['method'];
+            $this->notifications[] = [
+                'method' => is_string($method) ? $method : '',
+                'params' => is_array($params) ? $params : [],
+            ];
+
+            return $matched;
+        }
+
+        $id = $message['id'] ?? null;
+        if ($requestId !== null && $id !== $requestId) {
+            return $matched;
+        }
+
+        return $message;
     }
 
     /** @param array<string, mixed> $error */

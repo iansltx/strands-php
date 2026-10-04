@@ -222,6 +222,14 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             $this->assertBeforeDeadline($deadline);
             $char = fgetc($stream);
             if ($char === false) {
+                // A closed pipe means the server dropped the connection: surface
+                // it now rather than spinning until the request timeout expires.
+                if (feof($stream)) {
+                    throw new \RuntimeException(
+                        'Connection to the MCP server was closed.',
+                    );
+                }
+
                 usleep(1_000);
                 continue;
             }
@@ -242,6 +250,12 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             $this->assertBeforeDeadline($deadline);
             $chunk = fread($stream, max(1, $length - strlen($body)));
             if ($chunk === false || $chunk === '') {
+                if (feof($stream)) {
+                    throw new \RuntimeException(
+                        'Connection to the MCP server was closed.',
+                    );
+                }
+
                 usleep(1_000);
                 continue;
             }

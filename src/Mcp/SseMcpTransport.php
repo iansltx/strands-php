@@ -14,6 +14,7 @@ final class SseMcpTransport extends HttpMcpTransport
         ?ClientInterface $client = null,
         array $headers = [],
         int $timeoutSeconds = 30,
+        ?McpOAuthCredentials $credentials = null,
     ) {
         parent::__construct(
             $endpoint,
@@ -21,6 +22,7 @@ final class SseMcpTransport extends HttpMcpTransport
             $headers,
             $timeoutSeconds,
             'text/event-stream',
+            $credentials,
         );
     }
 }
