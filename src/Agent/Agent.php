@@ -744,7 +744,7 @@ final class Agent implements AgentBase
             $input,
         );
         $generator = $tool->stream(
-            new ToolContext($toolUse, $this, new StateStore()),
+            new ToolContext($toolUse, $this, new StateStore(), null, $this->interruptState),
         );
         foreach ($generator as $event) {
             if ($event instanceof ToolStreamEvent) {
@@ -1865,7 +1865,13 @@ final class Agent implements AgentBase
         }
 
         $generator = $tool->stream(
-            new ToolContext($toolUse, $this, $invocationState, $this->currentCancellationSignal()),
+            new ToolContext(
+                $toolUse,
+                $this,
+                $invocationState,
+                $this->currentCancellationSignal(),
+                $this->interruptState,
+            ),
         );
         foreach ($generator as $toolEvent) {
             if ($toolEvent instanceof ToolStreamEvent) {

@@ -33,6 +33,23 @@ final class InterruptState implements \JsonSerializable
     }
 
     /**
+     * Register the interrupt unless one with the same id is already live, setdefault-style:
+     * the returned interrupt is the live one, so callers raise against the same object
+     * that a resume() will later fill with the response.
+     */
+    public function registerIfAbsent(Interrupt $interrupt): Interrupt
+    {
+        $existing = $this->interrupts[$interrupt->id] ?? null;
+        if ($existing instanceof Interrupt) {
+            return $existing;
+        }
+
+        $this->interrupts[$interrupt->id] = $interrupt;
+
+        return $interrupt;
+    }
+
+    /**
      * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
      */
     public function resume(array $responses): void
