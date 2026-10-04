@@ -87,6 +87,19 @@ final class MiddlewareRegistry
     }
 
     /**
+     * Whether any handler is registered for the stage.
+     *
+     * The agent consults this to keep the middleware-free call paths byte-for-byte
+     * identical to the pre-middleware implementation (no context objects are built, no
+     * snapshots are taken), which is also the zero-overhead fast path upstream's
+     * {@see compose()} takes.
+     */
+    public function hasHandlers(MiddlewareStage $stage): bool
+    {
+        return ($this->handlers[$stage->name] ?? []) !== [];
+    }
+
+    /**
      * Compose all registered handlers for a stage into a single chain.
      *
      * Returns the terminal directly when no handlers are registered (zero-overhead fast

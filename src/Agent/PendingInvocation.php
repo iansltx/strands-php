@@ -18,6 +18,10 @@ final readonly class PendingInvocation
      * @param StructuredOutputRequest|null $structuredOutputRequest
      * @param list<ToolResultBlock> $toolResults
      * @param list<ToolUseBlock> $remainingToolUses
+     * @param PendingInvocation|null $resumedFrom For the `agent_stream` stage: the invocation this
+     *   one is replaying. An agent-stream middleware interrupt halts a whole pass, so resuming it
+     *   means re-running that pass — either the resume-mode invocation that was in flight
+     *   (`resumedFrom`) or the fresh-mode one rebuilt from `input`/`options` when there is none.
      */
     public function __construct(
         public string $stage,
@@ -31,6 +35,7 @@ final readonly class PendingInvocation
         public mixed $structuredOutput = null,
         public array $toolResults = [],
         public array $remainingToolUses = [],
+        public ?PendingInvocation $resumedFrom = null,
     ) {
     }
 }

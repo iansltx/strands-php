@@ -43,6 +43,11 @@ use Strands\Memory\MemoryManager;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Middleware\AgentStreamContext;
+use Strands\Middleware\ExecuteToolContext;
+use Strands\Middleware\InvokeModelContext;
+use Strands\Middleware\MiddlewareRegistry;
+use Strands\Middleware\MiddlewareStages;
 use Strands\Models\Model;
 use Strands\Models\StreamOptions;
 use Strands\Models\StreamResult;
@@ -82,6 +87,8 @@ final class Agent implements AgentBase
     private PluginRegistry $pluginRegistry;
 
     private Model $model;
+
+    private MiddlewareRegistry $middlewareRegistry;
 
     private EventLoopMetrics $eventLoopMetrics;
 
@@ -167,6 +174,7 @@ final class Agent implements AgentBase
             $this->pluginRegistry->add($this->contextManager);
         }
         $this->model = $this->pluginRegistry->decorateModel($config->model);
+        $this->middlewareRegistry = new MiddlewareRegistry();
         $this->eventLoopMetrics = new EventLoopMetrics();
         $this->messages = array_map($this->withMessageId(...), $config->messages);
         $this->storage = $config->storage ?? new InMemoryStorage();
@@ -219,6 +227,18 @@ final class Agent implements AgentBase
     public function model(): Model
     {
         return $this->model;
+    }
+
+    /**
+     * The middleware registry backing the invokeModel, executeTool, and agentStream stages.
+     *
+     * Internal surface for SDK components: upstream components reach into
+     * ``agent._middleware_registry`` directly, so plugins and vended integrations register
+     * their handlers here instead of declaring middleware as an agent constructor parameter.
+     */
+    public function middlewareRegistry(): MiddlewareRegistry
+    {
+        return $this->middlewareRegistry;
     }
 
     public function concurrentInvocationMode(): ConcurrentInvocationMode
@@ -435,10 +455,15 @@ final class Agent implements AgentBase
             $continuationMessages = null;
             while (true) {
                 $prompt = $continuationMessages !== null ? '' : $currentInput;
-                $invocation = $this->runFreshInvocation(
+                $invocation = $this->runPassWithMiddleware(
+                    $this->runFreshInvocation(
+                        $prompt,
+                        $options,
+                        continuationMessages: $continuationMessages,
+                    ),
                     $prompt,
                     $options,
-                    continuationMessages: $continuationMessages,
+                    null,
                 );
                 foreach ($invocation as $event) {
                     yield $this->emit($event);
@@ -551,9 +576,19 @@ final class Agent implements AgentBase
                 ),
             );
 
-            $invocation = $this->resumePendingInvocation(
-                $this->pendingInvocation,
-            );
+            $resumedPending = $this->pendingInvocation;
+            $resumedPass = $this->resumePendingInvocation($resumedPending);
+            // An agent_stream pending re-enters the stage in resumeAgentStreamPending(), which
+            // wraps the replayed pass itself (so its snapshot is taken after the restored state
+            // is loaded). Wrapping it here as well would run the chain twice per pass.
+            $invocation = $resumedPending->stage === 'agent_stream'
+                ? $resumedPass
+                : $this->runPassWithMiddleware(
+                    $resumedPass,
+                    $resumedPending->input,
+                    $resumedPending->options,
+                    $resumedPending,
+                );
             foreach ($invocation as $event) {
                 yield $this->emit($event);
             }
@@ -564,10 +599,16 @@ final class Agent implements AgentBase
                 $this->pendingContinuationMessages = null;
                 $currentInput = $this->resumeInput ?? '';
                 $this->resumeInput = null;
-                $freshInvocation = $this->runFreshInvocation(
-                    $continuationMessages !== null ? '' : $currentInput,
+                $prompt = $continuationMessages !== null ? '' : $currentInput;
+                $freshInvocation = $this->runPassWithMiddleware(
+                    $this->runFreshInvocation(
+                        $prompt,
+                        null,
+                        continuationMessages: $continuationMessages,
+                    ),
+                    $prompt,
                     null,
-                    continuationMessages: $continuationMessages,
+                    null,
                 );
                 foreach ($freshInvocation as $event) {
                     yield $this->emit($event);
@@ -1003,6 +1044,137 @@ final class Agent implements AgentBase
         );
     }
 
+    /**
+     * Run one whole invocation pass through the AgentStreamStage middleware chain.
+     *
+     * The agentStream stage is the outermost interception point: the pass generator IS the
+     * stage terminal, so the chain sees every event of the pass and returns the pass's
+     * {@see AgentResult}. ``$reinterrupts`` is the pending invocation this pass is replaying
+     * (null for a fresh pass) and is recorded on any agent-stream interrupt so a later resume
+     * can route back to this pass rather than restarting from the caller's input.
+     *
+     * Without registered handlers this is a pure pass-through, so the middleware-free path
+     * stays byte-for-byte identical to the pre-middleware one.
+     *
+     * @param Generator<int, object, mixed, AgentResult> $innerPass The pass to run, already
+     *   built but not yet started — its body runs as the chain terminal.
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>}|null $passInput
+     * @return Generator<int, object, mixed, AgentResult>
+     * @phpstan-impure
+     */
+    private function runPassWithMiddleware(
+        Generator $innerPass,
+        string|ContentBlock|array|null $passInput,
+        ?InvokeOptions $passOptions,
+        ?PendingInvocation $reinterrupts,
+    ): Generator {
+        if (!$this->middlewareRegistry->hasHandlers(MiddlewareStages::agentStream())) {
+            return yield from $innerPass;
+        }
+
+        $passStartSnapshot = $this->takeSnapshot();
+        $passProducedResult = false;
+
+        // Snapshot the interrupts BEFORE the pass so a gate's re-read after $next survives a
+        // tool cycle ending mid-pass and clearing the live map. Empty when not activated, so
+        // a dead cycle's retained response cannot resolve a fresh gate.
+        $interrupts = [];
+        if ($this->interruptState->isActivated()) {
+            foreach ($this->interruptState->all() as $interrupt) {
+                $interrupts[$interrupt->id] = $interrupt;
+            }
+        }
+
+        $context = new AgentStreamContext(
+            agent: $this,
+            messages: $this->messages,
+            invocationState: $this->activeInvocationState ?? new StateStore(),
+            interrupts: $interrupts,
+        );
+
+        $terminal = function (mixed $context) use ($innerPass, &$passProducedResult): Generator {
+            if (!$context instanceof AgentStreamContext) {
+                throw new \TypeError(sprintf(
+                    'AgentStream middleware must pass an AgentStreamContext, got %s.',
+                    get_debug_type($context),
+                ));
+            }
+
+            $result = yield from $innerPass;
+            if ($result instanceof AgentResult) {
+                // Only a result the pass itself produced means resuming would re-call the
+                // model and corrupt history; a middleware short-circuit replays harmlessly.
+                $passProducedResult = true;
+            }
+
+            return $result;
+        };
+
+        try {
+            $chain = $this->middlewareRegistry->invoke(
+                MiddlewareStages::agentStream(),
+                $context,
+                $terminal,
+            );
+            // Raw pass-through: stream()/streamResume() own event emission for a pass, so the
+            // chain must not emit as well (that would double-fire the callback handler).
+            foreach ($chain as $event) {
+                yield $event;
+            }
+
+            $result = $chain->getReturn();
+            if (!$result instanceof AgentResult) {
+                throw new \TypeError(sprintf(
+                    'AgentStream middleware must return an AgentResult, got %s.',
+                    get_debug_type($result),
+                ));
+            }
+
+            return $result;
+        } catch (InterruptException $exception) {
+            // Refuse a late interrupt: the pass already produced its assistant turn, so a
+            // resume would call the model again and duplicate the turn in history.
+            if ($passProducedResult) {
+                $this->interruptState->clear();
+
+                throw new \RuntimeException(
+                    sprintf(
+                        'interrupt_name=<%s> | agent-stream middleware interrupted after the pass produced its result | interrupt before the pass produces its assistant turn',
+                        $exception->interrupt->name,
+                    ),
+                    0,
+                    $exception,
+                );
+            }
+
+            $lastMessage = $this->messages[count($this->messages) - 1]
+                ?? $this->emptyAssistantMessage();
+            $invocationState = $this->activeInvocationState?->all() ?? [];
+            $this->registerInterrupts(
+                [$exception->interrupt],
+                new PendingInvocation(
+                    stage: 'agent_stream',
+                    snapshot: $passStartSnapshot,
+                    input: $passInput,
+                    options: $passOptions,
+                    invocationState: $invocationState,
+                    lastMessage: $lastMessage,
+                    resumedFrom: $reinterrupts,
+                ),
+            );
+            yield $this->interruptEvent();
+
+            return new AgentResult(
+                lastMessage: $lastMessage,
+                stopReason: StopReason::Interrupt,
+                messages: $this->messages,
+                invocationState: $invocationState,
+                interrupts: $this->interruptState->all(),
+                metrics: $this->eventLoopMetrics,
+            );
+        }
+    }
+
     /** @return Generator<int, object, mixed, AgentResult> */
     private function resumePendingInvocation(
         PendingInvocation $pendingInvocation,
@@ -1029,6 +1201,7 @@ final class Agent implements AgentBase
             'before_tool_call' => yield from $this->resumePendingToolCalls(
                 $pendingInvocation,
             ),
+            'agent_stream' => yield from $this->resumeAgentStreamPending($pendingInvocation),
             default => throw new ConfigurationException(
                 sprintf(
                     'Unsupported pending invocation stage "%s".',
@@ -1036,6 +1209,52 @@ final class Agent implements AgentBase
                 ),
             ),
         };
+    }
+
+    /**
+     * Replay the pass an agent-stream middleware interrupt halted.
+     *
+     * An agent-stream interrupt stops a whole pass rather than a point inside it, so resuming
+     * re-runs the pass from its start: the invocation it was replaying (``resumedFrom``) when
+     * there is one, otherwise the fresh-mode pass rebuilt from ``input``/``options``. Either
+     * way the replay is re-wrapped in the agentStream stage so the gate that raised the
+     * interrupt runs again — this time resolving its answered response — before the pass.
+     *
+     * @return Generator<int, object, mixed, AgentResult>
+     * @phpstan-impure
+     */
+    private function resumeAgentStreamPending(
+        PendingInvocation $pendingInvocation,
+    ): Generator {
+        $original = $pendingInvocation->resumedFrom;
+        if ($original instanceof PendingInvocation) {
+            return yield from $this->runPassWithMiddleware(
+                $this->resumePendingInvocation($original),
+                $pendingInvocation->input,
+                $pendingInvocation->options,
+                $original,
+            );
+        }
+
+        if ($pendingInvocation->input !== null) {
+            return yield from $this->runPassWithMiddleware(
+                $this->runFreshInvocation(
+                    $pendingInvocation->input,
+                    $pendingInvocation->options,
+                    new StateStore($pendingInvocation->invocationState),
+                ),
+                $pendingInvocation->input,
+                $pendingInvocation->options,
+                null,
+            );
+        }
+
+        throw new ConfigurationException(
+            sprintf(
+                'Unsupported pending invocation stage "%s".',
+                $pendingInvocation->stage,
+            ),
+        );
     }
 
     /** @return Generator<int, object, mixed, AgentResult> */
@@ -1201,7 +1420,10 @@ final class Agent implements AgentBase
                     structuredOutput: $useNativeStructuredOutput ? $structuredOutputRequest : null,
                     invocationId: $this->modelInvocationId,
                 );
-                $this->model->prepareModelCall($messagesForModel, $streamOptions);
+                $hasModelMiddleware = $this->middlewareRegistry->hasHandlers(MiddlewareStages::invokeModel());
+                if (!$hasModelMiddleware) {
+                    $this->model->prepareModelCall($messagesForModel, $streamOptions);
+                }
                 $beforeModelCall = new BeforeModelCallEvent(
                     $this,
                     $messagesForModel,
@@ -1247,7 +1469,9 @@ final class Agent implements AgentBase
                         $messagesForModel,
                         $streamOptions,
                     );
-                    $this->model->prepareModelCall($messagesForModel, $streamOptions);
+                    if (!$hasModelMiddleware) {
+                        $this->model->prepareModelCall($messagesForModel, $streamOptions);
+                    }
                     $lastMessage = $messagesForModel[count($messagesForModel) - 1] ?? $lastMessage;
                 }
                 $dynamicTrailingBlocks = max(
@@ -1327,10 +1551,66 @@ final class Agent implements AgentBase
                 }
 
                 try {
-                    $aggregator = $this->model->streamAggregated(
-                        $beforeModelCall->messages,
-                        $streamOptions,
-                    );
+                    $modelStateSnapshot = new StateStore($this->modelState->all());
+                    $aggregator = $hasModelMiddleware
+                        ? $this->middlewareRegistry->invoke(
+                            MiddlewareStages::invokeModel(),
+                            new InvokeModelContext(
+                                agent: $this,
+                                messages: $beforeModelCall->messages,
+                                systemPrompt: $streamOptions->systemPrompt,
+                                toolSpecs: $streamOptions->toolSpecs,
+                                toolChoice: $streamOptions->toolChoice,
+                                invocationState: $invocationState,
+                                model: $this->model,
+                                projectedInputTokens: $beforeModelCall->projectedInputTokens,
+                                dynamicTrailingBlocks: $dynamicTrailingBlocks,
+                            ),
+                            // With middleware registered, provider preparation and option
+                            // materialization move into the terminal so a context transformed by
+                            // an input handler reaches the model call.
+                            function (mixed $context) use (
+                                $streamOptions,
+                                $useNativeStructuredOutput,
+                                $structuredOutputRequest,
+                                $modelStateSnapshot,
+                            ): Generator {
+                                if (!$context instanceof InvokeModelContext) {
+                                    throw new \TypeError(sprintf(
+                                        'InvokeModel middleware must pass an InvokeModelContext, got %s.',
+                                        get_debug_type($context),
+                                    ));
+                                }
+
+                                $resolved = new StreamOptions(
+                                    systemPrompt: $context->systemPrompt,
+                                    sessionId: $streamOptions->sessionId,
+                                    cancellationSignal: $streamOptions->cancellationSignal,
+                                    toolSpecs: $context->toolSpecs,
+                                    toolChoice: $context->toolChoice,
+                                    // The isolated snapshot, not the live store: middleware
+                                    // mutations of agent.modelState must not reach the call,
+                                    // and the write-back below carries the provider's own
+                                    // writes back into the live store on success.
+                                    modelState: $modelStateSnapshot,
+                                    structuredOutput: $useNativeStructuredOutput
+                                        ? $structuredOutputRequest
+                                        : null,
+                                    invocationId: $streamOptions->invocationId,
+                                    dynamicTrailingBlocks: $context->dynamicTrailingBlocks,
+                                );
+                                $context->model->prepareModelCall($context->messages, $resolved);
+
+                                return yield from $context->model->streamAggregated(
+                                    $context->messages,
+                                    $resolved,
+                                );
+                            },
+                        )
+                        : $this->model->streamAggregated(
+                            $beforeModelCall->messages,
+                            $streamOptions,
+                        );
 
                     foreach ($aggregator as $event) {
                         if ($this->isCancelled()) {
@@ -1346,6 +1626,11 @@ final class Agent implements AgentBase
                     }
 
                     $result = $aggregator->getReturn();
+                    if ($hasModelMiddleware) {
+                        // Written back only on success (an exception never reaches here), so
+                        // middleware mutations of the live store cannot leak into the call.
+                        $this->modelState->replace($modelStateSnapshot->all());
+                    }
                 } catch (\Throwable $exception) {
                     $afterModelCall = new AfterModelCallEvent(
                         $this,
@@ -1737,11 +2022,42 @@ final class Agent implements AgentBase
                             content: [new TextBlock($cancelMessage)],
                         );
                     } else {
-                        $result = yield from $this->executeResolvedTool(
-                            $effectiveToolUse,
-                            $effectiveTool,
-                            $invocationState,
-                        );
+                        $result = $this->middlewareRegistry->hasHandlers(
+                            MiddlewareStages::executeTool(),
+                        )
+                            ? yield from $this->middlewareRegistry->invoke(
+                                MiddlewareStages::executeTool(),
+                                new ExecuteToolContext(
+                                    agent: $this,
+                                    tool: $effectiveTool,
+                                    toolUse: $effectiveToolUse,
+                                    invocationState: $invocationState,
+                                    cancelSignal: $this->currentCancellationSignal(),
+                                    interruptState: $this->interruptState,
+                                ),
+                                // Execution follows the (possibly replaced) tool use and tool
+                                // from the context, so middleware can rewrite inputs or mock a
+                                // tool entirely by short-circuiting before $next is called.
+                                function (mixed $context): Generator {
+                                    if (!$context instanceof ExecuteToolContext) {
+                                        throw new \TypeError(sprintf(
+                                            'ExecuteTool middleware must pass an ExecuteToolContext, got %s.',
+                                            get_debug_type($context),
+                                        ));
+                                    }
+
+                                    return yield from $this->executeResolvedTool(
+                                        $context->toolUse,
+                                        $context->tool,
+                                        $context->invocationState,
+                                    );
+                                },
+                            )
+                            : yield from $this->executeResolvedTool(
+                                $effectiveToolUse,
+                                $effectiveTool,
+                                $invocationState,
+                            );
                     }
                 } catch (InterruptException $exception) {
                     $this->registerInterrupts(
