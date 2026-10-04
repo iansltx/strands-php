@@ -16,6 +16,9 @@ final class GraphBuilder
 
     private ?string $startNodeId = null;
 
+    /** @var list<string> */
+    private array $entryNodeIds = [];
+
     private int $maxSteps = 50;
 
     private string $id = "graph";
@@ -73,7 +76,43 @@ final class GraphBuilder
     }
 
     /**
-     * @param (callable(GraphNodeResult, list<GraphNodeResult>): bool)|null $condition
+     * Mark a node as an entry point alongside the start node.
+     *
+     * Mirrors upstream `set_entry_point`, which accepts several nodes and runs them
+     * as concurrent roots of the first execution batch.
+     */
+    public function entryPoint(string $id): self
+    {
+        if ($id === "") {
+            throw new \InvalidArgumentException(
+                "Graph entry point id must be a non-empty string.",
+            );
+        }
+
+        if (!in_array($id, $this->entryNodeIds, true)) {
+            $this->entryNodeIds[] = $id;
+        }
+
+        return $this;
+    }
+
+    /** @param list<string> $ids */
+    public function entryPoints(array $ids): self
+    {
+        foreach ($ids as $id) {
+            $this->entryPoint($id);
+        }
+
+        return $this;
+    }
+
+    public function setEntryPoint(string $id): self
+    {
+        return $this->entryPoint($id);
+    }
+
+    /**
+     * @param (callable(GraphNodeResult, list<GraphNodeResult>): bool)|(callable(GraphNodeResult, list<GraphNodeResult>, array<string, mixed>): bool)|null $condition
      */
     public function addEdge(
         string $from,
@@ -213,6 +252,7 @@ final class GraphBuilder
             overallTimeout: $this->overallTimeout,
             resetOnRevisit: $this->resetOnRevisit,
             sharedContext: $this->sharedContext,
+            entryNodeIds: $this->entryNodeIds,
         );
     }
 

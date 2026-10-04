@@ -6,6 +6,8 @@ namespace Strands\MultiAgent;
 
 use Strands\Agent\Agent;
 use Strands\Agent\AgentResult;
+use Strands\Models\Metrics;
+use Strands\Models\Usage;
 
 final readonly class GraphNodeResult implements MultiAgentStepResult
 {
@@ -14,6 +16,10 @@ final readonly class GraphNodeResult implements MultiAgentStepResult
         public Agent|MultiAgentOrchestrator $agent,
         public AgentResult|MultiAgentRunResult $result,
         public MultiAgentStatus $status = MultiAgentStatus::Completed,
+        public int $executionTime = 0,
+        public Usage $accumulatedUsage = new Usage(),
+        public Metrics $accumulatedMetrics = new Metrics(0.0),
+        public int $executionCount = 0,
     ) {
         if ($nodeId === "") {
             throw new \InvalidArgumentException(
@@ -52,10 +58,33 @@ final readonly class GraphNodeResult implements MultiAgentStepResult
         return ExecutionSupport::resultText($this->result);
     }
 
-    /** @return list<AgentResult> */
+    /**
+     * All agent results produced by this node, flattened when the executor is a
+     * nested orchestrator. Mirrors upstream `NodeResult.get_agent_results()`.
+     *
+     * @return list<AgentResult>
+     */
     public function agentResults(): array
     {
         return ExecutionSupport::flattenAgentResults($this->result);
+    }
+
+    /**
+     * Text-only rendering of every agent result produced by this node.
+     *
+     * Upstream joins dependency outputs through `str(AgentResult)`, which extracts
+     * text content only, so reasoning blocks never reach downstream nodes.
+     *
+     * @return list<string>
+     */
+    public function agentResultTexts(): array
+    {
+        $texts = [];
+        foreach ($this->agentResults() as $agentResult) {
+            $texts[] = $agentResult->text();
+        }
+
+        return $texts;
     }
 
     /** @return array<string, mixed> */

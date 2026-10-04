@@ -9,6 +9,8 @@ use Strands\Agent\Agent;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
+use Strands\Models\Metrics;
+use Strands\Models\Usage;
 
 final readonly class Graph implements MultiAgentOrchestrator
 {
@@ -33,9 +35,14 @@ final readonly class Graph implements MultiAgentOrchestrator
 
     private RestoredMultiAgentState $restoredState;
 
+    /** @var list<string> */
+    private array $entryNodeIds;
+
     /**
      * @param array<string, Agent|MultiAgentOrchestrator> $nodes
      * @param list<GraphEdge> $edges
+     * @param list<string> $entryNodeIds
+     * @phpstan-param list<string> $entryNodeIds
      */
     public function __construct(
         array $nodes,
@@ -50,6 +57,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         ?float $executionTimeout = null,
         bool $resetOnRevisit = false,
         ?SharedContext $sharedContext = null,
+        array $entryNodeIds = [],
     ) {
         if ($nodes === []) {
             throw new \InvalidArgumentException(
@@ -137,6 +145,22 @@ final readonly class Graph implements MultiAgentOrchestrator
             }
         }
 
+        $normalizedEntries = [];
+        foreach ($entryNodeIds as $entryNodeId) {
+            if (!isset($normalizedNodes[$entryNodeId])) {
+                throw new \InvalidArgumentException(
+                    sprintf(
+                        'Graph entry point "%s" is not registered.',
+                        $entryNodeId,
+                    ),
+                );
+            }
+
+            if (!in_array($entryNodeId, $normalizedEntries, true)) {
+                $normalizedEntries[] = $entryNodeId;
+            }
+        }
+
         $snapshots = [];
         foreach ($normalizedNodes as $id => $executor) {
             $snapshots[$id] = ExecutionSupport::snapshot($executor);
@@ -152,6 +176,13 @@ final readonly class Graph implements MultiAgentOrchestrator
         $this->initialSharedContext =
             $sharedContext?->copy() ?? new SharedContext();
         $this->restoredState = new RestoredMultiAgentState();
+        $this->entryNodeIds = in_array(
+            $startNodeId,
+            $normalizedEntries,
+            true,
+        )
+            ? $normalizedEntries
+            : [$startNodeId, ...$normalizedEntries];
     }
 
     public function id(): string
@@ -181,6 +212,12 @@ final readonly class Graph implements MultiAgentOrchestrator
         return $this->edges;
     }
 
+    /** @return list<string> */
+    public function entryNodeIds(): array
+    {
+        return $this->entryNodeIds;
+    }
+
     public function sharedContext(): SharedContext
     {
         return $this->initialSharedContext->copy();
@@ -206,10 +243,24 @@ final readonly class Graph implements MultiAgentOrchestrator
         foreach ($stream as $_event) {
         }
 
-        return $stream->getReturn();
+        $result = $stream->getReturn();
+        if (!$result instanceof GraphRunResult) {
+            throw new \RuntimeException(
+                "Graph invocation completed without producing a result.",
+            );
+        }
+
+        return $result;
     }
 
     /**
+     * Execute the graph as a DAG.
+     *
+     * Nodes are scheduled in batches: every node whose incoming edges are satisfied
+     * runs in the current batch, then the newly satisfied nodes form the next batch.
+     * A node may therefore fan out to several successors and fan in from several
+     * predecessors, with all satisfied dependency results joined into its input.
+     *
      * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
      * @return Generator<int, object, mixed, GraphRunResult>
      */
@@ -217,30 +268,26 @@ final readonly class Graph implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
+        $invocationState =
+            ExecutionSupport::mergeInvocationState($options, []);
         $restored = $this->restoredState->consume();
         $history = $this->restoredGraphHistory($restored);
         $shared =
             $this->restoredSharedContext($restored) ??
             $this->initialSharedContext->copy();
-        $currentNodeId = $this->restoredCurrentNodeId($restored, $history);
-        $currentInput = $this->restoredCurrentInput(
-            $restored,
-            $input,
-            $history,
-        );
-        if (
-            $history !== [] &&
-            $history[count($history) - 1]->nodeId === $currentNodeId &&
-            $history[count($history) - 1]->status() !==
-                MultiAgentStatus::Completed
-        ) {
-            array_pop($history);
-        }
+        /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>> $task */
+        $task = $this->restoredCurrentInput($restored, $input, $history);
 
-        $visited = [];
-        foreach ($history as $stepResult) {
-            $visited[$stepResult->nodeId] = true;
-        }
+        $results = $this->indexResults($history);
+        $completed = $this->indexStatus($history, MultiAgentStatus::Completed);
+        $failed = $this->indexStatus($history, MultiAgentStatus::Failed);
+        $visited = $completed;
+
+        $accumulatedUsage = $this->restoredUsage($restored);
+        $accumulatedMetrics = $this->restoredMetrics($restored);
+        $executionCount = $this->restoredExecutionCount($restored);
+        $committedExecutionTime = $this->restoredExecutionTime($restored);
+
         $startedAt = microtime(true);
 
         yield $this->event("multiAgentBeforeInvocation", [
@@ -248,6 +295,7 @@ final readonly class Graph implements MultiAgentOrchestrator
             "id" => $this->graphId,
             "input" => ExecutionSupport::inputToText($input),
             "restored" => $restored !== null,
+            "invocationState" => $invocationState,
         ]);
 
         if (
@@ -255,207 +303,258 @@ final readonly class Graph implements MultiAgentOrchestrator
             $history !== [] &&
             $this->statusFromPayload($restored) === MultiAgentStatus::Completed
         ) {
-            $result = new GraphRunResult(
-                $history,
-                MultiAgentStatus::Completed,
-                $this->stringOrNull($restored["reason"] ?? null),
-                $shared,
+            $result = $this->buildResult(
+                history: $history,
+                status: MultiAgentStatus::Completed,
+                reason: $this->stringOrNull($restored["reason"] ?? null),
+                shared: $shared,
+                accumulatedUsage: $accumulatedUsage,
+                accumulatedMetrics: $accumulatedMetrics,
+                executionCount: $executionCount,
+                executionTimeMs: $committedExecutionTime +
+                    $this->elapsedMilliseconds($startedAt),
             );
-            yield $this->event("multiAgentResult", ["result" => $result]);
-            yield $this->event("multiAgentAfterInvocation", [
-                "status" => $result->status()->value,
-            ]);
 
-            return $result;
+            return yield from $this->finalize($result);
         }
 
-        for ($step = count($history); $step < $this->maxSteps; $step++) {
-            if (
-                $history !== [] &&
-                $this->isOverallTimeoutExceeded($startedAt)
-            ) {
-                $reason = $this->overallTimeoutReason();
-                $result = new GraphRunResult(
-                    $history,
-                    MultiAgentStatus::Failed,
-                    $reason,
-                    $shared,
+        $readyNodeIds = $this->initialReadyNodeIds($restored, $history);
+        $step = count($history);
+
+        while ($readyNodeIds !== []) {
+            if ($step >= $this->maxSteps) {
+                throw new \RuntimeException(
+                    sprintf("Graph exceeded max steps (%d).", $this->maxSteps),
                 );
-                yield $this->event("multiAgentTimeout", [
-                    "scope" => "overall",
-                    "reason" => $reason,
-                ]);
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                    "reason" => $reason,
-                ]);
-
-                return $result;
-            }
-
-            if ($this->resetOnRevisit && isset($visited[$currentNodeId])) {
-                ExecutionSupport::restoreSnapshot(
-                    $this->nodes[$currentNodeId],
-                    $this->nodeSnapshots[$currentNodeId] ?? null,
-                );
-                yield $this->event("multiAgentNodeReset", [
-                    "nodeId" => $currentNodeId,
-                ]);
-            }
-
-            $visited[$currentNodeId] = true;
-            $agent = $this->nodes[$currentNodeId];
-            yield $this->event("multiAgentBeforeNode", [
-                "nodeId" => $currentNodeId,
-                "step" => $step + 1,
-            ]);
-            yield $this->event("multiAgentNodeStart", [
-                "nodeId" => $currentNodeId,
-                "nodeType" => $this->executorType($agent),
-                "step" => $step + 1,
-            ]);
-
-            $nodeStartedAt = microtime(true);
-            $executionStream = ExecutionSupport::stream(
-                $agent,
-                $currentInput,
-                $options,
-            );
-            foreach ($executionStream as $event) {
-                yield $this->event("multiAgentNodeStream", [
-                    "nodeId" => $currentNodeId,
-                    "event" => $event,
-                ]);
-            }
-
-            $execution = $executionStream->getReturn();
-            $elapsed = microtime(true) - $nodeStartedAt;
-            $status = ExecutionSupport::resultStatus($execution);
-            $reason = null;
-            if ($this->isNodeTimeoutExceeded($elapsed)) {
-                $status = MultiAgentStatus::Failed;
-                $reason = $this->nodeTimeoutReason($currentNodeId);
-            }
-
-            $nodeResult = new GraphNodeResult(
-                nodeId: $currentNodeId,
-                agent: $agent,
-                result: $execution,
-                status: $status,
-            );
-            $history[] = $nodeResult;
-            $shared->addContext($currentNodeId, "output", $nodeResult->text());
-
-            yield $this->event("multiAgentNodeStop", [
-                "nodeId" => $currentNodeId,
-                "status" => $nodeResult->status()->value,
-                "elapsedSeconds" => $elapsed,
-                "result" => $nodeResult,
-                "reason" => $reason,
-            ]);
-            yield $this->event("multiAgentAfterNode", [
-                "nodeId" => $currentNodeId,
-                "status" => $nodeResult->status()->value,
-            ]);
-
-            if ($reason !== null) {
-                $result = new GraphRunResult(
-                    $history,
-                    MultiAgentStatus::Failed,
-                    $reason,
-                    $shared,
-                );
-                yield $this->event("multiAgentNodeTimeout", [
-                    "nodeId" => $currentNodeId,
-                    "reason" => $reason,
-                ]);
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                    "reason" => $reason,
-                ]);
-
-                return $result;
-            }
-
-            if ($nodeResult->status() !== MultiAgentStatus::Completed) {
-                $result = new GraphRunResult(
-                    $history,
-                    $nodeResult->status(),
-                    sharedContext: $shared,
-                );
-                if ($nodeResult->status() === MultiAgentStatus::Interrupted) {
-                    yield $this->event("multiAgentNodeInterrupt", [
-                        "nodeId" => $currentNodeId,
-                        "interrupts" => ExecutionSupport::resultInterrupts(
-                            $execution,
-                        ),
-                    ]);
-                }
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                ]);
-
-                return $result;
             }
 
             if ($this->isOverallTimeoutExceeded($startedAt)) {
                 $reason = $this->overallTimeoutReason();
-                $result = new GraphRunResult(
-                    $history,
-                    MultiAgentStatus::Failed,
-                    $reason,
-                    $shared,
+
+                $result = $this->buildResult(
+                    history: $history,
+                    status: MultiAgentStatus::Failed,
+                    reason: $reason,
+                    shared: $shared,
+                    accumulatedUsage: $accumulatedUsage,
+                    accumulatedMetrics: $accumulatedMetrics,
+                    executionCount: $executionCount,
+                    executionTimeMs: $committedExecutionTime +
+                        $this->elapsedMilliseconds($startedAt),
                 );
+
                 yield $this->event("multiAgentTimeout", [
                     "scope" => "overall",
                     "reason" => $reason,
                 ]);
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
+
+                return yield from $this->finalize($result);
+            }
+
+            $batch = $readyNodeIds;
+            $readyNodeIds = [];
+            $timeoutReason = null;
+
+            foreach ($batch as $nodeId) {
+                if ($this->resetOnRevisit && isset($visited[$nodeId])) {
+                    ExecutionSupport::restoreSnapshot(
+                        $this->nodes[$nodeId],
+                        $this->nodeSnapshots[$nodeId] ?? null,
+                    );
+                    unset($completed[$nodeId]);
+                    unset($results[$nodeId]);
+                    yield $this->event("multiAgentNodeReset", [
+                        "nodeId" => $nodeId,
+                    ]);
+                }
+
+                $visited[$nodeId] = true;
+                $step++;
+                $agent = $this->nodes[$nodeId];
+
+                yield $this->event("multiAgentBeforeNode", [
+                    "nodeId" => $nodeId,
+                    "step" => $step,
+                ]);
+                yield $this->event("multiAgentNodeStart", [
+                    "nodeId" => $nodeId,
+                    "nodeType" => $this->executorType($agent),
+                    "step" => $step,
+                ]);
+
+                $nodeInput = $this->buildNodeInput(
+                    $nodeId,
+                    $task,
+                    $results,
+                    $completed,
+                    $invocationState,
+                );
+
+                $nodeStartedAt = microtime(true);
+                $executionStream = ExecutionSupport::stream(
+                    $agent,
+                    $nodeInput,
+                    $options,
+                );
+                foreach ($executionStream as $event) {
+                    yield $this->event("multiAgentNodeStream", [
+                        "nodeId" => $nodeId,
+                        "event" => $event,
+                    ]);
+                }
+
+                $execution = $executionStream->getReturn();
+                $elapsed = microtime(true) - $nodeStartedAt;
+                $status = ExecutionSupport::resultStatus($execution);
+                $reason = null;
+                if ($this->isNodeTimeoutExceeded($elapsed)) {
+                    $status = MultiAgentStatus::Failed;
+                    $reason = $this->nodeTimeoutReason($nodeId);
+                }
+
+                $nodeUsage = ExecutionSupport::resultUsage($execution);
+                $nodeMetrics = ExecutionSupport::resultMetrics($execution);
+                $nodeExecutionCount =
+                    ExecutionSupport::resultExecutionCount($execution);
+
+                $nodeResult = new GraphNodeResult(
+                    nodeId: $nodeId,
+                    agent: $agent,
+                    result: $execution,
+                    status: $status,
+                    executionTime: (int) round($elapsed * 1000),
+                    accumulatedUsage: $nodeUsage,
+                    accumulatedMetrics: $nodeMetrics,
+                    executionCount: $nodeExecutionCount,
+                );
+
+                $history[] = $nodeResult;
+                $results[$nodeId] = $nodeResult;
+                $shared->addContext($nodeId, "output", $nodeResult->text());
+
+                $accumulatedUsage = ExecutionSupport::accumulateUsage(
+                    $accumulatedUsage,
+                    $nodeUsage,
+                );
+                $accumulatedMetrics = ExecutionSupport::accumulateMetrics(
+                    $accumulatedMetrics,
+                    $nodeMetrics,
+                );
+                $executionCount += $nodeExecutionCount;
+
+                yield $this->event("multiAgentNodeStop", [
+                    "nodeId" => $nodeId,
+                    "status" => $nodeResult->status()->value,
+                    "elapsedSeconds" => $elapsed,
+                    "result" => $nodeResult,
                     "reason" => $reason,
                 ]);
-
-                return $result;
-            }
-
-            $nextEdge = $this->nextEdge($currentNodeId, $nodeResult, $history);
-            if ($nextEdge === null) {
-                $result = new GraphRunResult(
-                    $history,
-                    MultiAgentStatus::Completed,
-                    sharedContext: $shared,
-                );
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
+                yield $this->event("multiAgentAfterNode", [
+                    "nodeId" => $nodeId,
+                    "status" => $nodeResult->status()->value,
                 ]);
 
-                return $result;
+                if ($reason !== null) {
+                    $failed[$nodeId] = true;
+                    $timeoutReason = $reason;
+
+                    yield $this->event("multiAgentNodeTimeout", [
+                        "nodeId" => $nodeId,
+                        "reason" => $reason,
+                    ]);
+
+                    break;
+                }
+
+                if ($status === MultiAgentStatus::Interrupted) {
+                    yield $this->event("multiAgentNodeInterrupt", [
+                        "nodeId" => $nodeId,
+                        "interrupts" => ExecutionSupport::resultInterrupts(
+                            $execution,
+                        ),
+                    ]);
+
+                    $result = $this->buildResult(
+                        history: $history,
+                        status: MultiAgentStatus::Interrupted,
+                        shared: $shared,
+                        accumulatedUsage: $accumulatedUsage,
+                        accumulatedMetrics: $accumulatedMetrics,
+                        executionCount: $executionCount,
+                        executionTimeMs: $committedExecutionTime +
+                            $this->elapsedMilliseconds($startedAt),
+                    );
+
+                    return yield from $this->finalize($result);
+                }
+
+                if ($status === MultiAgentStatus::Failed) {
+                    $failed[$nodeId] = true;
+
+                    continue;
+                }
+
+                $completed[$nodeId] = true;
             }
 
-            yield $this->event("multiAgentHandoff", [
-                "fromNodeIds" => [$currentNodeId],
-                "toNodeIds" => [$nextEdge->to],
-                "from" => $currentNodeId,
-                "to" => $nextEdge->to,
-            ]);
+            if ($timeoutReason !== null) {
+                $result = $this->buildResult(
+                    history: $history,
+                    status: MultiAgentStatus::Failed,
+                    reason: $timeoutReason,
+                    shared: $shared,
+                    accumulatedUsage: $accumulatedUsage,
+                    accumulatedMetrics: $accumulatedMetrics,
+                    executionCount: $executionCount,
+                    executionTimeMs: $committedExecutionTime +
+                        $this->elapsedMilliseconds($startedAt),
+                );
 
-            $currentNodeId = $nextEdge->to;
-            $currentInput = $nodeResult->text();
+                return yield from $this->finalize($result);
+            }
+
+            $newlyReady = $this->findNewlyReadyNodeIds(
+                $batch,
+                $results,
+                $invocationState,
+            );
+
+            if ($newlyReady !== []) {
+                yield $this->event("multiAgentHandoff", [
+                    "fromNodeIds" => $batch,
+                    "toNodeIds" => $newlyReady,
+                    "from" => $batch[0],
+                    "to" => $newlyReady[0],
+                ]);
+            }
+
+            $readyNodeIds = $newlyReady;
         }
 
-        throw new \RuntimeException(
-            sprintf("Graph exceeded max steps (%d).", $this->maxSteps),
+        $result = $this->buildResult(
+            history: $history,
+            status: $failed === []
+                ? MultiAgentStatus::Completed
+                : MultiAgentStatus::Failed,
+            shared: $shared,
+            accumulatedUsage: $accumulatedUsage,
+            accumulatedMetrics: $accumulatedMetrics,
+            executionCount: $executionCount,
+            executionTimeMs: $committedExecutionTime +
+                $this->elapsedMilliseconds($startedAt),
         );
+
+        return yield from $this->finalize($result);
     }
 
-    /** @return array<string, mixed> */
-    public function serializeState(?GraphRunResult $result = null): array
-    {
+    /**
+     * @param array<string, mixed> $invocationState
+     * @return array<string, mixed>
+     */
+    public function serializeState(
+        ?GraphRunResult $result = null,
+        array $invocationState = [],
+    ): array {
         $restored = $result === null ? $this->restoredState->payload() : null;
         $nodeResults =
             $result instanceof GraphRunResult
@@ -482,7 +581,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         $currentNodeId =
             $this->stateString($restored, "currentNodeId", "current") ??
             ($status === MultiAgentStatus::Pending->value
-                ? $this->startNodeId
+                ? $this->entryNodeIds[0]
                 : null);
         $readyNodeIds = $this->stringList(
             $restored["readyNodeIds"] ?? ($restored["ready"] ?? []),
@@ -491,14 +590,41 @@ final readonly class Graph implements MultiAgentOrchestrator
             $readyNodeIds = [$currentNodeId];
         }
 
+        $completedNodeIds =
+            $result instanceof GraphRunResult
+                ? $result->completedNodeIds()
+                : $this->stringList($restored["completedNodeIds"] ?? []);
+        $failedNodeIds =
+            $result instanceof GraphRunResult
+                ? $result->failedNodeIds()
+                : $this->stringList($restored["failedNodeIds"] ?? []);
+        $interruptedNodeIds =
+            $result instanceof GraphRunResult
+                ? $result->interruptedNodeIds()
+                : $this->stringList($restored["interruptedNodeIds"] ?? []);
+
+        $nextNodesToExecute =
+            $result instanceof GraphRunResult
+                ? $this->computeReadyNodeIdsForResume(
+                    $result->nodeResults(),
+                    $invocationState,
+                )
+                : $readyNodeIds;
+
         return [
             "type" => "graph",
             "id" => $this->graphId,
             "status" => $status,
             "startNodeId" => $this->startNodeId,
+            "entryNodeIds" => $this->entryNodeIds,
             "currentNodeId" => $currentNodeId,
             "readyNodeIds" => $readyNodeIds,
+            "nextNodesToExecute" => $nextNodesToExecute,
             "path" => $path,
+            "executionOrder" => $path,
+            "completedNodeIds" => $completedNodeIds,
+            "failedNodeIds" => $failedNodeIds,
+            "interruptedNodeIds" => $interruptedNodeIds,
             "nodes" => array_keys($this->nodes),
             "edges" => array_map(
                 static fn(GraphEdge $edge): array => [
@@ -519,6 +645,22 @@ final readonly class Graph implements MultiAgentOrchestrator
             "currentInput" => $this->stringOrNull(
                 $restored["currentInput"] ?? null,
             ),
+            // Cumulative accounting is persisted so the overall-timeout budget and
+            // the reported totals survive a serialize/deserialize round trip.
+            "accumulatedUsage" =>
+                $result?->accumulatedUsage()->toArray() ??
+                ($this->arrayKeyed($restored["accumulatedUsage"] ?? [])),
+            "accumulatedMetrics" =>
+                $result?->accumulatedMetrics()->toArray() ??
+                ($this->arrayKeyed($restored["accumulatedMetrics"] ?? [])),
+            "executionCount" =>
+                $result instanceof GraphRunResult
+                    ? $result->executionCount
+                    : (int) ($restored["executionCount"] ?? 0),
+            "executionTime" =>
+                $result instanceof GraphRunResult
+                    ? $result->executionTime
+                    : (int) ($restored["executionTime"] ?? 0),
         ];
     }
 
@@ -567,7 +709,9 @@ final readonly class Graph implements MultiAgentOrchestrator
         $items = $this->arrayList(
             $payload["nodeResults"] ?? ($payload["results"] ?? []),
         );
-        $path = $this->stringList($payload["path"] ?? []);
+        $path = $this->stringList(
+            $payload["path"] ?? ($payload["executionOrder"] ?? []),
+        );
         if ($items === [] && $path !== []) {
             foreach ($path as $nodeId) {
                 $items[] = [
@@ -612,6 +756,14 @@ final readonly class Graph implements MultiAgentOrchestrator
                     $interrupts,
                 ),
                 status: $status,
+                executionTime: (int) ($item["executionTime"] ?? 0),
+                accumulatedUsage: ExecutionSupport::usageFromArray(
+                    $this->arrayKeyed($item["accumulatedUsage"] ?? []),
+                ),
+                accumulatedMetrics: ExecutionSupport::metricsFromArray(
+                    $this->arrayKeyed($item["accumulatedMetrics"] ?? []),
+                ),
+                executionCount: (int) ($item["executionCount"] ?? 0),
             );
         }
 
@@ -626,44 +778,6 @@ final readonly class Graph implements MultiAgentOrchestrator
         }
 
         return SharedContext::fromArray($this->stringKeyed($payload["shared"]));
-    }
-
-    /**
-     * @param array<string, mixed>|null $payload
-     * @param list<GraphNodeResult> $history
-     */
-    private function restoredCurrentNodeId(
-        ?array $payload,
-        array $history,
-    ): string {
-        $current = $this->stateString($payload, "currentNodeId", "current");
-        if ($current !== null && isset($this->nodes[$current])) {
-            return $current;
-        }
-
-        foreach (
-            $this->stringList(
-                $payload["readyNodeIds"] ?? ($payload["ready"] ?? []),
-            ) as $nodeId
-        ) {
-            if (isset($this->nodes[$nodeId])) {
-                return $nodeId;
-            }
-        }
-
-        if ($history !== []) {
-            $last = $history[count($history) - 1];
-            if ($last->status() === MultiAgentStatus::Completed) {
-                $next = $this->nextEdge($last->nodeId, $last, $history);
-                if ($next instanceof GraphEdge) {
-                    return $next->to;
-                }
-            }
-
-            return $last->nodeId;
-        }
-
-        return $this->startNodeId;
     }
 
     /**
@@ -689,7 +803,529 @@ final readonly class Graph implements MultiAgentOrchestrator
         return $input;
     }
 
-    /** @return array<string, mixed> */
+    /**
+     * Nodes scheduled for the first batch of this invocation.
+     *
+     * Mirrors upstream `_execute_graph`: an interrupted resume re-runs only the
+     * nodes whose completion was recorded, a session resume uses the persisted
+     * next-node list, and a fresh invocation starts at the entry points.
+     *
+     * @param array<string, mixed>|null $payload
+     * @param list<GraphNodeResult> $history
+     * @return list<string>
+     */
+    private function initialReadyNodeIds(
+        ?array $payload,
+        array $history,
+    ): array {
+        if ($payload === null) {
+            return $this->entryNodeIds;
+        }
+
+        foreach (
+            [
+                "nextNodesToExecute",
+                "readyNodeIds",
+                "ready",
+            ] as $key
+        ) {
+            $ids = $this->stringList($payload[$key] ?? []);
+            if ($ids !== []) {
+                return $ids;
+            }
+        }
+
+        $current = $this->stateString($payload, "currentNodeId", "current");
+        if ($current !== null && isset($this->nodes[$current])) {
+            return [$current];
+        }
+
+        return $this->entryNodeIds;
+    }
+
+    /**
+     * Nodes that became ready after the given batch completed.
+     *
+     * A node becomes ready as soon as at least one inbound edge from the completed
+     * batch is satisfied, mirroring upstream `_find_newly_ready_nodes`. Failed nodes
+     * still count towards the batch here, matching upstream, even though they do not
+     * contribute output to their successors.
+     *
+     * @param list<string> $batch
+     * @param array<string, GraphNodeResult> $results
+     * @param array<string, mixed> $invocationState
+     * @return list<string>
+     */
+    private function findNewlyReadyNodeIds(
+        array $batch,
+        array $results,
+        array $invocationState,
+    ): array {
+        $candidates = [];
+        foreach ($this->edges as $edge) {
+            if (!in_array($edge->from, $batch, true)) {
+                continue;
+            }
+
+            if (!in_array($edge->to, $candidates, true)) {
+                $candidates[] = $edge->to;
+            }
+        }
+
+        $newlyReady = [];
+        foreach ($candidates as $nodeId) {
+            if (in_array($nodeId, $batch, true)) {
+                continue;
+            }
+
+            if (
+                $this->isNodeReadyWithConditions(
+                    $nodeId,
+                    $batch,
+                    $results,
+                    $invocationState,
+                )
+            ) {
+                $newlyReady[] = $nodeId;
+            }
+        }
+
+        return $newlyReady;
+    }
+
+    /**
+     * @param list<string> $batch
+     * @param array<string, GraphNodeResult> $results
+     * @param array<string, mixed> $invocationState
+     */
+    private function isNodeReadyWithConditions(
+        string $nodeId,
+        array $batch,
+        array $results,
+        array $invocationState,
+    ): bool {
+        foreach ($this->edges as $edge) {
+            if ($edge->to !== $nodeId) {
+                continue;
+            }
+
+            if (!in_array($edge->from, $batch, true)) {
+                continue;
+            }
+
+            if (
+                $edge->allows(
+                    $this->sourceResult($edge->from, $results),
+                    $this->historyOf($results, []),
+                    $invocationState,
+                )
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Build a node's input from the dependency results it actually receives.
+     *
+     * Mirrors upstream `_build_node_input`: only predecessors that completed
+     * successfully contribute output, the task is passed through when nothing
+     * upstream ran, a single dependency contributes its text, and a fan-in joins
+     * the text of every satisfied predecessor. Reasoning blocks are never
+     * forwarded because dependency output is reduced to text.
+     *
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $task
+     * @param array<string, GraphNodeResult> $results
+     * @param array<string, true> $completed
+     * @param array<string, mixed> $invocationState
+     * @return string|ContentBlock|list<ContentBlock|array<string, mixed>>
+     */
+    private function buildNodeInput(
+        string $nodeId,
+        string|ContentBlock|array $task,
+        array $results,
+        array $completed,
+        array $invocationState,
+    ): string|ContentBlock|array {
+        $dependencyTexts = [];
+        $history = $this->historyOf($results, $completed);
+
+        foreach ($this->edges as $edge) {
+            if ($edge->to !== $nodeId) {
+                continue;
+            }
+
+            if (!isset($completed[$edge->from])) {
+                continue;
+            }
+
+            $source = $results[$edge->from] ?? null;
+            if (!$source instanceof GraphNodeResult) {
+                continue;
+            }
+
+            if (
+                !$edge->allows(
+                    $source,
+                    $history,
+                    $invocationState,
+                )
+            ) {
+                continue;
+            }
+
+            $dependencyTexts[] = $source->text();
+        }
+
+        if ($dependencyTexts === []) {
+            return $task;
+        }
+
+        if (count($dependencyTexts) === 1) {
+            return $dependencyTexts[0];
+        }
+
+        return implode("\n", $dependencyTexts);
+    }
+
+    /**
+     * Node ids that should run when a persisted graph state is resumed.
+     *
+     * Mirrors upstream `_compute_ready_nodes_for_resume`: an entry-point node is
+     * always ready, and every other node is ready once all *live* inbound edges are
+     * satisfied. Live sources are the touched nodes (completed, interrupted, failed)
+     * plus the pending sources that will still run on resume — which is what keeps a
+     * fan-in node out of the resume batch while a parallel sibling is still in flight,
+     * while excluding edges from bypassed dead branches that will never fire.
+     *
+     * @param list<GraphNodeResult> $history
+     * @param array<string, mixed> $invocationState
+     * @return list<string>
+     */
+    private function computeReadyNodeIdsForResume(
+        array $history,
+        array $invocationState,
+    ): array {
+        if ($history === []) {
+            return [];
+        }
+
+        $results = $this->indexResults($history);
+        $completed = $this->indexStatus($history, MultiAgentStatus::Completed);
+        $failed = $this->indexStatus($history, MultiAgentStatus::Failed);
+        $interrupted = $this->indexStatus(
+            $history,
+            MultiAgentStatus::Interrupted,
+        );
+        $executing = $this->indexStatus($history, MultiAgentStatus::Executing);
+        $pendingSources = $this->computePendingSources(
+            $completed,
+            $executing,
+            $results,
+            $invocationState,
+        );
+
+        $ready = [];
+        foreach (array_keys($this->nodes) as $nodeId) {
+            if (isset($completed[$nodeId])) {
+                continue;
+            }
+
+            $incoming = $this->incomingEdges($nodeId);
+            if ($incoming === []) {
+                $ready[] = $nodeId;
+
+                continue;
+            }
+
+            if (
+                $this->isNodeReadyForResume(
+                    $nodeId,
+                    $incoming,
+                    $completed,
+                    $failed,
+                    $interrupted,
+                    $pendingSources,
+                    $results,
+                    $invocationState,
+                )
+            ) {
+                $ready[] = $nodeId;
+            }
+        }
+
+        return $ready;
+    }
+
+    /**
+     * Not-yet-completed nodes that will still run when execution resumes.
+     *
+     * Seeded by in-flight nodes and by the completed frontier, then walked forward
+     * along traversable edges. A bypassed dead branch is never reached because the
+     * only edge into it has a condition that evaluates to false.
+     *
+     * @param array<string, true> $completed
+     * @param array<string, true> $executing
+     * @param array<string, GraphNodeResult> $results
+     * @param array<string, mixed> $invocationState
+     * @return array<string, true>
+     */
+    private function computePendingSources(
+        array $completed,
+        array $executing,
+        array $results,
+        array $invocationState,
+    ): array {
+        $history = $this->historyOf($results, $completed);
+        $pending = $executing;
+        $visited = $completed + $executing;
+        $frontier = array_keys($visited);
+
+        while ($frontier !== []) {
+            $source = array_pop($frontier);
+            foreach ($this->edges as $edge) {
+                if ($edge->from !== $source) {
+                    continue;
+                }
+
+                $target = $edge->to;
+                if (isset($visited[$target])) {
+                    continue;
+                }
+
+                if (
+                    !$this->isEdgeTraversable(
+                        $edge,
+                        $results,
+                        $history,
+                        $invocationState,
+                    )
+                ) {
+                    continue;
+                }
+
+                $visited[$target] = true;
+                $pending[$target] = true;
+                $frontier[] = $target;
+            }
+        }
+
+        return $pending;
+    }
+
+    /**
+     * @param list<GraphEdge> $incoming
+     * @param array<string, true> $completed
+     * @param array<string, true> $failed
+     * @param array<string, true> $interrupted
+     * @param array<string, true> $pendingSources
+     * @param array<string, GraphNodeResult> $results
+     * @param array<string, mixed> $invocationState
+     */
+    private function isNodeReadyForResume(
+        string $nodeId,
+        array $incoming,
+        array $completed,
+        array $failed,
+        array $interrupted,
+        array $pendingSources,
+        array $results,
+        array $invocationState,
+    ): bool {
+        $history = $this->historyOf($results, $completed);
+        $traversable = [];
+        foreach ($incoming as $edge) {
+            if (
+                $this->isEdgeTraversable(
+                    $edge,
+                    $results,
+                    $history,
+                    $invocationState,
+                )
+            ) {
+                $traversable[] = $edge;
+            }
+        }
+
+        if ($traversable === []) {
+            return false;
+        }
+
+        $liveSources = $completed + $interrupted + $failed + $pendingSources;
+        $relevant = [];
+        foreach ($traversable as $edge) {
+            if (!isset($liveSources[$edge->from])) {
+                continue;
+            }
+
+            $relevant[] = $edge;
+        }
+
+        if ($relevant === []) {
+            return false;
+        }
+
+        foreach ($relevant as $edge) {
+            if (!isset($completed[$edge->from])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array<string, GraphNodeResult> $results
+     * @param list<GraphNodeResult> $history
+     * @param array<string, mixed> $invocationState
+     */
+    private function isEdgeTraversable(
+        GraphEdge $edge,
+        array $results,
+        array $history,
+        array $invocationState,
+    ): bool {
+        if (!$edge->isConditional()) {
+            return true;
+        }
+
+        return $edge->allows(
+            $this->sourceResult($edge->from, $results),
+            $history,
+            $invocationState,
+        );
+    }
+
+    /** @return list<GraphEdge> */
+    private function incomingEdges(string $nodeId): array
+    {
+        $incoming = [];
+        foreach ($this->edges as $edge) {
+            if ($edge->to === $nodeId) {
+                $incoming[] = $edge;
+            }
+        }
+
+        return $incoming;
+    }
+
+    /**
+     * A node that has not run yet still needs a result object so legacy conditions
+     * can be evaluated against it.
+     *
+     * @param array<string, GraphNodeResult> $results
+     */
+    private function sourceResult(
+        string $nodeId,
+        array $results,
+    ): GraphNodeResult {
+        $result = $results[$nodeId] ?? null;
+        if ($result instanceof GraphNodeResult) {
+            return $result;
+        }
+
+        $executor = $this->nodes[$nodeId] ?? null;
+        if (!$executor instanceof Agent && !$executor instanceof MultiAgentOrchestrator) {
+            throw new \InvalidArgumentException(
+                sprintf('Graph node "%s" is not registered.', $nodeId),
+            );
+        }
+
+        return new GraphNodeResult(
+            nodeId: $nodeId,
+            agent: $executor,
+            result: ExecutionSupport::syntheticAgentResult(""),
+            status: MultiAgentStatus::Pending,
+        );
+    }
+
+    /**
+     * @param array<string, GraphNodeResult> $results
+     * @param array<string, true> $order
+     * @return list<GraphNodeResult>
+     */
+    private function historyOf(array $results, array $order): array
+    {
+        $history = [];
+        foreach ($results as $nodeId => $result) {
+            $history[] = $result;
+        }
+
+        if ($order === []) {
+            return $history;
+        }
+
+        $ordered = [];
+        foreach (array_keys($order) as $nodeId) {
+            if (isset($results[$nodeId])) {
+                $ordered[] = $results[$nodeId];
+            }
+        }
+
+        return $ordered === [] ? $history : $ordered;
+    }
+
+    /**
+     * @param list<GraphNodeResult> $history
+     * @return array<string, GraphNodeResult>
+     */
+    private function indexResults(array $history): array
+    {
+        $results = [];
+        foreach ($history as $nodeResult) {
+            $results[$nodeResult->nodeId] = $nodeResult;
+        }
+
+        return $results;
+    }
+
+    /**
+     * @param list<GraphNodeResult> $history
+     * @return array<string, true>
+     */
+    private function indexStatus(
+        array $history,
+        MultiAgentStatus $status,
+    ): array {
+        $index = [];
+        foreach ($history as $nodeResult) {
+            if ($nodeResult->status !== $status) {
+                continue;
+            }
+
+            $index[$nodeResult->nodeId] = true;
+        }
+
+        return $index;
+    }
+
+    /**
+     * Emit the invocation-finalized event sequence.
+     *
+     * Mirrors upstream `3d4cf9a1`: the after-invocation notification is dispatched
+     * *before* the terminal result event, so a hook observing the result also
+     * observes completed invocation cleanup. The committed execution time is folded
+     * in exactly once, when the result is built.
+     *
+     * @return Generator<int, MultiAgentEvent, mixed, GraphRunResult>
+     */
+    private function finalize(GraphRunResult $result): Generator
+    {
+        yield $this->event("multiAgentAfterInvocation", [
+            "status" => $result->status()->value,
+            "reason" => $result->failureReason(),
+        ]);
+
+        yield $this->event("multiAgentResult", ["result" => $result]);
+
+        return $result;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
     private function serializeNodeResult(GraphNodeResult $nodeResult): array
     {
         $output = $nodeResult->output();
@@ -701,8 +1337,80 @@ final readonly class Graph implements MultiAgentOrchestrator
             "status" => $nodeResult->status()->value,
             "text" => $nodeResult->text(),
             "interrupts" => ExecutionSupport::resultInterrupts($output),
+            "executionTime" => $nodeResult->executionTime,
+            "accumulatedUsage" => $nodeResult->accumulatedUsage->toArray(),
+            "accumulatedMetrics" => $nodeResult->accumulatedMetrics->toArray(),
+            "executionCount" => $nodeResult->executionCount,
             "result" => $output->jsonSerialize(),
         ];
+    }
+
+    /**
+     * @param list<GraphNodeResult> $history
+     */
+    private function buildResult(
+        array $history,
+        MultiAgentStatus $status,
+        ?string $reason = null,
+        ?SharedContext $shared = null,
+        ?Usage $accumulatedUsage = null,
+        ?Metrics $accumulatedMetrics = null,
+        int $executionCount = 0,
+        int $executionTimeMs = 0,
+    ): GraphRunResult {
+        if ($history === []) {
+            throw new \RuntimeException(
+                "Graph invocation completed without executing any node.",
+            );
+        }
+
+        return new GraphRunResult(
+            steps: array_values($history),
+            status: $status,
+            reason: $reason,
+            sharedContext: $shared,
+            totalNodes: count($this->nodes),
+            executionCount: $executionCount,
+            executionTime: $executionTimeMs,
+            accumulatedUsage: $accumulatedUsage,
+            accumulatedMetrics: $accumulatedMetrics,
+        );
+    }
+
+    /** @param array<string, mixed>|null $payload */
+    private function restoredUsage(?array $payload): Usage
+    {
+        if ($payload === null || !is_array($payload["accumulatedUsage"] ?? null)) {
+            return new Usage();
+        }
+
+        return ExecutionSupport::usageFromArray(
+            $this->arrayKeyed($payload["accumulatedUsage"]),
+        );
+    }
+
+    /** @param array<string, mixed>|null $payload */
+    private function restoredMetrics(?array $payload): Metrics
+    {
+        if ($payload === null || !is_array($payload["accumulatedMetrics"] ?? null)) {
+            return new Metrics(0.0);
+        }
+
+        return ExecutionSupport::metricsFromArray(
+            $this->arrayKeyed($payload["accumulatedMetrics"]),
+        );
+    }
+
+    /** @param array<string, mixed>|null $payload */
+    private function restoredExecutionCount(?array $payload): int
+    {
+        return (int) ($payload["executionCount"] ?? 0);
+    }
+
+    /** @param array<string, mixed>|null $payload */
+    private function restoredExecutionTime(?array $payload): int
+    {
+        return (int) ($payload["executionTime"] ?? 0);
     }
 
     /** @param array<string, mixed>|null $payload */
@@ -787,24 +1495,12 @@ final readonly class Graph implements MultiAgentOrchestrator
     }
 
     /**
-     * @param list<GraphNodeResult> $history
+     * @param array<mixed> $value
+     * @return array<string, mixed>
      */
-    private function nextEdge(
-        string $nodeId,
-        GraphNodeResult $result,
-        array $history,
-    ): ?GraphEdge {
-        foreach ($this->edges as $edge) {
-            if ($edge->from !== $nodeId) {
-                continue;
-            }
-
-            if ($edge->allows($result, $history)) {
-                return $edge;
-            }
-        }
-
-        return null;
+    private function arrayKeyed(mixed $value): array
+    {
+        return is_array($value) ? $this->stringKeyed($value) : [];
     }
 
     private function event(string $type, mixed $data = null): MultiAgentEvent
@@ -821,6 +1517,11 @@ final readonly class Graph implements MultiAgentOrchestrator
         return $executor instanceof MultiAgentOrchestrator
             ? "multiagent"
             : "agent";
+    }
+
+    private function elapsedMilliseconds(float $startedAt): int
+    {
+        return (int) round((microtime(true) - $startedAt) * 1000);
     }
 
     private function isNodeTimeoutExceeded(float $elapsed): bool

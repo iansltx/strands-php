@@ -15,6 +15,8 @@ use Strands\Messages\Message;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Models\Metrics;
+use Strands\Models\Usage;
 
 final class ExecutionSupport
 {
@@ -134,6 +136,143 @@ final class ExecutionSupport
         }
 
         return $result->agentResults();
+    }
+
+    /**
+     * Usage accumulated by a single node result.
+     *
+     * Nested orchestrators that expose their own accounting contribute it; other
+     * orchestrators contribute zero usage rather than blocking accumulation.
+     */
+    public static function resultUsage(
+        AgentResult|MultiAgentRunResult $result,
+    ): Usage {
+        if ($result instanceof AgentResult) {
+            return $result->metrics->accumulatedUsage;
+        }
+
+        if ($result instanceof GraphRunResult) {
+            return $result->accumulatedUsage();
+        }
+
+        return new Usage();
+    }
+
+    /**
+     * Metrics accumulated by a single node result.
+     *
+     * Mirrors upstream `_accumulate_metrics`, which sums `latencyMs` across the node
+     * and every child it ran.
+     */
+    public static function resultMetrics(
+        AgentResult|MultiAgentRunResult $result,
+    ): Metrics {
+        if ($result instanceof AgentResult) {
+            return $result->metrics->accumulatedMetrics;
+        }
+
+        if ($result instanceof GraphRunResult) {
+            return $result->accumulatedMetrics();
+        }
+
+        return new Metrics(0.0);
+    }
+
+    /**
+     * Number of agent executions a node result accounts for.
+     *
+     * Upstream uses the event-loop cycle count of the node and its children.
+     */
+    public static function resultExecutionCount(
+        AgentResult|MultiAgentRunResult $result,
+    ): int {
+        if ($result instanceof AgentResult) {
+            return $result->metrics->cycleCount;
+        }
+
+        if ($result instanceof GraphRunResult) {
+            return $result->executionCount;
+        }
+
+        return 0;
+    }
+
+    /**
+     * Add a node's usage into a running total.
+     *
+     * Cached token counters are summed rather than dropped: each node reports a
+     * disjoint slice where `totalTokens` already includes the cache read/write
+     * tokens, so the aggregated totals only reconcile when they are accumulated.
+     * Counters that neither side reports stay absent instead of materializing as 0.
+     */
+    public static function accumulateUsage(Usage $target, Usage $source): Usage
+    {
+        return new Usage(
+            inputTokens: $target->inputTokens + $source->inputTokens,
+            outputTokens: $target->outputTokens + $source->outputTokens,
+            cacheReadInputTokens: self::accumulateNullableInt(
+                $target->cacheReadInputTokens,
+                $source->cacheReadInputTokens,
+            ),
+            cacheWriteInputTokens: self::accumulateNullableInt(
+                $target->cacheWriteInputTokens,
+                $source->cacheWriteInputTokens,
+            ),
+        );
+    }
+
+    public static function accumulateMetrics(
+        Metrics $target,
+        Metrics $source,
+    ): Metrics {
+        return new Metrics($target->latencyMs + $source->latencyMs);
+    }
+
+    /** @param array<string, mixed> $usageData */
+    public static function usageFromArray(array $usageData): Usage
+    {
+        return new Usage(
+            inputTokens: (int) ($usageData["inputTokens"] ?? 0),
+            outputTokens: (int) ($usageData["outputTokens"] ?? 0),
+            cacheReadInputTokens: isset($usageData["cacheReadInputTokens"])
+                ? (int) $usageData["cacheReadInputTokens"]
+                : null,
+            cacheWriteInputTokens: isset($usageData["cacheWriteInputTokens"])
+                ? (int) $usageData["cacheWriteInputTokens"]
+                : null,
+        );
+    }
+
+    /** @param array<string, mixed> $metricsData */
+    public static function metricsFromArray(array $metricsData): Metrics
+    {
+        return new Metrics((float) ($metricsData["latencyMs"] ?? 0));
+    }
+
+    private static function accumulateNullableInt(?int $target, ?int $source): ?int
+    {
+        if ($target === null && $source === null) {
+            return null;
+        }
+
+        return ($target ?? 0) + ($source ?? 0);
+    }
+
+    /**
+     * Resolve the invocation state for an orchestrator run.
+     *
+     * @param array<string, mixed> $invocationState
+     * @return array<string, mixed>
+     */
+    public static function mergeInvocationState(
+        ?InvokeOptions $options,
+        array $invocationState,
+    ): array {
+        if ($invocationState !== []) {
+            return $invocationState;
+        }
+
+        return $options === null ? [] : $options->invocationState;
     }
 
     /** @param list<mixed> $interrupts */

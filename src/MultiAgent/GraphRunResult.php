@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\MultiAgent;
 
 use Strands\Agent\AgentResult;
+use Strands\Models\Metrics;
+use Strands\Models\Usage;
 
 final readonly class GraphRunResult implements MultiAgentRunResult
 {
@@ -12,6 +14,10 @@ final readonly class GraphRunResult implements MultiAgentRunResult
     public array $steps;
 
     private SharedContext $sharedContext;
+
+    private Usage $accumulatedUsage;
+
+    private Metrics $accumulatedMetrics;
 
     /**
      * @param list<GraphNodeResult> $steps
@@ -22,6 +28,11 @@ final readonly class GraphRunResult implements MultiAgentRunResult
         public MultiAgentStatus $status = MultiAgentStatus::Completed,
         public ?string $reason = null,
         ?SharedContext $sharedContext = null,
+        public int $totalNodes = 0,
+        public int $executionCount = 0,
+        public int $executionTime = 0,
+        ?Usage $accumulatedUsage = null,
+        ?Metrics $accumulatedMetrics = null,
     ) {
         if ($steps === []) {
             throw new \InvalidArgumentException(
@@ -31,6 +42,8 @@ final readonly class GraphRunResult implements MultiAgentRunResult
 
         $this->steps = array_values($steps);
         $this->sharedContext = $sharedContext ?? new SharedContext();
+        $this->accumulatedUsage = $accumulatedUsage ?? new Usage();
+        $this->accumulatedMetrics = $accumulatedMetrics ?? new Metrics(0.0);
     }
 
     public function status(): MultiAgentStatus
@@ -73,6 +86,16 @@ final readonly class GraphRunResult implements MultiAgentRunResult
         return $this->steps;
     }
 
+    /**
+     * Node ids in execution order. Mirrors upstream `GraphResult.execution_order`.
+     *
+     * @return list<string>
+     */
+    public function executionOrder(): array
+    {
+        return $this->path();
+    }
+
     /** @return list<AgentResult> */
     public function agentResults(): array
     {
@@ -108,6 +131,68 @@ final readonly class GraphRunResult implements MultiAgentRunResult
         return $this->reason;
     }
 
+    public function accumulatedUsage(): Usage
+    {
+        return $this->accumulatedUsage;
+    }
+
+    public function accumulatedMetrics(): Metrics
+    {
+        return $this->accumulatedMetrics;
+    }
+
+    /**
+     * Distinct nodes that completed successfully.
+     *
+     * @return list<string>
+     */
+    public function completedNodeIds(): array
+    {
+        return $this->nodeIdsWithStatus(MultiAgentStatus::Completed);
+    }
+
+    /**
+     * Distinct nodes that reported a failed status.
+     *
+     * @return list<string>
+     */
+    public function failedNodeIds(): array
+    {
+        return $this->nodeIdsWithStatus(MultiAgentStatus::Failed);
+    }
+
+    /** @return list<string> */
+    public function interruptedNodeIds(): array
+    {
+        return $this->nodeIdsWithStatus(MultiAgentStatus::Interrupted);
+    }
+
+    public function completedNodes(): int
+    {
+        return count($this->completedNodeIds());
+    }
+
+    public function failedNodes(): int
+    {
+        return count($this->failedNodeIds());
+    }
+
+    public function interruptedNodes(): int
+    {
+        return count($this->interruptedNodeIds());
+    }
+
+    /** @return list<string> */
+    public function entryPoints(): array
+    {
+        $ids = [];
+        foreach ($this->steps as $step) {
+            $ids[$step->nodeId] = true;
+        }
+
+        return array_keys($ids);
+    }
+
     /** @return array<string, mixed> */
     public function jsonSerialize(): array
     {
@@ -117,6 +202,30 @@ final readonly class GraphRunResult implements MultiAgentRunResult
             "steps" => $this->steps,
             "sharedContext" => $this->shared(),
             "reason" => $this->reason,
+            "totalNodes" => $this->totalNodes,
+            "executionCount" => $this->executionCount,
+            "executionTime" => $this->executionTime,
+            "accumulatedUsage" => $this->accumulatedUsage->toArray(),
+            "accumulatedMetrics" => $this->accumulatedMetrics->toArray(),
+            "completedNodes" => $this->completedNodes(),
+            "failedNodes" => $this->failedNodes(),
+            "interruptedNodes" => $this->interruptedNodes(),
+            "executionOrder" => $this->executionOrder(),
         ];
+    }
+
+    /** @return list<string> */
+    private function nodeIdsWithStatus(MultiAgentStatus $status): array
+    {
+        $ids = [];
+        foreach ($this->steps as $step) {
+            if ($step->status !== $status) {
+                continue;
+            }
+
+            $ids[$step->nodeId] = true;
+        }
+
+        return array_keys($ids);
     }
 }
