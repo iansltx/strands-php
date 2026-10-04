@@ -66,6 +66,8 @@ final class HttpHandler
             }
 
             return $this->httpError(404, "A2A endpoint not found.");
+        } catch (InvalidParamsException $exception) {
+            return $this->httpError(400, $exception->getMessage());
         } catch (\InvalidArgumentException $exception) {
             return $this->httpError(400, $exception->getMessage());
         } catch (\OutOfBoundsException $exception) {
@@ -165,6 +167,10 @@ final class HttpHandler
 
             return HttpResponse::json(
                 $this->jsonRpcError($id, -32601, "Method not found."),
+            );
+        } catch (InvalidParamsException $exception) {
+            return HttpResponse::json(
+                $this->jsonRpcError($id, -32602, $exception->getMessage()),
             );
         } catch (\InvalidArgumentException $exception) {
             return HttpResponse::json(
@@ -502,15 +508,37 @@ final class HttpHandler
             ]];
         }
 
+        $advertisedParts = [];
+        $messageText = $result->text;
+        if (
+            $state === "input-required" &&
+            $result->agentResult !== null
+        ) {
+            // The interrupt ids are generated server-side, so the status message carries them in a
+            // DataPart that lets a client address its response back to the interrupt that raised it.
+            // stop_reason is the authoritative signal; the prose derives from interrupt details.
+            $advertisedParts = A2AInterrupts::advertisementParts(
+                $result->agentResult->interrupts,
+            );
+            $messageText = A2AInterrupts::requiresInputText(
+                $result->agentResult->interrupts,
+            );
+        }
+
         if (
             in_array($state, ["input-required", "auth-required", "failed"], true) &&
-            $result->text !== ""
+            $messageText !== ""
         ) {
+            $messageParts = [["kind" => "text", "text" => $messageText]];
+            foreach ($advertisedParts as $advertisedPart) {
+                $messageParts[] = $advertisedPart;
+            }
+
             $task["status"]["message"] = [
                 "kind" => "message",
                 "messageId" => "status-" . $result->taskId,
                 "role" => "agent",
-                "parts" => [["kind" => "text", "text" => $result->text]],
+                "parts" => $messageParts,
             ];
         }
 

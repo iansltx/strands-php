@@ -58,6 +58,7 @@ use Strands\Plugins\PluginRegistry;
 use Strands\Support\Json;
 use Strands\Session\IdentifiedSessionManager;
 use Strands\Session\LifecycleSessionManager;
+use Strands\Session\SessionManager;
 use Strands\Types\SnapshotException;
 use Strands\Storage\Storage;
 use Strands\Storage\InMemoryStorage;
@@ -264,6 +265,11 @@ final class Agent implements AgentBase
     public function storage(): Storage
     {
         return $this->storage;
+    }
+
+    public function sessionManager(): ?SessionManager
+    {
+        return $this->config->sessionManager;
     }
 
     public function sessionId(): ?string
@@ -856,7 +862,7 @@ final class Agent implements AgentBase
 
     public function saveSession(?string $snapshotId = null): string
     {
-        return $this->sessionManager()->save(
+        return $this->requireSessionManager()->save(
             $this->sessionId() ?? $this->id(),
             $this->takeSnapshot(),
             $snapshotId,
@@ -872,12 +878,12 @@ final class Agent implements AgentBase
 
     public function loadSession(string $snapshotId): void
     {
-        $this->loadSnapshot($this->sessionManager()->load($this->sessionId() ?? $this->id(), $snapshotId));
+        $this->loadSnapshot($this->requireSessionManager()->load($this->sessionId() ?? $this->id(), $snapshotId));
     }
 
     public function loadLatestSession(): bool
     {
-        $sessionManager = $this->sessionManager();
+        $sessionManager = $this->requireSessionManager();
         $snapshots = $this->visibleSnapshotIds($sessionManager->list($this->sessionId() ?? $this->id()));
         if ($snapshots === []) {
             return false;
@@ -892,13 +898,13 @@ final class Agent implements AgentBase
     public function listSnapshots(): array
     {
         return array_values($this->visibleSnapshotIds(
-            $this->sessionManager()->list($this->sessionId() ?? $this->id()),
+            $this->requireSessionManager()->list($this->sessionId() ?? $this->id()),
         ));
     }
 
     public function deleteSession(): void
     {
-        $this->sessionManager()->delete($this->sessionId() ?? $this->id());
+        $this->requireSessionManager()->delete($this->sessionId() ?? $this->id());
     }
 
     public function asTool(
@@ -2767,7 +2773,7 @@ final class Agent implements AgentBase
         return $block;
     }
 
-    private function sessionManager(): \Strands\Session\SessionManager
+    private function requireSessionManager(): \Strands\Session\SessionManager
     {
         $sessionManager = $this->config->sessionManager;
         if ($sessionManager === null) {

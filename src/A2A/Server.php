@@ -14,6 +14,9 @@ final class Server implements TaskDispatcher
 
     private TaskStore $taskStore;
 
+    /** Override for the URL advertised in the AgentCard; null falls back to the per-call URL. */
+    private ?string $agentCardUrl = null;
+
     /** @param list<TaskExecutor>|array<string, TaskExecutor> $executors */
     public function __construct(
         array $executors = [],
@@ -57,8 +60,31 @@ final class Server implements TaskDispatcher
         return $this->taskStore;
     }
 
+    /**
+     * The URL advertised in the AgentCard: the override when set, else `$fallback`.
+     *
+     * Defaults to the per-call URL so the card can advertise a custom base (upstream commit
+     * 5afa2901, e.g. without a trailing slash or behind a different gateway host).
+     */
+    public function agentCardUrl(string $fallback = "/a2a"): string
+    {
+        return $this->agentCardUrl ?? $fallback;
+    }
+
+    /**
+     * Override the URL advertised in the AgentCard; pass null to clear the override.
+     */
+    public function setAgentCardUrl(?string $url): self
+    {
+        $this->agentCardUrl = $url;
+
+        return $this;
+    }
+
     public function agentCard(string $url = "/a2a"): A2AAgentCard
     {
+        $url = $this->agentCardUrl($url);
+
         if ($this->agentCard instanceof A2AAgentCard) {
             return $this->agentCard;
         }
