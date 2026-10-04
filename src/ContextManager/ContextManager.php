@@ -6,6 +6,8 @@ namespace Strands\ContextManager;
 
 use InvalidArgumentException;
 use Strands\Agent\Agent;
+use Strands\ContextManager\Agentic\AgenticContextTools;
+use Strands\ContextManager\Agentic\ContextStatusInjection;
 use Strands\Conversation\ConversationManager;
 use Strands\Conversation\NullConversationManager;
 use Strands\Conversation\SlidingWindowConversationManager;
@@ -234,6 +236,11 @@ final class ContextManager implements Plugin, RuntimePlugin
 
         if ($this->stash !== null && $this->enableRetrievalTool) {
             $agent->toolRegistry()->add(RetrievalTool::create($this->stash));
+        }
+
+        if ($this->preset === 'agentic') {
+            $agent->toolRegistry()->add(AgenticContextTools::all());
+            $agent->addHook(BeforeModelCallEvent::class, ContextStatusInjection::create());
         }
 
         foreach ($this->strategies as $strategy) {
