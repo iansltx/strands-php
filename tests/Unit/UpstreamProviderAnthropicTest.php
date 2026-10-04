@@ -46,7 +46,11 @@ final class UpstreamProviderAnthropicTest extends TestCase
         self::assertSame('sig', $result->message->content[0]->signature);
         self::assertInstanceOf(ReasoningBlock::class, $result->message->content[1]);
         self::assertSame('redacted', $result->message->content[1]->redactedContent);
-        self::assertSame(110, $result->metadata?->usage?->inputTokens);
+        // Upstream keeps Anthropic's input_tokens bare (it excludes the cache counters)
+        // and reports the four-counter sum as the total.
+        self::assertSame(10, $result->metadata?->usage?->inputTokens);
+        self::assertSame(80, $result->metadata->usage->cacheReadInputTokens);
+        self::assertSame(20, $result->metadata->usage->cacheWriteInputTokens);
         self::assertSame(115, $result->metadata->usage->totalTokens());
     }
 

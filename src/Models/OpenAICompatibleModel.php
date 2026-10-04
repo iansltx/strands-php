@@ -682,7 +682,7 @@ class OpenAICompatibleModel extends Model
         );
         if (is_array($data["usage"] ?? null)) {
             yield new ModelMetadataEvent(
-                Usage::fromArray($data["usage"]),
+                Usage::fromProviderPayload($data["usage"]),
                 new Metrics(
                     ((float) hrtime(true) - (float) $started) / 1_000_000,
                 ),
@@ -714,7 +714,7 @@ class OpenAICompatibleModel extends Model
             $this->throwIfProviderErrorResponse($chunk, "openai");
             $lastChunk = $chunk;
             if (is_array($chunk["usage"] ?? null)) {
-                $usage = Usage::fromArray($chunk["usage"]);
+                $usage = Usage::fromProviderPayload($chunk["usage"]);
             }
 
             $choice = $chunk["choices"][0] ?? null;

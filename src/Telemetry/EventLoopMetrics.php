@@ -58,8 +58,11 @@ final class EventLoopMetrics implements \JsonSerializable
             return null;
         }
 
+        $usage = $invocation->cycles[count($invocation->cycles) - 1]->usage;
+
         return TelemetryUsage::totalPromptTokens(
-            $invocation->cycles[count($invocation->cycles) - 1]->usage,
+            $usage,
+            $usage->providerTotalTokens,
         );
     }
 
@@ -75,7 +78,8 @@ final class EventLoopMetrics implements \JsonSerializable
 
         $usage = $invocation->cycles[count($invocation->cycles) - 1]->usage;
 
-        return TelemetryUsage::totalPromptTokens($usage) + $usage->outputTokens;
+        return TelemetryUsage::totalPromptTokens($usage, $usage->providerTotalTokens)
+            + $usage->outputTokens;
     }
 
     public function metricsClient(): MetricsClient
@@ -304,26 +308,13 @@ final class EventLoopMetrics implements \JsonSerializable
 
     private function accumulateUsage(Usage $target, Usage $source): Usage
     {
-        return new Usage(
-            inputTokens: $target->inputTokens + $source->inputTokens,
-            outputTokens: $target->outputTokens + $source->outputTokens,
-            cacheReadInputTokens: $this->accumulateNullableInt(
-                $target->cacheReadInputTokens,
-                $source->cacheReadInputTokens,
-            ),
-            cacheWriteInputTokens: $this->accumulateNullableInt(
-                $target->cacheWriteInputTokens,
-                $source->cacheWriteInputTokens,
-            ),
-        );
-    }
-
-    private function accumulateNullableInt(?int $target, ?int $source): ?int
-    {
-        if ($target === null && $source === null) {
-            return null;
+        // An empty target is an identity seed: adopt the first slice verbatim so its
+        // provider-reported total survives into the cycle's usage, which is what
+        // latestContextSize()/projectedContextSize() read.
+        if ($target->isEmpty()) {
+            return $source;
         }
 
-        return ($target ?? 0) + ($source ?? 0);
+        return $target->plus($source);
     }
 }

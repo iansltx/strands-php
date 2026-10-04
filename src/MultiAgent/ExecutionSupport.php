@@ -201,24 +201,18 @@ final class ExecutionSupport
      * Add a node's usage into a running total.
      *
      * Cached token counters are summed rather than dropped: each node reports a
-     * disjoint slice where `totalTokens` already includes the cache read/write
+     * disjoint slice where the provider total already includes the cache read/write
      * tokens, so the aggregated totals only reconcile when they are accumulated.
-     * Counters that neither side reports stay absent instead of materializing as 0.
+     * Counters that neither side reports stay absent instead of materializing as 0,
+     * and a slice without a provider total never lends the running total one.
      */
     public static function accumulateUsage(Usage $target, Usage $source): Usage
     {
-        return new Usage(
-            inputTokens: $target->inputTokens + $source->inputTokens,
-            outputTokens: $target->outputTokens + $source->outputTokens,
-            cacheReadInputTokens: self::accumulateNullableInt(
-                $target->cacheReadInputTokens,
-                $source->cacheReadInputTokens,
-            ),
-            cacheWriteInputTokens: self::accumulateNullableInt(
-                $target->cacheWriteInputTokens,
-                $source->cacheWriteInputTokens,
-            ),
-        );
+        if ($target->isEmpty()) {
+            return $source;
+        }
+
+        return $target->plus($source);
     }
 
     public static function accumulateMetrics(
@@ -247,15 +241,6 @@ final class ExecutionSupport
     public static function metricsFromArray(array $metricsData): Metrics
     {
         return new Metrics((float) ($metricsData["latencyMs"] ?? 0));
-    }
-
-    private static function accumulateNullableInt(?int $target, ?int $source): ?int
-    {
-        if ($target === null && $source === null) {
-            return null;
-        }
-
-        return ($target ?? 0) + ($source ?? 0);
     }
 
     /**

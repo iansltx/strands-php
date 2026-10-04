@@ -416,7 +416,7 @@ final class SageMakerModel extends Model
         );
         if (is_array($data["usage"] ?? null)) {
             yield new ModelMetadataEvent(
-                Usage::fromArray($data["usage"]),
+                Usage::fromProviderPayload($data["usage"]),
                 new Metrics(
                     ((float) hrtime(true) - (float) $started) / 1_000_000,
                 ),
@@ -451,7 +451,7 @@ final class SageMakerModel extends Model
             }
             $lastEvent = $event;
             if (is_array($event["usage"] ?? null)) {
-                $usage = Usage::fromArray($event["usage"]);
+                $usage = Usage::fromProviderPayload($event["usage"]);
             }
 
             $choice = is_array($event["choices"][0] ?? null)

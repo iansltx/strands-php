@@ -708,16 +708,25 @@ final class AnthropicModel extends Model
         }
     }
 
-    /** @param array<string, mixed> $data */
+    /**
+     * @param array<string, mixed> $data
+     */
     private function anthropicUsage(array $data): Usage
     {
-        $usage = Usage::fromArray($data);
+        $usage = Usage::fromProviderPayload($data);
+        $cacheRead = $usage->cacheReadInputTokens ?? 0;
+        $cacheWrite = $usage->cacheWriteInputTokens ?? 0;
 
+        // Anthropic's input_tokens excludes tokens read from or written to the cache, so
+        // inputTokens stays bare and the billed total is the sum of all four counters.
+        // That keeps this usage on the disjoint convention shared with Bedrock, which is
+        // what TelemetryUsage infers the cache convention from.
         return new Usage(
-            $usage->inputTokens + ($usage->cacheReadInputTokens ?? 0) + ($usage->cacheWriteInputTokens ?? 0),
-            $usage->outputTokens,
-            $usage->cacheReadInputTokens,
-            $usage->cacheWriteInputTokens
+            inputTokens: $usage->inputTokens,
+            outputTokens: $usage->outputTokens,
+            cacheReadInputTokens: $usage->cacheReadInputTokens,
+            cacheWriteInputTokens: $usage->cacheWriteInputTokens,
+            providerTotalTokens: $usage->inputTokens + $usage->outputTokens + $cacheRead + $cacheWrite,
         );
     }
 

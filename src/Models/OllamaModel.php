@@ -362,6 +362,10 @@ final class OllamaModel extends Model
         $inputTokens = (int) ($data["prompt_eval_count"] ?? 0);
         $outputTokens = (int) ($data["eval_count"] ?? 0);
         if ($inputTokens > 0 || $outputTokens > 0) {
+            // Applicability: Ollama publishes no total counter at all, only the two eval
+            // counts, so there is no provider total to parse. The Usage stays on the
+            // derived total, which for a cache-free payload is identical to what Ollama
+            // would have reported anyway.
             yield new ModelMetadataEvent(
                 new Usage($inputTokens, $outputTokens),
                 new Metrics(

@@ -406,7 +406,7 @@ final class OpenAIResponsesModel extends Model
 
         if (is_array($data["usage"] ?? null)) {
             yield new ModelMetadataEvent(
-                Usage::fromArray($data["usage"]),
+                Usage::fromProviderPayload($data["usage"]),
                 new Metrics(
                     ((float) hrtime(true) - (float) $started) / 1_000_000,
                 ),
@@ -457,7 +457,7 @@ final class OpenAIResponsesModel extends Model
                     $stopReason = StopReason::MaxTokens;
                 }
                 if (is_array($response["usage"] ?? null)) {
-                    $usage = Usage::fromArray($response["usage"]);
+                    $usage = Usage::fromProviderPayload($response["usage"]);
                 }
                 break;
             }
@@ -586,7 +586,7 @@ final class OpenAIResponsesModel extends Model
                     );
                 }
                 if (is_array($response["usage"] ?? null)) {
-                    $usage = Usage::fromArray($response["usage"]);
+                    $usage = Usage::fromProviderPayload($response["usage"]);
                 }
                 continue;
             }

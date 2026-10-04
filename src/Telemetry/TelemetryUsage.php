@@ -10,7 +10,10 @@ final class TelemetryUsage
 {
     public static function record(Span $span, Usage $usage): void
     {
-        $span->setAttribute('gen_ai.usage.input_tokens', self::totalPromptTokens($usage));
+        $span->setAttribute(
+            'gen_ai.usage.input_tokens',
+            self::totalPromptTokens($usage, $usage->providerTotalTokens),
+        );
         $span->setAttribute('gen_ai.usage.output_tokens', $usage->outputTokens);
         $optIn = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
         $latest = in_array(
@@ -37,10 +40,11 @@ final class TelemetryUsage
      *
      * Providers either fold cache tokens into inputTokens or report them separately; the
      * provider-reported total tells us which. When inputTokens + outputTokens equals the
-     * total, the cache is already inside inputTokens (subset convention, e.g. OpenAI/Gemini
-     * and the PHP Anthropic adapter); otherwise the cache counters are added on top
-     * (disjoint convention, e.g. raw Bedrock usage). When the provider total is unknown,
-     * the usage is treated as subset and inputTokens is returned as-is.
+     * total, the cache is already inside inputTokens (subset convention, e.g. OpenAI/Gemini);
+     * otherwise the cache counters are added on top (disjoint convention, e.g. Bedrock and
+     * Anthropic, whose input_tokens excludes the cache). When the provider total is unknown
+     * the usage is treated as subset and inputTokens is returned as-is, so a total is never
+     * inferred from our own derived sum.
      *
      * @see https://github.com/strands-agents/harness-sdk/issues/3546 Upstream a6c2e5e8 regression
      */

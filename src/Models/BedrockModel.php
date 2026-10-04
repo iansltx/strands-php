@@ -979,7 +979,7 @@ final class BedrockModel extends Model
         );
         if (is_array($data["usage"] ?? null)) {
             yield new ModelMetadataEvent(
-                Usage::fromArray($data["usage"]),
+                Usage::fromProviderPayload($data["usage"]),
                 new Metrics(
                     ((float) hrtime(true) - (float) $started) / 1_000_000,
                 ),
@@ -1280,7 +1280,7 @@ final class BedrockModel extends Model
                 }
                 yield new ModelMetadataEvent(
                     is_array($metadata["usage"] ?? null)
-                        ? Usage::fromArray($metadata["usage"])
+                        ? Usage::fromProviderPayload($metadata["usage"])
                         : null,
                     new Metrics(
                         (float) ($metrics["latencyMs"] ??

@@ -571,6 +571,11 @@ final class GeminiModel extends Model
             cacheReadInputTokens: isset($usage["cachedContentTokenCount"])
                 ? (int) $usage["cachedContentTokenCount"]
                 : null,
+            // Gemini's promptTokenCount already covers cachedContentTokenCount, so its
+            // reported total identifies the subset (cache-inside-input) convention.
+            providerTotalTokens: isset($usage["totalTokenCount"])
+                ? (int) $usage["totalTokenCount"]
+                : null,
         );
     }
 
