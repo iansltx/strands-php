@@ -4,19 +4,42 @@ declare(strict_types=1);
 
 namespace Strands\Models\Routing;
 
+use Strands\Agent\Agent;
+use Strands\Agent\StateStore;
+use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
+use Strands\Middleware\InvokeModelContext;
+use Strands\Middleware\MiddlewareStages;
 use Strands\Models\Model;
 use Strands\Models\StreamOptions;
+use Strands\Plugins\ModelDecorator;
+use Strands\Plugins\Plugin;
+use Strands\Plugins\RuntimePlugin;
+use Strands\Tools\ToolSpec;
 
 /**
  * Routes each invocation among candidate models.
  *
- * The selected model is kept for later model calls that share an invocation id,
- * including a tool cycle. A new invocation id selects again. A failed call asks
- * the strategy for another candidate. Events already yielded by the failed call
- * stay in the stream, then the replacement model's events follow.
+ * The selected model is kept for later model calls that share an invocation, including a
+ * tool cycle. A new invocation selects again. A failed call asks the strategy for another
+ * candidate. Events already yielded by the failed call stay in the stream, then the
+ * replacement model's events follow.
+ *
+ * The router is also a {@see Plugin}: pass it in `plugins` (or call
+ * {@see attachTo()} after construction) to register the selection middleware on the
+ * agent's `invokeModel` stage, which is where upstream registers it. Input handlers run in
+ * registration order, so registering the router before the capability middleware lets later
+ * handlers (the agentic `<context-status>` block) report the routed model's context window.
+ *
+ * PHP differs from upstream in one structural way: upstream swaps the selected model onto
+ * the stage context and drives failover from an `AfterModelCallEvent` hook, while this port
+ * keeps the router in the call chain and fails over inside {@see stream()}. The selection
+ * middleware therefore selects before any later input handler runs and leaves the router on
+ * the context — the router already delegates `modelId()`, config, context window, structured
+ * output, and token counts to the active model, and it is what preserves the already-yielded
+ * events and the switch cap when a candidate fails mid-stream.
  */
-final class ModelRouter extends Model
+final class ModelRouter extends Model implements Plugin, RuntimePlugin
 {
     /** @var list<RoutingCandidate> */
     private array $candidates;
@@ -37,7 +60,18 @@ final class ModelRouter extends Model
 
     private int $switches = 0;
 
-    private ?string $invocationId = null;
+    /**
+     * The invocation the current selection belongs to.
+     *
+     * The selection middleware scopes state by the stage's invocation-state store (one per
+     * invocation, compared by identity), a direct call scopes it by the invocation id on
+     * {@see StreamOptions}, and a direct call without an id (null) selects again every time.
+     * Holding the store keeps it from being freed and its id recycled while it is in scope.
+     */
+    private StateStore|string|null $scope = null;
+
+    /** @var \WeakMap<Agent, true> Agents this router is already attached to. */
+    private \WeakMap $attachedTo;
 
     /**
      * @param list<Model|RoutingCandidate> $models
@@ -57,9 +91,86 @@ final class ModelRouter extends Model
         $this->rejectDuplicates($this->candidates);
         $this->strategy = $strategy ?? new FallbackStrategy();
         $this->maxSwitches = $maxSwitches;
+        $this->attachedTo = new \WeakMap();
         parent::__construct([
             "modelId" => $this->defaultModel()->modelId() ?? "model-router",
         ]);
+    }
+
+    public function name(): string
+    {
+        return 'strands:model-router';
+    }
+
+    /** The router routes calls itself; it never wraps another model. */
+    public function decorateModel(Model $model): Model
+    {
+        return $model;
+    }
+
+    /** Plugin entry point: register the selection middleware on the agent's invokeModel stage. */
+    public function initialize(Agent $agent): void
+    {
+        $this->attachTo($agent);
+    }
+
+    /**
+     * Register the selection middleware for an agent that runs this router as its model.
+     *
+     * Idempotent per agent. Registering it is optional: an unattached router still selects in
+     * {@see prepareModelCall()}, which the agent calls on the model before the call.
+     *
+     * @throws \InvalidArgumentException When the agent does not run this router (directly or
+     *   through a {@see ModelDecorator}), since the stage context would then be routed away
+     *   from the model the agent actually invokes.
+     */
+    public function attachTo(Agent $agent): void
+    {
+        if (isset($this->attachedTo[$agent])) {
+            return;
+        }
+
+        if (!$this->routes($agent->model())) {
+            throw new \InvalidArgumentException(
+                'ModelRouter must be the agent model, directly or wrapped in a ModelDecorator,'
+                . ' to register its selection middleware',
+            );
+        }
+
+        $this->attachedTo[$agent] = true;
+        $agent->middlewareRegistry()->addMiddleware(
+            MiddlewareStages::invokeModel()->input(),
+            $this->selectionMiddleware(),
+        );
+    }
+
+    /**
+     * The `InvokeModelStage::input()` handler that applies this router's selection for the
+     * call, before any later input handler and before the terminal (upstream
+     * `_selection_middleware`).
+     *
+     * The selection is idempotent within an invocation, so the terminal's `prepareModelCall()`
+     * and every model call of a tool cycle keep the same candidate.
+     *
+     * @return callable(mixed): mixed
+     */
+    public function selectionMiddleware(): callable
+    {
+        return function (mixed $context): mixed {
+            if (!$context instanceof InvokeModelContext) {
+                throw new \TypeError(sprintf(
+                    'ModelRouter selection middleware must receive an InvokeModelContext, got %s.',
+                    get_debug_type($context),
+                ));
+            }
+
+            $this->selectForCall(
+                $context->invocationState,
+                $this->context($context->messages, $context->systemPrompt, $context->toolSpecs),
+            );
+
+            return $context;
+        };
     }
 
     /** @return list<RoutingCandidate> */
@@ -112,14 +223,18 @@ final class ModelRouter extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): void {
-        $this->syncInvocation($options?->invocationId);
-        if ($this->selectedModel instanceof Model) {
-            return;
-        }
-        [$candidate, $model] = $this->open($messages, $options);
-        $this->selected = $candidate;
-        $this->selectedModel = $model;
-        $this->switchedTo = [spl_object_id($candidate) => true];
+        // The stage context carries no invocation id, so once the selection middleware has
+        // scoped this router by the invocation state, that scope wins: re-reading the id here
+        // would discard the selection the middleware just made.
+        $scope = $this->scope instanceof StateStore ? $this->scope : $options?->invocationId;
+        $this->selectForCall(
+            $scope,
+            $this->context(
+                $messages,
+                $options?->systemPrompt,
+                $options === null ? [] : $options->toolSpecs,
+            ),
+        );
     }
 
     /**
@@ -163,7 +278,11 @@ final class ModelRouter extends Model
     private function advance(array $messages, ?StreamOptions $options): bool
     {
         while (true) {
-            $context = $this->context($messages, $options);
+            $context = $this->context(
+                $messages,
+                $options?->systemPrompt,
+                $options === null ? [] : $options->toolSpecs,
+            );
             try {
                 $candidate = $this->validated(
                     $this->strategy->select($context),
@@ -195,18 +314,35 @@ final class ModelRouter extends Model
     }
 
     /**
-     * @param list<Message> $messages
      * @return array{RoutingCandidate, Model}
      */
-    private function open(array $messages, ?StreamOptions $options): array
+    private function open(RoutingContext $context): array
     {
-        $context = $this->context($messages, $options);
         $candidate = $this->validated($this->strategy->select($context), $context);
         if (!$candidate instanceof RoutingCandidate) {
             return [$this->candidates[0], $this->defaultModel()];
         }
 
         return [$candidate, $this->resolve($candidate, $context)];
+    }
+
+    /**
+     * Select for a call that belongs to `$scope`, once per scope.
+     *
+     * @param StateStore|string|null $scope The invocation state store (middleware path), the
+     *   invocation id (direct call), or null (a direct call with no id, which selects again).
+     */
+    private function selectForCall(StateStore|string|null $scope, RoutingContext $context): void
+    {
+        $this->syncScope($scope);
+        if ($this->selectedModel instanceof Model) {
+            return;
+        }
+
+        [$candidate, $model] = $this->open($context);
+        $this->selected = $candidate;
+        $this->selectedModel = $model;
+        $this->switchedTo = [spl_object_id($candidate) => true];
     }
 
     private function resolve(RoutingCandidate $candidate, RoutingContext $context): Model
@@ -254,10 +390,16 @@ final class ModelRouter extends Model
         );
     }
 
-    /** @param list<Message> $messages */
-    private function context(array $messages, ?StreamOptions $options): RoutingContext
-    {
-        $systemPrompt = $options?->systemPrompt;
+    /**
+     * @param list<Message> $messages
+     * @param string|list<ContentBlock>|null $systemPrompt
+     * @param list<ToolSpec> $toolSpecs
+     */
+    private function context(
+        array $messages,
+        string|array|null $systemPrompt,
+        array $toolSpecs,
+    ): RoutingContext {
         if (is_array($systemPrompt)) {
             $systemPrompt = array_values($systemPrompt);
         }
@@ -265,22 +407,40 @@ final class ModelRouter extends Model
         return new RoutingContext(
             messages: array_values($messages),
             systemPrompt: $systemPrompt,
-            toolSpecs: $options === null ? [] : array_values($options->toolSpecs),
+            toolSpecs: array_values($toolSpecs),
             candidates: $this->candidates,
             attempts: $this->attempts,
         );
     }
 
-    private function syncInvocation(?string $invocationId): void
+    /**
+     * Drop the per-invocation selection when the scope changes.
+     *
+     * A null scope (a direct call with no invocation id) always selects again, matching the
+     * pre-middleware behavior.
+     */
+    private function syncScope(StateStore|string|null $scope): void
     {
-        if ($invocationId === null || $invocationId !== $this->invocationId) {
-            $this->invocationId = $invocationId;
-            $this->selected = null;
-            $this->selectedModel = null;
-            $this->attempts = [];
-            $this->switchedTo = [];
-            $this->switches = 0;
+        if ($scope !== null && $scope === $this->scope) {
+            return;
         }
+
+        $this->scope = $scope;
+        $this->selected = null;
+        $this->selectedModel = null;
+        $this->attempts = [];
+        $this->switchedTo = [];
+        $this->switches = 0;
+    }
+
+    /** Whether `$model` is this router, or a decorator wrapping it. */
+    private function routes(Model $model): bool
+    {
+        while ($model instanceof ModelDecorator) {
+            $model = $model->innerModel();
+        }
+
+        return $model === $this;
     }
 
     private function activeModel(): Model

@@ -16,6 +16,7 @@ use Strands\Exceptions\ContextWindowOverflowException;
 use Strands\Hooks\AfterModelCallEvent;
 use Strands\Hooks\BeforeModelCallEvent;
 use Strands\Hooks\MessageAddedEvent;
+use Strands\Middleware\MiddlewareStages;
 use Strands\Models\Model;
 use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
@@ -240,7 +241,15 @@ final class ContextManager implements Plugin, RuntimePlugin
 
         if ($this->preset === 'agentic') {
             $agent->toolRegistry()->add(AgenticContextTools::all());
-            $agent->addHook(BeforeModelCallEvent::class, ContextStatusInjection::create());
+            // On the invokeModel input stage (upstream `InvokeModelStage.Input`), not on a
+            // BeforeModelCallEvent hook: the stage context carries a copy of the messages,
+            // so the per-call block reaches the model without touching agent history, and
+            // the window reported is the one of the model that handles the call — which is
+            // what a routing middleware registered earlier on the same stage selects.
+            $agent->middlewareRegistry()->addMiddleware(
+                MiddlewareStages::invokeModel()->input(),
+                ContextStatusInjection::create(),
+            );
         }
 
         foreach ($this->strategies as $strategy) {
