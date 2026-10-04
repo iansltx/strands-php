@@ -41,6 +41,15 @@ final readonly class Swarm implements MultiAgentOrchestrator
 
     private SharedContext $initialSharedContext;
 
+        /**
+         * Pristine copy of the constructor-seeded shared context.
+         *
+         * A restored payload overwrites `initialSharedContext`, but a reset-to-fresh-run must start from
+         * what this instance was built with rather than from the previous run's knowledge, matching
+         * upstream `_reset_for_fresh_run` clearing the swarm-owned shared context.
+         */
+    private SharedContext $seedSharedContext;
+
     private bool $injectCoordinationTools;
 
     private RestoredMultiAgentState $restoredState;
@@ -48,6 +57,8 @@ final readonly class Swarm implements MultiAgentOrchestrator
     /**
      * @param list<Agent|MultiAgentOrchestrator>|array<string, Agent|MultiAgentOrchestrator> $agents
      * @param (callable(SwarmMemberResult, SwarmContext): ?SwarmHandoff)|null $handoffDecider
+     * @param list<MultiAgentPlugin> $plugins Orchestrator-level plugins, initialized once per swarm
+     *     rather than once per member or per invocation.
      */
     public function __construct(
         array $agents,
@@ -68,6 +79,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         bool $injectCoordinationTools = true,
         ?int $maxHandoffs = null,
         ?int $maxIterations = null,
+        array $plugins = [],
     ) {
         if ($agents === []) {
             throw new \InvalidArgumentException(
@@ -176,8 +188,19 @@ final readonly class Swarm implements MultiAgentOrchestrator
         $this->repetitiveHandoffMinUniqueMembers = $effectiveMinUnique;
         $this->initialSharedContext =
             $sharedContext?->copy() ?? new SharedContext();
+        $this->seedSharedContext = $this->initialSharedContext->copy();
         $this->injectCoordinationTools = $injectCoordinationTools;
         $this->restoredState = new RestoredMultiAgentState();
+
+        foreach ($plugins as $plugin) {
+            if (!$plugin instanceof MultiAgentPlugin) {
+                throw new \InvalidArgumentException(
+                    "Swarm plugins must implement MultiAgentPlugin.",
+                );
+            }
+
+            $this->hooks->addPlugin($plugin, $this);
+        }
     }
 
     public static function fromAgents(
@@ -246,17 +269,40 @@ final readonly class Swarm implements MultiAgentOrchestrator
         $restored = $this->restoredState->consume();
         $history = $this->restoredSwarmHistory($restored);
         $sharedOutputs = $this->restoredSharedOutputs($restored, $history);
-        $shared =
-            $this->restoredSharedContext($restored) ??
-            $this->initialSharedContext->copy();
+        $shared = $this->restoredSharedContext($restored) ?? $this->seedSharedContext->copy();
         $handoffs = $this->restoredHandoffs($restored);
         $previousHandoff =
             $handoffs === [] ? null : $handoffs[count($handoffs) - 1];
-        $currentMemberId = $this->restoredCurrentMemberId(
-            $restored,
-            $history,
-            $previousHandoff,
-        );
+
+        // A completed payload replays its recorded results rather than resuming: the run already
+        // finished, so there is no frontier to honour and re-executing would duplicate its work.
+        $completedReplay =
+            $restored !== null &&
+            $history !== [] &&
+            $this->statusFromPayload($restored) === MultiAgentStatus::Completed;
+
+        // A frontier naming a member this swarm no longer defines is not resumable: the persisted
+        // history, results, and handoff all describe a topology that no longer exists, so restoring
+        // a surviving member would hand it another member's work. Fall back to a fresh run and drop
+        // the stale shared context rather than rendering it into the new run's prompts.
+        $frontier = $completedReplay
+            ? null
+            : $this->restoredFrontier($restored);
+        if ($restored !== null && $frontier === null && !$completedReplay) {
+            $history = [];
+            $sharedOutputs = [];
+            $handoffs = [];
+            $previousHandoff = null;
+            $shared = $this->seedSharedContext->copy();
+        }
+
+        $currentMemberId =
+            $frontier ??
+            $this->restoredCurrentMemberId(
+                $restored,
+                $history,
+                $previousHandoff,
+            );
         if (
             $history !== [] &&
             $history[count($history) - 1]->memberId === $currentMemberId &&
@@ -279,12 +325,8 @@ final readonly class Swarm implements MultiAgentOrchestrator
             "restored" => $restored !== null,
         ]);
 
-        if (
-            $restored !== null &&
-            $history !== [] &&
-            $this->statusFromPayload($restored) === MultiAgentStatus::Completed
-        ) {
-            $result = $this->result(
+        if ($completedReplay) {
+            return yield from $this->finish(
                 $history,
                 $sharedOutputs,
                 $handoffs,
@@ -292,35 +334,22 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 $this->stringOrNull($restored["reason"] ?? null),
                 $shared,
             );
-            yield $this->event("multiAgentResult", ["result" => $result]);
-            yield $this->event("multiAgentAfterInvocation", [
-                "status" => $result->status()->value,
-            ]);
-
-            return $result;
         }
 
         for ($step = count($history); $step < $this->maxSteps; $step++) {
             $reason = $this->repetitiveHandoffReason($history);
             if ($reason !== null) {
-                $result = $this->result(
+                return yield from $this->finish(
                     $history,
                     $sharedOutputs,
                     $handoffs,
                     MultiAgentStatus::Failed,
                     $reason,
                     $shared,
+                    $this->event("multiAgentRepetitiveHandoff", [
+                        "reason" => $reason,
+                    ]),
                 );
-                yield $this->event("multiAgentRepetitiveHandoff", [
-                    "reason" => $reason,
-                ]);
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                    "reason" => $reason,
-                ]);
-
-                return $result;
             }
 
             if (
@@ -328,25 +357,19 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 $this->isOverallTimeoutExceeded($startedAt)
             ) {
                 $reason = $this->overallTimeoutReason();
-                $result = $this->result(
+
+                return yield from $this->finish(
                     $history,
                     $sharedOutputs,
                     $handoffs,
                     MultiAgentStatus::Failed,
                     $reason,
                     $shared,
+                    $this->event("multiAgentTimeout", [
+                        "scope" => "overall",
+                        "reason" => $reason,
+                    ]),
                 );
-                yield $this->event("multiAgentTimeout", [
-                    "scope" => "overall",
-                    "reason" => $reason,
-                ]);
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                    "reason" => $reason,
-                ]);
-
-                return $result;
             }
 
             if ($this->resetOnRevisit && isset($visited[$currentMemberId])) {
@@ -449,39 +472,25 @@ final readonly class Swarm implements MultiAgentOrchestrator
             ]);
 
             if ($reason !== null) {
-                $result = $this->result(
+                return yield from $this->finish(
                     $history,
                     $sharedOutputs,
                     $handoffs,
                     MultiAgentStatus::Failed,
                     $reason,
                     $shared,
+                    $this->event("multiAgentNodeTimeout", [
+                        "memberId" => $currentMemberId,
+                        "nodeId" => $currentMemberId,
+                        "reason" => $reason,
+                    ]),
                 );
-                yield $this->event("multiAgentNodeTimeout", [
-                    "memberId" => $currentMemberId,
-                    "nodeId" => $currentMemberId,
-                    "reason" => $reason,
-                ]);
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                    "reason" => $reason,
-                ]);
-
-                return $result;
             }
 
             if ($memberResult->status() !== MultiAgentStatus::Completed) {
-                $result = $this->result(
-                    $history,
-                    $sharedOutputs,
-                    $handoffs,
-                    $memberResult->status(),
-                    null,
-                    $shared,
-                );
+                $interrupted = null;
                 if ($memberResult->status() === MultiAgentStatus::Interrupted) {
-                    yield $this->event("multiAgentNodeInterrupt", [
+                    $interrupted = $this->event("multiAgentNodeInterrupt", [
                         "memberId" => $currentMemberId,
                         "nodeId" => $currentMemberId,
                         "interrupts" => ExecutionSupport::resultInterrupts(
@@ -489,35 +498,33 @@ final readonly class Swarm implements MultiAgentOrchestrator
                         ),
                     ]);
                 }
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                ]);
 
-                return $result;
+                return yield from $this->finish(
+                    $history,
+                    $sharedOutputs,
+                    $handoffs,
+                    $memberResult->status(),
+                    null,
+                    $shared,
+                    $interrupted,
+                );
             }
 
             if ($this->isOverallTimeoutExceeded($startedAt)) {
                 $reason = $this->overallTimeoutReason();
-                $result = $this->result(
+
+                return yield from $this->finish(
                     $history,
                     $sharedOutputs,
                     $handoffs,
                     MultiAgentStatus::Failed,
                     $reason,
                     $shared,
+                    $this->event("multiAgentTimeout", [
+                        "scope" => "overall",
+                        "reason" => $reason,
+                    ]),
                 );
-                yield $this->event("multiAgentTimeout", [
-                    "scope" => "overall",
-                    "reason" => $reason,
-                ]);
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                    "reason" => $reason,
-                ]);
-
-                return $result;
             }
 
             $context = new SwarmContext(
@@ -535,7 +542,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 $requestedHandoff,
             );
             if ($handoff === null) {
-                $result = $this->result(
+                return yield from $this->finish(
                     $history,
                     $sharedOutputs,
                     $handoffs,
@@ -543,12 +550,6 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     null,
                     $shared,
                 );
-                yield $this->event("multiAgentResult", ["result" => $result]);
-                yield $this->event("multiAgentAfterInvocation", [
-                    "status" => $result->status()->value,
-                ]);
-
-                return $result;
             }
 
             if (!isset($this->agents[$handoff->toMemberId])) {
@@ -573,9 +574,67 @@ final readonly class Swarm implements MultiAgentOrchestrator
             $currentMemberId = $handoff->toMemberId;
         }
 
-        throw new \RuntimeException(
-            sprintf("Swarm exceeded max steps (%d).", $this->maxSteps),
+        // Upstream `SwarmState.should_continue` reports the limit as a FAILED result carrying the
+        // reason, rather than raising, so a member that keeps handing off more than once terminates
+        // the same way as every other limit. The string is copied verbatim from upstream.
+        $reason = sprintf("Max handoffs reached: %d", $this->maxSteps);
+
+        return yield from $this->finish(
+            $history,
+            $sharedOutputs,
+            $handoffs,
+            MultiAgentStatus::Failed,
+            $reason,
+            $shared,
+            $this->event("multiAgentMaxSteps", [
+                "maxSteps" => $this->maxSteps,
+                "reason" => $reason,
+            ]),
         );
+    }
+
+    /**
+     * Finalize the invocation before yielding the terminal result.
+     *
+     * Upstream `3d4cf9a1` moved the terminal result yield past the invocation teardown, so a
+     * consumer that reacts to the result observes an already-finalized invocation: the
+     * after-invocation hook has run, and the result carries the committed state.
+     *
+     * @param list<SwarmMemberResult> $history
+     * @param array<string, string> $sharedOutputs
+     * @param list<SwarmHandoff> $handoffs
+     * @return Generator<int, MultiAgentEvent, mixed, SwarmResult>
+     */
+    private function finish(
+        array $history,
+        array $sharedOutputs,
+        array $handoffs,
+        MultiAgentStatus $status,
+        ?string $reason,
+        SharedContext $shared,
+        ?MultiAgentEvent $detail = null,
+    ): Generator {
+        $result = $this->result(
+            $history,
+            $sharedOutputs,
+            $handoffs,
+            $status,
+            $reason,
+            $shared,
+        );
+
+        if ($detail instanceof MultiAgentEvent) {
+            yield $detail;
+        }
+
+        $finalized = ["status" => $result->status()->value];
+        if ($reason !== null) {
+            $finalized["reason"] = $reason;
+        }
+        yield $this->event("multiAgentAfterInvocation", $finalized);
+        yield $this->event("multiAgentResult", ["result" => $result]);
+
+        return $result;
     }
 
     /** @return array<string, mixed> */
@@ -768,14 +827,60 @@ final readonly class Swarm implements MultiAgentOrchestrator
         return $outputs;
     }
 
-    /** @param array<string, mixed>|null $payload */
+    /**
+         * Resolve the resume frontier: the member the next invocation must run.
+         *
+         * Mirrors upstream `deserialize_state`, which reads `next_nodes_to_execute` and treats an empty
+         * list — or one naming a node this swarm no longer defines — as unresumable. Returns null in
+         * both cases so the caller can fall back to a fresh run.
+         *
+         * @param array<string, mixed>|null $payload
+         */
+    private function restoredFrontier(?array $payload): ?string
+    {
+        if ($payload === null) {
+            return null;
+        }
+
+        $candidates = [];
+        $current = $this->stateString($payload, "currentMemberId", "current");
+        if ($current !== null) {
+            $candidates[] = $current;
+        }
+        foreach (
+            $this->stringList(
+                $payload["readyMemberIds"] ?? ($payload["ready"] ?? []),
+            ) as $memberId
+        ) {
+            $candidates[] = $memberId;
+        }
+
+        foreach ($candidates as $memberId) {
+            if (isset($this->agents[$memberId])) {
+                return $memberId;
+            }
+        }
+
+        return null;
+    }
+
+        /** @param array<string, mixed>|null $payload */
     private function restoredSharedContext(?array $payload): ?SharedContext
     {
         if ($payload === null || !is_array($payload["shared"] ?? null)) {
             return null;
         }
 
-        return SharedContext::fromArray($this->stringKeyed($payload["shared"]));
+        // Shared context is keyed by member id and is rendered into every later member's prompt, so
+        // entries belonging to a member this swarm no longer defines are dropped rather than leaked.
+        $values = $this->stringKeyed($payload["shared"]);
+        foreach (array_keys($values) as $memberId) {
+            if (!isset($this->agents[$memberId])) {
+                unset($values[$memberId]);
+            }
+        }
+
+        return SharedContext::fromArray($values);
     }
 
     /**
@@ -801,6 +906,15 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 $item["toMemberId"] ?? ($item["to_member_id"] ?? null),
             );
             if ($from === null || $to === null) {
+                continue;
+            }
+
+            // A handoff message is written for its target and rendered into that target's prompt,
+            // so a handoff naming a member this swarm no longer defines is dropped whole.
+            if (
+                !isset($this->agents[$from]) ||
+                !isset($this->agents[$to])
+            ) {
                 continue;
             }
 

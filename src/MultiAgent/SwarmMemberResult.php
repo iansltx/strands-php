@@ -7,7 +7,7 @@ namespace Strands\MultiAgent;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentResult;
 
-final readonly class SwarmMemberResult implements MultiAgentStepResult
+final readonly class SwarmMemberResult implements MultiAgentStepResult, \Stringable
 {
     public function __construct(
         public string $memberId,
@@ -50,6 +50,24 @@ final readonly class SwarmMemberResult implements MultiAgentStepResult
     public function text(): string
     {
         return ExecutionSupport::resultText($this->result);
+    }
+
+    /**
+     * Human-readable string form, mirroring upstream `NodeResult.__str__`.
+     *
+     * Delegates to the inner result's string representation: an AgentResult renders its text
+     * content, and a nested multi-agent result renders recursively. Unlike upstream, PHP appends
+     * no framework separator newline to `AgentResult::text()`, so the payload is returned verbatim
+     * and all user-owned whitespace (indentation, markdown hard-breaks, trailing newlines) is
+     * preserved.
+     */
+    public function __toString(): string
+    {
+        if ($this->result instanceof \Stringable) {
+            return $this->result->__toString();
+        }
+
+        return $this->text();
     }
 
     /** @return list<AgentResult> */

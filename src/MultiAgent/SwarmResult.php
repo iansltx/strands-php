@@ -6,7 +6,7 @@ namespace Strands\MultiAgent;
 
 use Strands\Agent\AgentResult;
 
-final readonly class SwarmResult implements MultiAgentRunResult
+final readonly class SwarmResult implements MultiAgentRunResult, \Stringable
 {
     /** @var list<SwarmMemberResult> */
     public array $results;
@@ -84,6 +84,54 @@ final readonly class SwarmResult implements MultiAgentRunResult
                 $this->results,
             ),
         );
+    }
+
+    /**
+     * Human-readable string form, mirroring upstream `MultiAgentResult.__str__`.
+     *
+     * Priority order:
+     * 1. Interrupts (if present) render as the stringified interrupt payloads.
+     * 2. Node results render as `<memberId>: <member text>`, one per line, skipping members whose
+     *    text is empty.
+     *
+     * Upstream strips exactly one framework separator newline that `AgentResult.__str__` appends.
+     * PHP appends no such separator, so nothing is stripped and every user-owned whitespace
+     * character in the payload survives.
+     */
+    public function __toString(): string
+    {
+        $interrupts = $this->interrupts();
+        if ($interrupts !== []) {
+            return self::stringifyInterrupts($interrupts);
+        }
+
+        $parts = [];
+        foreach ($this->results as $memberResult) {
+            $text = $memberResult->__toString();
+            if ($text !== "") {
+                $parts[] = $memberResult->memberId . ": " . $text;
+            }
+        }
+
+        return implode("\n", $parts);
+    }
+
+    /** @param list<mixed> $interrupts */
+    private static function stringifyInterrupts(array $interrupts): string
+    {
+        $payloads = [];
+        foreach ($interrupts as $interrupt) {
+            $payloads[] = $interrupt instanceof \JsonSerializable
+                ? $interrupt->jsonSerialize()
+                : $interrupt;
+        }
+
+        $encoded = json_encode(
+            $payloads,
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
+        );
+
+        return $encoded === false ? "" : $encoded;
     }
 
     public function resultFor(string $memberId): ?SwarmMemberResult
