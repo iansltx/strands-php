@@ -5,9 +5,9 @@ Stopped on 3 October 2026 because the user was low on monthly usage. The catch-u
 ## Resume here
 
 1. Read this file, `AGENTS.md`, and [docs/upstream-sync.md](docs/upstream-sync.md).
-2. Inspect `git status` and the commit log. The last implementation commit is `ad73e47` (idempotency tokens and unsafe reentrant invocations). Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
+2. Inspect `git status` and the commit log. The last implementation commit is `0f29050` (telemetry gaps). Work is on `main` in `/Volumes/Code/CH/strands-php`. Origin is `git@github.com:iansltx/strands-php`.
 3. The only pre-existing untracked files are `.phpactor.json` and `build/`. Leave them alone and stage explicit paths. There are no uncommitted SDK changes at this stop.
-4. Start at **Next implementation work → Agent, conversation and context framework, item 5** (context manager). Item 6 (middleware) follows it. Provider items 1–6 and agent items 1–4 are landed.
+4. Start at **Next implementation work → Agent, conversation and context framework, item 6** (middleware stage chains and intervention semantics). The context manager framework (item 5, including agentic mode), memory extraction, the telemetry parity audit, and FileSessionManager hardening are landed.
 5. Continue committing tested units. Push only when the entire catch-up and final audit are complete. A green suite does not establish upstream feature parity.
 
 The user authorized sustained implementation, commits as tested units land, and a final push. Do not ask for that authorization again. Resume when a new session is directed to continue this catch-up.
@@ -16,11 +16,16 @@ The user authorized sustained implementation, commits as tested units land, and 
 
 | Commit | Behavior |
 | --- | --- |
-| `d4c1d75` | Delegated agent-as-tool completion ends the parent turn |
-| `6ab9f98` | A resume cancelled before tools run keeps the pending interrupt |
-| `ad73e47` | Idempotency tokens and `UnsafeReentrant` invocations |
+| `ac84409` | Context manager stash, retrieval tool, stash search, and truncate/summarize methods |
+| `ab18a42` | Context manager drop/truncate/summarize/emergency strategies, Offload factory, and presets |
+| `f0ae08b` | ContextManager plugin with Agent integration and snapshot stash persistence |
+| `2a77d19` | Agentic context tools (`summarize_context`, `truncate_context`, `pin_context`) and live token status |
+| `940a4ec` | Memory extraction: typed config/triggers, model extractor, coordinator, sequence numbers |
+| `0f29050` | Telemetry gaps: cancellation span closure, memory span lifecycle, context sizes, parts-form system instructions |
+| `76ff11a` | FileSessionManager path traversal and unsafe-ID hardening |
+| `63880cb` | Whole-tree PHPStan cleanliness restored (pre-existing baseline drift) |
 
-Decisions that must stay: an unsettled duplicate token throws `ConcurrentInvocationException` instead of waiting, because PHP has one call stack. Tokens use strict equality. `UnsafeReentrant` does not hold the invocation lock. A sole successful delegation tool sets `AfterToolsEvent::$endTurn`. Sub-agent stream events are not unwrapped. PHP has no middleware interrupt snapshot.
+Decisions that must stay: PHP strategies mutate a `ContextState` message list and the manager writes it back with `Agent::setMessages()`, because PHP arrays are value types; marker messages receive tracking ids on write-back. With a context manager the conversation manager is `NullConversationManager`, and a co-provided conversation manager is ignored (upstream warns). Overflow recovery retries through `AfterModelCallEvent::$retry` up to three times; when no strategy acts, `NullConversationManager::reduceContext` rethrows the overflow. The agentic token-status block is a `BeforeModelCallEvent` hook (PHP has no middleware stage yet) and increments `dynamicTrailingBlocks` only for a user-role last message. Emergency truncation ignores pins. Retrieval tool results are never offloaded; the stash literal pattern fallback is case-sensitive like upstream. Memory extraction is synchronous (no asyncio), uses per-store high-water marks with retry and backoff, and carries sequence numbers in `AddMessagesContext`. The telemetry `memory.*` span helpers are landed but `MemoryManager` still needs to adopt them; `Usage` still lacks a provider-reportable total for cached-token context sizing; the Agent interrupt path still skips tool-span closure (all reported under their owning units).
 
 ## Upstream targets and migration
 
@@ -41,8 +46,8 @@ The existing upstream clone is `/private/tmp/strands-upstream-20261003`. It is a
 
 - PHP 8.5.7 and Composer are available. Public APIs target PHP 8.5+, use strict types, repository PSR-12 rules, and PHPStan level 8 with the existing baseline. Do not add baseline entries to conceal new errors.
 - Development dependencies were restored from the existing `composer.lock`. PHPUnit is **13.1.12**, rather than the previously installed 12.5. The lockfile was not changed.
-- `composer cs` and `composer analyse` last passed as whole-tree gates at the earlier October 3 checkpoint (**421 tests / 2,344 assertions**). They were not re-run against the whole tree at this stop.
-- After `ad73e47`, focused `phpcs` and PHPStan passed on the changed files, and `php -d xdebug.mode=off vendor/bin/phpunit --no-coverage` passed with **517 tests / 2,781 assertions**.
+- `composer cs` and `composer analyse` pass as whole-tree gates at this checkpoint (**822 tests / 4,211 assertions**, after `0f29050`).
+- After `0f29050`, the whole suite, `phpcs`, and PHPStan (level 8, existing baseline) pass against the whole tree.
 - Each landed unit in this session passed its focused PHPUnit tests immediately before committing. The documentation commit does not change the validated PHP tree.
 
 Required gates remain:
@@ -111,19 +116,19 @@ The audit gap statements describe the state when written and can be stale; recon
 2. Agent memory manager registration, synchronous flush, and shutdown are landed in `75d5b00`. `invoke()` and `resume()` flush in `finally`. Streaming does not. A flush failure replaces an invocation failure. A manager passed only through `plugins` is not auto-flushed. PHP accepts a `MemoryManager` instance and does not wrap a config array.
 3. Durable checkpoint loop integration is landed in `e898d7d`. Tool cycles stop at `after_model` and `after_tools` and resume from the marker. Interrupt and cancellation take precedence. The marker is not a session snapshot. Snapshot and app-data fields were dropped.
 4. Multiple continuation inputs are landed in `6e22dca`. Delegated agent-as-tool completion is landed in `d4c1d75`. A sole successful delegation tool ends the parent turn with the child's content. Mixed batches are cancelled, blank and error results continue, and stateful models reject delegation. PHP does not unwrap sub-agent stream events. A resume cancelled before tools run keeps the pending interrupt (`6ab9f98`). A finished tool clears it. PHP has no middleware interrupt snapshot. Idempotency tokens and `UnsafeReentrant` are landed in `ad73e47`. An unsettled duplicate on the same call stack throws instead of waiting. Cross-thread join is not provided.
-5. Implement the separate context manager framework: presets, utilization-based compaction, offload/drop/truncate/summarize strategies, agentic mode/tools, retrieval and durable stash, Agent integration, and session persistence. Existing ContextOffloader is a different feature. Refs: `4ba1f198`, `7ccf7339`, `fbfd898c`, `bc379952`, `e3f3ee49`, `08ed4cfd`, `a8b1b90a`, `9248cab3`, `bebf3e83`, `1f059ff8`, `3f2ee2fe`, `bea15fe2`.
-6. Implement middleware stage chains and intervention semantics, including tool-stage wrapping and handler-raised interrupts regardless of on-error policy. Hooks alone do not provide the full contract.
+5. The separate context manager framework is landed across `ac84409`, `ab18a42`, `f0ae08b`, and `2a77d19`: presets, utilization-based compaction, offload/drop/truncate/summarize strategies, agentic mode/tools, retrieval and durable stash, Agent integration, and session persistence. The existing ContextOffloader remains a separate feature.
+6. Implement middleware stage chains and intervention semantics, including tool-stage wrapping and handler-raised interrupts regardless of on-error policy. Hooks alone do not provide the full contract. After it lands, revisit the agentic token-status injection (currently a `BeforeModelCallEvent` hook) and the ModelRouter's lack of a middleware stage.
 
 ### Tools, memory, MCP and telemetry
 
-1. Memory extraction is absent: typed config/triggers, default trigger, model extractor, batching/retry/coordinator, sequence numbers, and lifecycle persistence. Main refs: `713a6de3`, `6f9cae05`, `e050fc8b`, `6a2445f6`, `fec04276`. Memory manager search/write/injection and stores are implemented.
+1. Memory extraction is landed in `940a4ec`: typed config/triggers, default trigger (`IntervalTrigger(5)`), model extractor, batching/retry/coordinator, sequence numbers, and lifecycle persistence. Memory manager search/write/injection and stores were already implemented. Remaining: adopt the landed `MemorySpans` helpers in `MemoryManager` (attribute names currently diverge; reported by the telemetry audit).
 2. Add WebFetch, MCPRouter, A2A client, HandoffToUser, GoalLoop, and sandbox-routed Shell. Preserve deprecated Bash behavior and include exit code/partial timeout output. FileEditor tab preservation needs regression evidence. Audit existing HttpRequest/Notebook against target changes.
 3. MCP remaining audit: OAuth HTTP transport and framing; per-call cancellation/progress; server/discover; list-change cache refresh; input-required flows for prompts/resources; disconnect wake-up behavior. Some protocol/task support is already present; inspect before rebuilding it. TypeScript MCP 2.0 swap and other changes after its target must not be inferred required merely from the Python checkout.
-4. Review Telemetry Meter bounded history, memory instrumentation, retry cancellation and semantic-only environment settings. Existing invocation and tool spans are covered; multi-agent span semantics remain in the infrastructure backlog.
+4. Telemetry is landed in `0f29050`: cancellation-aware span closure, memory span lifecycle helpers, cached-token context sizing, parts-form system instructions, error-scoped tool results, and allowlist trimming. The audit recorded N/A decisions for `gen_ai_span_attributes_only` (no span-event channel) and the thread-safe metrics client. Reported follow-ups: `Usage` needs a provider-reportable total for full cached-token sizing; the Agent interrupt path skips tool-span closure and tool metrics; `MemoryManager` must adopt `MemorySpans`; pre-window divergences (span name form, `gen_ai.tool.status` vs `gen_ai.tool.call.status`, event timestamps, `gen_ai.system`, legacy usage attributes, message envelopes) need a disposition in the final audit.
 
 ### Infrastructure, multi-agent and A2A
 
-1. Harden legacy FileSessionManager against symlink traversal and unsafe IDs/snapshot paths (`8658b9e0`). New LocalFileStorage has guards, but the old FileSessionManager does not automatically inherit them. Validate canonical root/parents/targets for reads/writes/lists and safe deletion; test that an external directory is never touched. Review S3SessionManager pagination.
+1. FileSessionManager hardening is landed in `76ff11a` (canonical root/parent validation, unsafe ID rejection, symlink-safe deletion, `mkdir 0700`). S3SessionManager pagination was reviewed and found correct. New LocalFileStorage guards remain the canonical reference.
 2. Extend snapshot session lifecycle to Graph/Swarm (`5d5ffd2b`) and persist/restore context stash. Current SnapshotSessionManager is Agent-only. Review orphaned tool pairs at every index, redaction across legacy persisted copies, binary payloads, multi-agent scope validation, and shared-manager manual APIs.
 3. Graph/Swarm audit: Graph currently follows its first matching `nextEdge()` and requires comparison with upstream DAG fan-out/join behavior. Include edge condition invocation state (`a92502f5`), failed node statuses (`7b37466d`), reasoning filtering in dependencies (`42b4c815`), fan-in resume and bypassed siblings (`b0ff5ef3`, `3755b689`), shared context/accounting persistence (`ba37a272`), cached token accumulation (`606e1b84`), swarm crash/handoff resume (`7741ecd2`), repeated handoffs, result string formatting (`8b1f5372`), plugin lifecycle, and finalize-before-yield (`3d4cf9a1`).
 4. A2A: factory-based isolation per caller/context (`398343fa`, `403d8784`), native model_state snapshots (`f133bbf8`), agent card URL (`5afa2901`), interrupt round trips (`aae087d6`), and status.message fallback when artifacts are absent (`7f2b0c5e`). Add deterministic protocol tests.
