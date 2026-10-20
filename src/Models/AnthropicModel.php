@@ -199,7 +199,10 @@ final class AnthropicModel extends Model
                 if ($block instanceof CachePointBlock) {
                     $systemMarked = $this->attachCacheControl($system, $block->ttl ?? $cache?->ttlForSystem()) || $systemMarked;
                 } else {
-                    $system[] = $this->formatContentBlock($block);
+                    $formatted = $this->formatContentBlock($block);
+                    if ($formatted !== null) {
+                        $system[] = $formatted;
+                    }
                 }
             }
         } else {
@@ -266,7 +269,10 @@ final class AnthropicModel extends Model
                 if (($block instanceof ImageBlock || $block instanceof DocumentBlock) && isset($block->source["location"])) {
                     continue;
                 }
-                $content[] = $this->formatContentBlock($block);
+                $formattedBlock = $this->formatContentBlock($block);
+                if ($formattedBlock !== null) {
+                    $content[] = $formattedBlock;
+                }
             }
             if ($cache !== null && $index === $lastUser && !$marked) {
                 $this->attachCacheControl($content, $cache->ttlForMessages(), $dynamicTrailingBlocks);
@@ -295,15 +301,18 @@ final class AnthropicModel extends Model
         return false;
     }
 
-    /** @return array<string, mixed> */
-    private function formatContentBlock(ContentBlock $block): array
+    /** @return array<string, mixed>|null */
+    private function formatContentBlock(ContentBlock $block): ?array
     {
         if ($block instanceof ReasoningBlock) {
-            if ($block->redactedContent !== null) {
+            if ($block->signature !== null && $block->signature !== "") {
+                return ["type" => "thinking", "thinking" => $block->text ?? "", "signature" => $block->signature];
+            }
+            if ($block->redactedContent !== null && $block->redactedContent !== "") {
                 return ["type" => "redacted_thinking", "data" => $block->redactedContent];
             }
 
-            return Json::omitNull(["type" => "thinking", "thinking" => $block->text, "signature" => $block->signature]);
+            return null;
         }
         if ($block instanceof TextBlock) {
             return ["type" => "text", "text" => $block->text];
@@ -465,7 +474,10 @@ final class AnthropicModel extends Model
                 continue;
             }
 
-            $content[] = $this->formatContentBlock($block);
+            $formatted = $this->formatContentBlock($block);
+            if ($formatted !== null) {
+                $content[] = $formatted;
+            }
         }
 
         if (count($content) === 1 && ($content[0]["type"] ?? null) === "text") {

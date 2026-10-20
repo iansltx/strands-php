@@ -398,9 +398,7 @@ final class OpenAIResponsesModel extends Model
         }
 
         yield new ModelMessageStopEvent(
-            ($data["incomplete_details"]["reason"] ?? null) === "max_output_tokens"
-                ? StopReason::MaxTokens
-                : ($toolUse ? StopReason::ToolUse : StopReason::EndTurn),
+            $this->responseStopReason($data, $toolUse),
             $this->extractAdditionalResponseFields($data),
         );
 
@@ -412,6 +410,17 @@ final class OpenAIResponsesModel extends Model
                 ),
             );
         }
+    }
+
+    /** @param array<string, mixed> $response */
+    private function responseStopReason(array $response, bool $toolUse): StopReason
+    {
+        // A cut-off function call must not be reported as executable tool use.
+        return match ($response["incomplete_details"]["reason"] ?? null) {
+            "max_output_tokens" => StopReason::MaxTokens,
+            "content_filter" => StopReason::ContentFiltered,
+            default => $toolUse ? StopReason::ToolUse : StopReason::EndTurn,
+        };
     }
 
     /** @return iterable<ModelStreamEvent> */
@@ -427,7 +436,6 @@ final class OpenAIResponsesModel extends Model
         $toolArgumentDeltaEmitted = false;
         $usage = null;
         $completedResponse = [];
-        $stopReason = StopReason::EndTurn;
 
         foreach (ProviderStreamDecoder::sseEvents($body) as $event) {
             if ($event["data"] === "[DONE]") {
@@ -453,9 +461,6 @@ final class OpenAIResponsesModel extends Model
             }
             if ($eventName === "response.incomplete") {
                 $completedResponse = $response;
-                if (($response["incomplete_details"]["reason"] ?? null) === "max_output_tokens") {
-                    $stopReason = StopReason::MaxTokens;
-                }
                 if (is_array($response["usage"] ?? null)) {
                     $usage = Usage::fromProviderPayload($response["usage"]);
                 }
@@ -597,7 +602,7 @@ final class OpenAIResponsesModel extends Model
         }
 
         yield new ModelMessageStopEvent(
-            $stopReason === StopReason::MaxTokens ? $stopReason : ($toolUse ? StopReason::ToolUse : $stopReason),
+            $this->responseStopReason($completedResponse, $toolUse),
             $this->extractAdditionalResponseFields($completedResponse),
         );
         if ($usage instanceof Usage) {

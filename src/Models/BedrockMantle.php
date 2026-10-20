@@ -12,6 +12,7 @@ final class BedrockMantle
     public const OPENAI_PATH_PREFIXES = [
         "openai.gpt-5.",
         "openai.gpt-6-",
+        "openai.gpt-6.",
         "xai.grok-4.",
         "google.gemma-4-",
     ];

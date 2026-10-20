@@ -39,6 +39,25 @@ final class BedrockModel extends Model
     /** Bedrock GuardrailConverseImageFormat values. PHP has no service model to read them from. */
     private const GUARDRAIL_IMAGE_FORMATS = ["png", "jpeg"];
 
+    /** Models that reject all replayed reasoning text, including unsigned text. */
+    private const MODELS_REJECT_REASONING_TEXT = [
+        "amazon.nova-lite",
+        "amazon.nova-pro",
+        "google.gemma",
+        "meta.llama",
+        "mistral.devstral",
+        "mistral.ministral",
+        "mistral.mistral-large",
+        "nvidia.nemotron-nano-9b",
+        "nvidia.nemotron-super",
+        "openai.gpt-5",
+        "openai.gpt-6",
+        "qwen.qwen3-235b",
+        "qwen.qwen3-coder",
+        "writer.palmyra",
+        "xai.grok",
+    ];
+
     private ClientInterface $client;
     private string $region;
     private string $accessKeyId;
@@ -555,7 +574,7 @@ final class BedrockModel extends Model
      */
     private function wrapGuardContent(array $block): array
     {
-        if (is_string($block["text"] ?? null)) {
+        if (is_string($block["text"] ?? null) && preg_match('/\S/u', $block["text"]) === 1) {
             return ["guardContent" => ["text" => ["text" => $block["text"]]]];
         }
         if (is_array($block["image"] ?? null)) {
@@ -614,7 +633,7 @@ final class BedrockModel extends Model
             return ["toolResult" => $result];
         }
         if ($block instanceof ReasoningBlock) {
-            if (str_contains(strtolower($this->modelId() ?? ""), "deepseek")) {
+            if ($this->rejectsReasoningBlock($block)) {
                 return null;
             }
             $reasoning = [];
@@ -661,6 +680,32 @@ final class BedrockModel extends Model
         return $this->isBedrockContentBlock($serialized)
             ? $serialized
             : ["text" => Json::encode($serialized)];
+    }
+
+    private function rejectsReasoningBlock(ReasoningBlock $block): bool
+    {
+        $modelId = strtolower($this->modelId() ?? "");
+        if (str_contains($modelId, "deepseek")) {
+            return true;
+        }
+        if ($block->text === null && $block->signature === null) {
+            return false;
+        }
+        $signed = $block->signature !== null && $block->signature !== "";
+        if (str_contains($modelId, "anthropic") || str_contains($modelId, "claude")) {
+            return !$signed;
+        }
+        // ARNs and bare inference profiles can hide the vendor; preserve uncertain cases.
+        if (str_starts_with($modelId, "arn:") || !str_contains($modelId, ".")) {
+            return false;
+        }
+        foreach (self::MODELS_REJECT_REASONING_TEXT as $model) {
+            if (str_contains($modelId, $model)) {
+                return true;
+            }
+        }
+
+        return $signed;
     }
 
     private function shouldIncludeToolResultStatus(): bool

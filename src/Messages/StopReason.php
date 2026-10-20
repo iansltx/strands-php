@@ -26,8 +26,8 @@ enum StopReason: string
         return match ($reason) {
             'end_turn', 'end-turn', 'endTurn', 'stop', 'STOP' => self::EndTurn,
             'tool_use', 'tool-use', 'toolUse' => self::ToolUse,
-            'max_tokens', 'max-tokens', 'maxTokens', 'MAX_TOKENS' => self::MaxTokens,
-            'content_filtered', 'content-filtered', 'contentFiltered', 'SAFETY' => self::ContentFiltered,
+            'max_tokens', 'max-tokens', 'maxTokens', 'MAX_TOKENS', 'length' => self::MaxTokens,
+            'content_filter', 'content_filtered', 'content-filtered', 'contentFiltered', 'SAFETY', 'RECITATION' => self::ContentFiltered,
             'guardrail_intervened', 'guardrail-intervened', 'guardrailIntervened' => self::GuardrailIntervened,
             'stop_sequence', 'stop-sequence', 'stopSequence' => self::StopSequence,
             'model_context_window_exceeded', 'model-context-window-exceeded', 'modelContextWindowExceeded' => self::ModelContextWindowExceeded,

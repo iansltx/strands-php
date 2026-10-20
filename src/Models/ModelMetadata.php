@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-/** Published model metadata from the pinned Python SDK v1.57.2. */
+/** Published provider context-window limits from the upstream SDKs. */
 final class ModelMetadata
 {
     public const int DEFAULT_CONTEXT_WINDOW_LIMIT = 200_000;
@@ -26,6 +26,7 @@ final class ModelMetadata
         'claude-fable-5-1' => 1_000_000,
         'claude-sonnet-5' => 1_000_000,
         'claude-sonnet-5-5' => 1_000_000,
+        'claude-haiku-5-5' => 1_000_000,
         'claude-opus-4-5' => 200_000,
         'claude-opus-4-5-20251101' => 200_000,
         'claude-opus-4-20250514' => 200_000,
@@ -51,6 +52,7 @@ final class ModelMetadata
         'anthropic.claude-fable-5-1' => 1_000_000,
         'anthropic.claude-sonnet-5' => 1_000_000,
         'anthropic.claude-sonnet-5-5' => 1_000_000,
+        'anthropic.claude-haiku-5-5' => 1_000_000,
         'anthropic.claude-opus-4-5-20251101-v1:0' => 200_000,
         'anthropic.claude-opus-4-20250514-v1:0' => 200_000,
         'anthropic.claude-opus-4-1-20250805-v1:0' => 200_000,
@@ -73,6 +75,9 @@ final class ModelMetadata
         'amazon.nova-2-pro-preview-20251202-v1:0' => 1_000_000,
         'zai.glm-4.7' => 203_000,
         'gpt-6-astra' => 1_050_000,
+        'gpt-6.1-sol' => 1_050_000,
+        'gpt-6-sol' => 1_050_000,
+        'gpt-6-luna' => 1_050_000,
         'gpt-5.6' => 1_050_000,
         'gpt-5.6-sol' => 1_050_000,
         'gpt-5.6-terra' => 1_050_000,
