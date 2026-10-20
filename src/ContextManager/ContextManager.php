@@ -220,7 +220,13 @@ final class ContextManager implements Plugin, RuntimePlugin
             $storage = $this->stashExplicitStorage ?? $agent->storage();
             $this->stashIsDurable = !$storage->isEphemeral();
             // Upstream uses the session id when present, otherwise a random 8-hex id — never null.
-            $this->stash = new Stash($storage, $agent->sessionId() ?? bin2hex(random_bytes(4)), $agent->id());
+            // Only explicit stash storage may use a caller-scoped shared root.
+            $this->stash = new Stash(
+                $storage,
+                $agent->sessionId() ?? bin2hex(random_bytes(4)),
+                $agent->id(),
+                customStashNamespace: $this->stashExplicitStorage !== null,
+            );
         }
 
         if ($this->stash !== null) {

@@ -664,7 +664,6 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
     {
         try {
             if ($this->agentStash !== null) {
-                $this->agentStash->clear();
                 $this->agentStash->clearSession();
             } elseif ($this->rawStorage !== null) {
                 $prefix = 'context/' . $this->sessionId . '/';

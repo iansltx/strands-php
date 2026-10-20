@@ -126,15 +126,11 @@ final class SummarizeStrategy extends BaseOffloadStrategy
             return false;
         }
 
-        $insertIndex = max(1, min($lowestIndex, count($messages)));
-        $summaryMessage = Message::user(
+        self::insertMarker(
+            $messages,
+            $lowestIndex,
             SummarizeMethod::formatSummarized("{$removed} messages", $totalTokens, $summary),
         );
-        $messages = [
-            ...array_slice($messages, 0, $insertIndex),
-            $summaryMessage,
-            ...array_slice($messages, $insertIndex),
-        ];
 
         self::repairAlternation($messages);
         $context->messages = $messages;

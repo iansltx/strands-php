@@ -12,6 +12,7 @@ use Strands\ContextManager\OffloadToolFilter;
 use Strands\ContextManager\Stash;
 use Strands\ContextManager\TruncateConfig;
 use Strands\ContextManager\TruncatePreview;
+use Strands\Messages\Role;
 
 /** Last-resort strategy that drops the oldest 20% of messages when still overflowing. */
 class EmergencyTruncateStrategy extends TruncateStrategy
@@ -43,10 +44,6 @@ class EmergencyTruncateStrategy extends TruncateStrategy
         $this->stash = $stash;
     }
 
-    protected function makeRemovalMarker(int $count): ?string
-    {
-        return null;
-    }
 
     /** Fire when overflow is set, or when recomputed utilization >= 1.0. */
     public function apply(ContextState $context): bool
@@ -86,7 +83,11 @@ class EmergencyTruncateStrategy extends TruncateStrategy
         }
 
         $removeCount = max(1, (int) (count($removable) * self::REMOVAL_RATIO));
-        [$removed] = self::spliceWithPairs(
+        // Cut before an assistant so the surviving boundary cannot merge into message 0.
+        if ($removable[$removeCount]->role !== Role::Assistant) {
+            $removeCount++;
+        }
+        [$removed, $lowestIndex] = self::spliceWithPairs(
             $messages,
             array_slice($removable, 0, $removeCount),
         );
@@ -94,6 +95,10 @@ class EmergencyTruncateStrategy extends TruncateStrategy
             return false;
         }
 
+        $marker = $this->makeRemovalMarker($removed);
+        if ($marker !== null && $marker !== '') {
+            self::insertMarker($messages, $lowestIndex, $marker);
+        }
         self::repairAlternation($messages);
         $context->messages = $messages;
 

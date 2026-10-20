@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Injection;
 
+use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\TextBlock;
@@ -48,7 +49,8 @@ final class MessageInjection
             if ($message->role !== Role::User) {
                 continue;
             }
-            $separator = $message->content !== [] && !str_starts_with($text, "\n") ? "\n\n" : '';
+            $hasText = array_any($message->content, static fn (ContentBlock $block): bool => $block instanceof TextBlock);
+            $separator = $hasText && !str_starts_with($text, "\n") ? "\n\n" : '';
             $messages[$index] = new Message(
                 $message->role,
                 [...$message->content, new TextBlock($separator . $text)],

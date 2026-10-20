@@ -254,12 +254,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
 
         $marker = $this->makeRemovalMarker($removed);
         if ($marker !== null && $marker !== '') {
-            $insertIndex = max(1, min($lowestIndex, count($messages)));
-            $messages = [
-                ...array_slice($messages, 0, $insertIndex),
-                Message::user($marker),
-                ...array_slice($messages, $insertIndex),
-            ];
+            self::insertMarker($messages, $lowestIndex, $marker);
         }
 
         self::repairAlternation($messages);
@@ -590,13 +585,14 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
 
     /**
      * Collect a message and its tool-use/tool-result pair partner for safe removal.
+     * Never collects message 0 or the last message, which the next model call responds to.
      *
      * @param list<Message> $messages
      * @return list<Message>
      */
     public static function collectRemovableWithPair(array $messages, int $index): array
     {
-        if ($index <= 0 || $index >= count($messages)) {
+        if ($index <= 0 || $index >= count($messages) - 1) {
             return [];
         }
 
@@ -614,10 +610,14 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             }
         }
 
-        if (self::containsInstanceOf($message->content, ToolUseBlock::class) && $index < count($messages) - 1) {
+        if (self::containsInstanceOf($message->content, ToolUseBlock::class)) {
             $next = $messages[$index + 1];
             if (self::containsInstanceOf($next->content, ToolResultBlock::class)) {
-                $result[] = $next;
+                if ($index + 1 < count($messages) - 1) {
+                    $result[] = $next;
+                } else {
+                    return [];
+                }
             }
         }
 
@@ -669,6 +669,32 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
         $messages = $kept;
 
         return [count($spliceIndexes), min($spliceIndexes)];
+    }
+
+    /**
+     * Append a marker beside the removal gap without changing message 0 or stash block indices.
+     *
+     * @param list<Message> $messages
+     */
+    public static function insertMarker(array &$messages, int $index, string $text): void
+    {
+        $index = max(1, min($index, count($messages)));
+        $block = new TextBlock($text);
+        foreach ([$index - 1, $index] as $neighbor) {
+            if ($neighbor > 0 && isset($messages[$neighbor]) && $messages[$neighbor]->role === Role::Assistant) {
+                $carrier = $messages[$neighbor];
+                $messages[$neighbor] = new Message(
+                    $carrier->role,
+                    [...$carrier->content, $block],
+                    $carrier->metadata,
+                    $carrier->trackingId,
+                );
+
+                return;
+            }
+        }
+
+        array_splice($messages, $index, 0, [Message::assistant($text)]);
     }
 
     /**

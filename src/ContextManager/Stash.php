@@ -11,6 +11,7 @@ use Strands\Messages\ReasoningBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Session\SessionCodec;
+use Strands\Storage\NamespacedStorage;
 use Strands\Storage\Storage;
 use Strands\Support\Json;
 
@@ -30,13 +31,17 @@ final class Stash
 
     private readonly Storage $storage;
 
-    public function __construct(Storage $storage, string $sessionId, string $agentId)
-    {
+    public function __construct(
+        Storage $storage,
+        string $sessionId,
+        string $agentId,
+        bool $customStashNamespace = false,
+    ) {
         $this->baseStorage = $storage;
         $this->sessionId = $sessionId;
-        $this->storage = $storage->namespace(
-            self::STASH_PREFIX . '/' . $sessionId . '/scopes/agent/' . $agentId,
-        );
+        $this->storage = $customStashNamespace && $storage instanceof NamespacedStorage
+            ? $storage
+            : $storage->namespace(self::STASH_PREFIX . '/' . $sessionId . '/scopes/agent/' . $agentId);
     }
 
     /** Name of the base storage class, for diagnostic logging. */
@@ -219,10 +224,15 @@ final class Stash
      *
      * Unlike clear(), which is scoped to this agent's namespace, this scans
      * context/<sessionId>/ on the base storage to remove data from every
-     * agent that wrote to the session.
+     * agent that wrote to the session. Caller-scoped stash roots may be shared
+     * beyond this session, so their data is left to the caller.
      */
     public function clearSession(): void
     {
+        if ($this->storage === $this->baseStorage) {
+            return;
+        }
+
         $prefix = self::STASH_PREFIX . '/' . $this->sessionId . '/';
         foreach ($this->baseStorage->list($prefix) as $key) {
             $this->baseStorage->delete($key);

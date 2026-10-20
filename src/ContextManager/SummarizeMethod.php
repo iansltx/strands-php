@@ -7,6 +7,7 @@ namespace Strands\ContextManager;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Models\Model;
@@ -105,7 +106,8 @@ final class SummarizeMethod
     }
 
     /**
-     * Flatten messages into a single ContentBlock list with role markers.
+     * Flatten messages with role markers, excluding conversation-bound assistant reasoning.
+     * Messages with no remaining content get no role marker.
      *
      * @param list<Message> $messages
      * @return list<ContentBlock>
@@ -114,15 +116,19 @@ final class SummarizeMethod
     {
         $blocks = [];
         foreach ($messages as $message) {
-            $blocks[] = new TextBlock("\n---\n[" . $message->role->value . ']');
+            $content = [];
             foreach ($message->content as $block) {
                 if ($block instanceof ToolResultBlock) {
                     foreach (self::toolResultToContentBlocks($block->content) as $expanded) {
-                        $blocks[] = $expanded;
+                        $content[] = $expanded;
                     }
-                } else {
-                    $blocks[] = $block;
+                } elseif (!$block instanceof ReasoningBlock) {
+                    $content[] = $block;
                 }
+            }
+            if ($content !== []) {
+                $blocks[] = new TextBlock("\n---\n[" . $message->role->value . ']');
+                array_push($blocks, ...$content);
             }
         }
 

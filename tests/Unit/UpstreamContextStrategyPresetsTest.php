@@ -125,8 +125,9 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
 
         $at = new ContextState($messages, $agent, 0.71);
         self::assertTrue($strategy->apply($at));
-        self::assertStringContainsString('[Summarized:', $at->messages[0]->text());
-        self::assertStringContainsString('PRESET SUMMARY', $at->messages[0]->text());
+        self::assertSame($messages[0], $at->messages[0]);
+        self::assertStringContainsString('[Summarized:', $at->messages[1]->text());
+        self::assertStringContainsString('PRESET SUMMARY', $at->messages[1]->text());
     }
 
     public function testOverflowProtectionPresetFiresAtFullUtilizationAndDropsTheOldestNonHeadMessages(): void
@@ -140,11 +141,13 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
 
         $at = new ContextState($messages, $agent, 1.0);
         self::assertTrue($strategy->apply($at));
-        self::assertCount(4, $at->messages, 'preserveRecent 4 keeps the four newest matches.');
-        self::assertStringContainsString('[... 3 messages elided ...]', $at->messages[0]->text());
-        self::assertSame('a5', $at->messages[1]->text());
-        self::assertSame('u6', $at->messages[2]->text());
-        self::assertSame('a7', $at->messages[3]->text());
+        self::assertCount(6, $at->messages, 'The head and four newest matches survive beside an assistant marker.');
+        self::assertSame($messages[0], $at->messages[0]);
+        self::assertSame('[... 3 messages elided ...]', $at->messages[1]->text());
+        self::assertSame('u4', $at->messages[2]->text());
+        self::assertSame('a5', $at->messages[3]->text());
+        self::assertSame('u6', $at->messages[4]->text());
+        self::assertSame('a7', $at->messages[5]->text());
     }
 
     public function testLargeToolOffloadingPresetTruncatesOnlyResultsAboveTheThreshold(): void

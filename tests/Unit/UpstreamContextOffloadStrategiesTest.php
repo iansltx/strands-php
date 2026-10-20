@@ -180,11 +180,8 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             overflow: true,
         );
         self::assertTrue($strategy->apply($bypass));
-        self::assertCount(1, $bypass->messages);
-        $merged = $bypass->messages[0];
-        self::assertSame(Role::User, $merged->role);
-        self::assertSame('head', self::textOf($merged, 0));
-        self::assertSame('[Dropped: 2 messages]', self::textOf($merged, 1));
+        self::assertSame(['head', '[Dropped: 1 message]', 'tail'], self::texts($bypass->messages));
+        self::assertSame(Role::Assistant, $bypass->messages[1]->role);
     }
 
     public function testMessageLevelThresholdSelectsMessagesWithOversizedBlocks(): void
@@ -217,11 +214,10 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             0.6,
         );
         self::assertTrue($strategy->apply($context));
-        self::assertCount(1, $context->messages);
         self::assertSame(
-            'small one[Dropped: 2 messages]small two',
-            $context->messages[0]->text(),
-            'Alternation repair merges the survivors with the marker.',
+            ['small one', '[Dropped: 1 message]', 'small two', 'big two'],
+            self::texts($context->messages),
+            'Only oversized non-boundary messages are removed.',
         );
     }
 
@@ -244,8 +240,8 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
 
         self::assertTrue(Offload::drop(OffloadTarget::Any)->when(utilization: 0.5)->apply($context));
 
-        self::assertCount(1, $context->messages);
-        self::assertSame('head[Dropped: 4 messages]', $context->messages[0]->text());
+        self::assertSame(['head', '[Dropped: 3 messages]', 'tail'], self::texts($context->messages));
+        self::assertSame(Role::Assistant, $context->messages[1]->role);
     }
 
     public function testToolResultRemovalProtectsTheHeadToolUsePartner(): void
@@ -255,16 +251,8 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $messages = [$useOne, $resultOne, Message::assistant('after')];
         $context = new ContextState($messages, self::agent($model), 0.1, overflow: true);
 
-        self::assertTrue(Offload::drop(OffloadTarget::Any)->when(utilization: 0.5)->apply($context));
-
-        self::assertCount(2, $context->messages);
-        self::assertSame($messages[0], $context->messages[0], 'The head tool use survives.');
-        $merged = $context->messages[1];
-        self::assertSame(Role::User, $merged->role);
-        $survivingResult = $merged->content[0];
-        self::assertInstanceOf(ToolResultBlock::class, $survivingResult);
-        self::assertSame('result body', self::resultText($survivingResult));
-        self::assertSame('[Dropped: 1 message]', self::textOf($merged, 1));
+        self::assertFalse(Offload::drop(OffloadTarget::Any)->when(utilization: 0.5)->apply($context));
+        self::assertSame($messages, $context->messages, 'Neither the head pair nor the last message is removable.');
     }
 
     public function testSpliceWithPairsReturnsRemovedCountAndLowestIndex(): void
@@ -290,11 +278,11 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
 
         self::assertSame([], BaseOffloadStrategy::collectRemovableWithPair($messages, 1));
         self::assertSame([], BaseOffloadStrategy::collectRemovableWithPair($messages, 0));
-        self::assertSame([$after], BaseOffloadStrategy::collectRemovableWithPair($messages, 2));
+        self::assertSame([], BaseOffloadStrategy::collectRemovableWithPair($messages, 2));
         $lead = Message::user('lead');
         self::assertSame(
             [$resultOne, $useOne],
-            BaseOffloadStrategy::collectRemovableWithPair([$lead, $useOne, $resultOne], 2),
+            BaseOffloadStrategy::collectRemovableWithPair([$lead, $useOne, $resultOne, $after], 2),
         );
         self::assertSame(
             [],
@@ -591,7 +579,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             0.9,
         );
         self::assertTrue($strategy->apply($atLimit), 'Recomputed utilization of exactly 1.0 fires.');
-        self::assertSame(['m0m2', 'm3'], self::texts($atLimit->messages));
+        self::assertSame(['m0', 'm3[... 2 messages elided ...]'], self::texts($atLimit->messages));
 
         $tiny = new ContextState(
             self::alternating(['m0', 'm1', 'm2']),
@@ -602,7 +590,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertFalse($strategy->apply($tiny), 'Emergency truncation needs more than 3 messages.');
     }
 
-    public function testEmergencyTruncateDropsTheOldestTwentiethIgnoringPins(): void
+    public function testEmergencyTruncateCutsAtAnAssistantBoundaryIgnoringPins(): void
     {
         $agent = self::agent(new TokenCountingModel(null, [], 100));
         $pinned = MessagePinning::pin(self::alternating(['m0', 'm1', 'm2', 'm3', 'm4', 'm5']), 1);
@@ -610,12 +598,8 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
 
         self::assertTrue((new EmergencyTruncateStrategy())->apply($context));
 
-        self::assertCount(4, $context->messages, 'max(1, int(5 * 0.2)) removes exactly one message, no marker.');
-        foreach ($context->messages as $message) {
-            self::assertStringNotContainsString('[Dropped', $message->text());
-            self::assertStringNotContainsString('elided', $message->text());
-        }
-        self::assertSame(['m0m2', 'm3', 'm4', 'm5'], self::texts($context->messages));
+        self::assertCount(4, $context->messages, 'The 20% cut advances to an assistant boundary and includes a marker.');
+        self::assertSame(['m0', 'm3[... 2 messages elided ...]', 'm4', 'm5'], self::texts($context->messages));
     }
 
     public function testEmergencyTruncateRegistersNoEagerHooks(): void
@@ -655,11 +639,11 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             0.6,
         );
         self::assertTrue($strategy->apply($context));
-        self::assertCount(1, $context->messages);
         self::assertSame(
-            "head[Summarized: 2 messages, ~10 tokens]\n\nSUMMARY BODY",
-            $context->messages[0]->text(),
+            ['head', "[Summarized: 1 messages, ~5 tokens]\n\nSUMMARY BODY", 'tail'],
+            self::texts($context->messages),
         );
+        self::assertSame(Role::Assistant, $context->messages[1]->role);
     }
 
     public function testSummarizeIsANoOpWhenTheSummarizerYieldsNothing(): void
