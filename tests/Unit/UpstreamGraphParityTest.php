@@ -435,8 +435,8 @@ final class UpstreamGraphParityTest extends TestCase
 
         $result = $graph->run("failed dependency");
 
-        // The successor is still scheduled (upstream counts the batch), but the
-        // failed node contributes no output to its input.
+        // The healthy root still nominates the shared successor. The failed node's
+        // outgoing edge is pruned and contributes no output to its input.
         self::assertContains("downstream", $result->path());
         self::assertStringNotContainsString(
             "nested failure",

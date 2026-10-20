@@ -7,6 +7,7 @@ namespace Strands\MultiAgent;
 enum MultiAgentStatus: string
 {
     case Pending = 'pending';
+    case Dispatched = 'dispatched';
     case Executing = 'executing';
     case Completed = 'completed';
     case Failed = 'failed';

@@ -38,6 +38,9 @@ final readonly class Graph implements MultiAgentOrchestrator
 
     private LatestRunState $latestRunState;
 
+    /** @var \ArrayObject<string, MultiAgentStatus> */
+    private \ArrayObject $nodeStatuses;
+
     /** @var list<string> */
     private array $entryNodeIds;
 
@@ -181,6 +184,9 @@ final readonly class Graph implements MultiAgentOrchestrator
             $sharedContext?->copy() ?? new SharedContext();
         $this->restoredState = new RestoredMultiAgentState();
         $this->latestRunState = new LatestRunState();
+        /** @var \ArrayObject<string, MultiAgentStatus> $nodeStatuses */
+        $nodeStatuses = new \ArrayObject();
+        $this->nodeStatuses = $nodeStatuses;
         $this->entryNodeIds = in_array(
             $startNodeId,
             $normalizedEntries,
@@ -298,6 +304,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         $restored = $this->restoredState->consume();
         if ($restored === null) {
             $this->latestRunState->clear();
+            $this->nodeStatuses->exchangeArray([]);
         }
         $history = $this->restoredGraphHistory($restored);
         $shared =
@@ -347,6 +354,21 @@ final readonly class Graph implements MultiAgentOrchestrator
             return yield from $this->finalize($result);
         }
 
+        if ($history !== []) {
+            $this->latestRunState->record(
+                $this->buildResult(
+                    history: $history,
+                    status: MultiAgentStatus::Executing,
+                    shared: $shared,
+                    accumulatedUsage: $accumulatedUsage,
+                    accumulatedMetrics: $accumulatedMetrics,
+                    executionCount: $executionCount,
+                    executionTimeMs: $committedExecutionTime,
+                ),
+                $invocationState,
+            );
+        }
+
         $readyNodeIds = $this->initialReadyNodeIds($restored, $history);
         $step = count($history);
 
@@ -384,6 +406,12 @@ final readonly class Graph implements MultiAgentOrchestrator
             $readyNodeIds = [];
             $timeoutReason = null;
 
+            // Publish the entire batch before any executor or snapshot hook can run.
+            // Scheduling state is separate from results: dispatched nodes have no output yet.
+            foreach ($batch as $nodeId) {
+                $this->nodeStatuses->offsetSet($nodeId, MultiAgentStatus::Dispatched);
+            }
+
             foreach ($batch as $nodeId) {
                 if ($this->resetOnRevisit && isset($visited[$nodeId])) {
                     ExecutionSupport::restoreSnapshot(
@@ -397,6 +425,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                     ]);
                 }
 
+                $this->nodeStatuses->offsetSet($nodeId, MultiAgentStatus::Executing);
                 $visited[$nodeId] = true;
                 $step++;
                 $agent = $this->nodes[$nodeId];
@@ -459,6 +488,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                     executionCount: $nodeExecutionCount,
                 );
 
+                $this->nodeStatuses->offsetSet($nodeId, $status);
                 $history[] = $nodeResult;
                 $results[$nodeId] = $nodeResult;
                 $shared->addContext($nodeId, "output", $nodeResult->text());
@@ -603,6 +633,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         ?GraphRunResult $result = null,
         array $invocationState = [],
     ): array {
+        $useLiveStatuses = $result === null;
         if ($result === null) {
             // Prefer the latest committed run state (mid- or post-run) over re-serializing
             // a restored payload, mirroring upstream reading its live GraphState.
@@ -615,6 +646,14 @@ final readonly class Graph implements MultiAgentOrchestrator
             }
         }
         $restored = $result === null ? $this->restoredState->payload() : null;
+        $history = $result?->nodeResults() ?? $this->restoredGraphHistory($restored);
+        $nodeStatuses = array_map(
+            static fn(GraphNodeResult $nodeResult): MultiAgentStatus => $nodeResult->status,
+            $this->indexResults($history),
+        );
+        if ($useLiveStatuses) {
+            $nodeStatuses = array_replace($nodeStatuses, $this->nodeStatuses->getArrayCopy());
+        }
         $nodeResults =
             $result instanceof GraphRunResult
                 ? array_map(
@@ -631,7 +670,7 @@ final readonly class Graph implements MultiAgentOrchestrator
             $result?->status()->value ??
             (is_string($restored["status"] ?? null)
                 ? $restored["status"]
-                : MultiAgentStatus::Pending->value);
+                : ($nodeStatuses === [] ? MultiAgentStatus::Pending : MultiAgentStatus::Executing)->value);
         $shared =
             $result?->shared()->all() ??
             (is_array($restored["shared"] ?? null)
@@ -663,12 +702,13 @@ final readonly class Graph implements MultiAgentOrchestrator
                 : $this->stringList($restored["interruptedNodeIds"] ?? []);
 
         $nextNodesToExecute =
-            $result instanceof GraphRunResult
+            $result instanceof GraphRunResult || ($restored === null && $nodeStatuses !== [])
                 ? $this->computeReadyNodeIdsForResume(
-                    $result->nodeResults(),
+                    $history,
                     $invocationState,
+                    $nodeStatuses,
                 )
-                : $readyNodeIds;
+                : $this->stringList($restored["nextNodesToExecute"] ?? $readyNodeIds);
 
         return [
             "type" => "graph",
@@ -684,6 +724,10 @@ final readonly class Graph implements MultiAgentOrchestrator
             "completedNodeIds" => $completedNodeIds,
             "failedNodeIds" => $failedNodeIds,
             "interruptedNodeIds" => $interruptedNodeIds,
+            "nodeStatuses" => array_map(
+                static fn(MultiAgentStatus $nodeStatus): string => $nodeStatus->value,
+                $nodeStatuses,
+            ),
             "nodes" => array_keys($this->nodes),
             "edges" => array_map(
                 static fn(GraphEdge $edge): array => [
@@ -755,7 +799,24 @@ final readonly class Graph implements MultiAgentOrchestrator
         // A restored payload replaces the committed run state, mirroring upstream
         // deserialize_state overwriting the live GraphState.
         $this->latestRunState->clear();
+        $this->nodeStatuses->exchangeArray($this->restoredNodeStatuses($payload));
         $this->restoredState->restore($payload);
+    }
+
+    /**
+     * @param array<string, mixed>|null $payload
+     * @return array<string, MultiAgentStatus>
+     */
+    private function restoredNodeStatuses(?array $payload): array
+    {
+        $statuses = [];
+        foreach ($this->arrayKeyed($payload["nodeStatuses"] ?? []) as $nodeId => $status) {
+            if (isset($this->nodes[$nodeId])) {
+                $statuses[$nodeId] = $this->statusFromValue($status);
+            }
+        }
+
+        return $statuses;
     }
 
     /**
@@ -920,8 +981,8 @@ final readonly class Graph implements MultiAgentOrchestrator
      *
      * A node becomes ready as soon as at least one inbound edge from the completed
      * batch is satisfied, mirroring upstream `_find_newly_ready_nodes`. Failed nodes
-     * still count towards the batch here, matching upstream, even though they do not
-     * contribute output to their successors.
+     * are excluded before collecting candidates or evaluating conditions, pruning
+     * their outgoing branches without blocking successful siblings.
      *
      * @param list<string> $batch
      * @param array<string, GraphNodeResult> $results
@@ -933,6 +994,14 @@ final readonly class Graph implements MultiAgentOrchestrator
         array $results,
         array $invocationState,
     ): array {
+        $batch = array_values(array_filter(
+            $batch,
+            static fn(string $nodeId): bool => ($results[$nodeId] ?? null)?->status !== MultiAgentStatus::Failed,
+        ));
+        if ($batch === []) {
+            return [];
+        }
+
         $candidates = [];
         foreach ($this->edges as $edge) {
             if (!in_array($edge->from, $batch, true)) {
@@ -1074,27 +1143,31 @@ final readonly class Graph implements MultiAgentOrchestrator
      *
      * @param list<GraphNodeResult> $history
      * @param array<string, mixed> $invocationState
+     * @param array<string, MultiAgentStatus> $nodeStatuses
      * @return list<string>
      */
     private function computeReadyNodeIdsForResume(
         array $history,
         array $invocationState,
+        array $nodeStatuses = [],
     ): array {
-        if ($history === []) {
+        if ($history === [] && $nodeStatuses === []) {
             return [];
         }
 
         $results = $this->indexResults($history);
-        $completed = $this->indexStatus($history, MultiAgentStatus::Completed);
-        $failed = $this->indexStatus($history, MultiAgentStatus::Failed);
+        $completed = $this->indexStatus($history, MultiAgentStatus::Completed, $nodeStatuses);
+        $failed = $this->indexStatus($history, MultiAgentStatus::Failed, $nodeStatuses);
         $interrupted = $this->indexStatus(
             $history,
             MultiAgentStatus::Interrupted,
+            $nodeStatuses,
         );
-        $executing = $this->indexStatus($history, MultiAgentStatus::Executing);
+        $inFlight = $this->indexStatus($history, MultiAgentStatus::Executing, $nodeStatuses)
+            + $this->indexStatus($history, MultiAgentStatus::Dispatched, $nodeStatuses);
         $pendingSources = $this->computePendingSources(
             $completed,
-            $executing,
+            $inFlight,
             $results,
             $invocationState,
         );
@@ -1134,25 +1207,25 @@ final readonly class Graph implements MultiAgentOrchestrator
     /**
      * Not-yet-completed nodes that will still run when execution resumes.
      *
-     * Seeded by in-flight nodes and by the completed frontier, then walked forward
+     * Seeded by executing/dispatched nodes and by the completed frontier, then walked forward
      * along traversable edges. A bypassed dead branch is never reached because the
      * only edge into it has a condition that evaluates to false.
      *
      * @param array<string, true> $completed
-     * @param array<string, true> $executing
+     * @param array<string, true> $inFlight
      * @param array<string, GraphNodeResult> $results
      * @param array<string, mixed> $invocationState
      * @return array<string, true>
      */
     private function computePendingSources(
         array $completed,
-        array $executing,
+        array $inFlight,
         array $results,
         array $invocationState,
     ): array {
         $history = $this->historyOf($results, $completed);
-        $pending = $executing;
-        $visited = $completed + $executing;
+        $pending = $inFlight;
+        $visited = $completed + $inFlight;
         $frontier = array_keys($visited);
 
         while ($frontier !== []) {
@@ -1355,11 +1428,13 @@ final readonly class Graph implements MultiAgentOrchestrator
 
     /**
      * @param list<GraphNodeResult> $history
+     * @param array<string, MultiAgentStatus> $nodeStatuses
      * @return array<string, true>
      */
     private function indexStatus(
         array $history,
         MultiAgentStatus $status,
+        array $nodeStatuses = [],
     ): array {
         $index = [];
         foreach ($history as $nodeResult) {
@@ -1368,6 +1443,13 @@ final readonly class Graph implements MultiAgentOrchestrator
             }
 
             $index[$nodeResult->nodeId] = true;
+        }
+        foreach ($nodeStatuses as $nodeId => $nodeStatus) {
+            if ($nodeStatus === $status) {
+                $index[$nodeId] = true;
+            } else {
+                unset($index[$nodeId]);
+            }
         }
 
         return $index;
@@ -1506,6 +1588,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         match (strtoupper($value)) {
             "COMPLETED" => MultiAgentStatus::Completed,
             "FAILED" => MultiAgentStatus::Failed,
+            "DISPATCHED" => MultiAgentStatus::Dispatched,
             "EXECUTING" => MultiAgentStatus::Executing,
             "INTERRUPTED", "CANCELLED" => MultiAgentStatus::Interrupted,
             default => MultiAgentStatus::Pending,
