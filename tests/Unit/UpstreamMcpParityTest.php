@@ -596,7 +596,7 @@ final class UpstreamMcpParityTest extends TestCase
         self::assertSame('discovered', $result->serverInfo['name']);
         self::assertSame('Use the fast tool.', $client->serverInstructions());
         self::assertSame('server/discover', $transport->requests[0]['method']);
-        self::assertSame('notifications/initialized', $transport->notifications[0]['method']);
+        self::assertSame([], $transport->notifications);
     }
 
     /**
@@ -640,7 +640,7 @@ final class UpstreamMcpParityTest extends TestCase
     /**
      * `00dd3c56`: with discovery off the legacy handshake is the only call.
      */
-    public function testInitializeUsesLegacyHandshakeByDefault(): void
+    public function testInitializeUsesLegacyHandshakeWithExplicitOptOut(): void
     {
         $transport = new RecordingMcpTransport([
             'initialize' => [
@@ -649,7 +649,7 @@ final class UpstreamMcpParityTest extends TestCase
                 'serverInfo' => ['name' => 'legacy', 'version' => '1.0.0'],
             ],
         ]);
-        $client = new TransportMcpClient($transport);
+        $client = new TransportMcpClient($transport, new McpClientConfig(useServerDiscovery: false));
 
         $client->initialize();
 
@@ -835,7 +835,7 @@ final class UpstreamMcpParityTest extends TestCase
         ]);
         $client = new TransportMcpClient(
             $transport,
-            new McpClientConfig(taskExecution: new McpTaskExecutionConfig()),
+            new McpClientConfig(taskExecution: new McpTaskExecutionConfig(), useServerDiscovery: false),
         );
 
         $client->initialize();
@@ -879,7 +879,7 @@ final class UpstreamMcpParityTest extends TestCase
                 'serverInfo' => ['name' => 'fake', 'version' => '1.0.0'],
             ],
         ]);
-        $client = new TransportMcpClient($transport);
+        $client = new TransportMcpClient($transport, new McpClientConfig(useServerDiscovery: false));
         $client->initialize();
         $client->close();
 

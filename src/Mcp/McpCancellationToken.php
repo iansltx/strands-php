@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Mcp;
 
+use Strands\Agent\CancellationSignal;
+
 /**
  * Caller-owned, thread-safe cancellation signal for a single MCP tool call.
  *
@@ -17,6 +19,10 @@ final class McpCancellationToken
 {
     private bool $cancelled = false;
 
+    public function __construct(private readonly ?CancellationSignal $signal = null)
+    {
+    }
+
     public function cancel(): void
     {
         $this->cancelled = true;
@@ -24,7 +30,7 @@ final class McpCancellationToken
 
     public function isCancelled(): bool
     {
-        return $this->cancelled;
+        return $this->cancelled || ($this->signal?->isCancelled() ?? false);
     }
 
     public function reset(): void

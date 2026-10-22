@@ -34,12 +34,16 @@ final class TransportMcpClient implements McpClient
 
     private bool $closed = false;
 
+    private bool $legacySession = false;
+
     /** @var list<McpTool>|null */
     private ?array $loadedTools = null;
 
     private ?McpProgressHandler $activeProgressHandler = null;
 
     private ?string $activeProgressToken = null;
+
+    private bool $refreshingTools = false;
 
     public function __construct(
         private McpTransport $transport,
@@ -64,7 +68,7 @@ final class TransportMcpClient implements McpClient
         $result = $this->negotiateSession();
         $this->initializeResult = $result;
 
-        if ($this->transport instanceof McpNotificationTransport) {
+        if ($this->legacySession && $this->transport instanceof McpNotificationTransport) {
             $this->transport->notify("notifications/initialized");
         }
 
@@ -82,6 +86,7 @@ final class TransportMcpClient implements McpClient
      */
     private function negotiateSession(): McpInitializeResult
     {
+        $this->legacySession = false;
         if ($this->config->useServerDiscovery) {
             try {
                 $this->initializeResult = McpInitializeResult::fromArray(
@@ -93,8 +98,18 @@ final class TransportMcpClient implements McpClient
                 if (!in_array($exception->jsonRpcCode, [-32601, -32000], true)) {
                     throw $exception;
                 }
+            } catch (McpConnectionException $exception) {
+                // Legacy stdio servers may exit instead of answering an unknown
+                // probe. Discard the dead process and pipes before initializing.
+                if (!$this->transport instanceof StdioMcpTransport) {
+                    throw $exception;
+                }
+
+                $this->transport->close();
             }
         }
+
+        $this->legacySession = true;
 
         return McpInitializeResult::fromArray(
             $this->request("initialize", $this->config->initializeParams()),
@@ -153,7 +168,9 @@ final class TransportMcpClient implements McpClient
     {
         $tools = [];
         $paginationToken = null;
+        $pageCount = 0;
         do {
+            $this->assertListPageAvailable($pageCount++);
             $page = $this->listToolsPage($paginationToken, $filter);
             foreach ($page->all() as $tool) {
                 $tools[] = $tool;
@@ -255,6 +272,8 @@ final class TransportMcpClient implements McpClient
                 "MCP tool name must not be empty.",
             );
         }
+
+        $meta ??= $this->config->meta;
 
         // A pre-set token cancels before the MCP request starts.
         if ($cancellation !== null && $cancellation->isCancelled()) {
@@ -372,6 +391,10 @@ final class TransportMcpClient implements McpClient
                 $responses[$key] = $this->resolveInputRequest($request);
             }
 
+            if ($responses === []) {
+                usleep(50_000);
+            }
+
             $result = $callOnce(
                 $responses === [] ? null : $responses,
                 $this->requestState($result),
@@ -483,10 +506,7 @@ final class TransportMcpClient implements McpClient
     /** @return PaginatedList<McpPrompt> */
     public function listPrompts(?string $paginationToken = null): PaginatedList
     {
-        $response = $this->request(
-            "prompts/list",
-            $this->paginationParams($paginationToken),
-        );
+        $response = $this->listResponse("prompts/list", "prompts", $paginationToken);
         $promptsData = $response["prompts"] ?? [];
         if (!is_array($promptsData)) {
             throw new \UnexpectedValueException(
@@ -573,10 +593,7 @@ final class TransportMcpClient implements McpClient
     public function listResources(
         ?string $paginationToken = null,
     ): PaginatedList {
-        $response = $this->request(
-            "resources/list",
-            $this->paginationParams($paginationToken),
-        );
+        $response = $this->listResponse("resources/list", "resources", $paginationToken);
         $resourcesData = $response["resources"] ?? [];
         if (!is_array($resourcesData)) {
             throw new \UnexpectedValueException(
@@ -646,10 +663,7 @@ final class TransportMcpClient implements McpClient
     public function listResourceTemplates(
         ?string $paginationToken = null,
     ): PaginatedList {
-        $response = $this->request(
-            "resources/templates/list",
-            $this->paginationParams($paginationToken),
-        );
+        $response = $this->listResponse("resources/templates/list", "resourceTemplates", $paginationToken);
         $templatesData = $response["resourceTemplates"] ?? [];
         if (!is_array($templatesData)) {
             throw new \UnexpectedValueException(
@@ -681,6 +695,7 @@ final class TransportMcpClient implements McpClient
         array $arguments,
         ?array $meta = null,
     ): McpToolResult {
+        $meta ??= $this->config->meta;
         $taskConfig = $this->config->taskExecution;
         if ($taskConfig === null) {
             return McpToolResult::text(
@@ -802,6 +817,7 @@ final class TransportMcpClient implements McpClient
             return;
         }
 
+        $toolsChanged = false;
         foreach ($this->transport->drainNotifications() as $notification) {
             $this->dispatchEvent(
                 "mcp.server.notification",
@@ -809,10 +825,24 @@ final class TransportMcpClient implements McpClient
                 $notification['params'],
             );
 
+            if ($notification['method'] === 'notifications/tools/list_changed') {
+                $toolsChanged = true;
+                continue;
+            }
+
             $this->handleServerNotification(
                 $notification['method'],
                 $notification['params'],
             );
+        }
+
+        if ($toolsChanged && !$this->refreshingTools) {
+            $this->refreshingTools = true;
+            try {
+                $this->handleServerNotification('notifications/tools/list_changed', []);
+            } finally {
+                $this->refreshingTools = false;
+            }
         }
     }
 
@@ -859,7 +889,15 @@ final class TransportMcpClient implements McpClient
             return;
         }
 
-        $handler->handle($progress);
+        try {
+            $handler->handle($progress);
+        } catch (\Throwable $exception) {
+            error_log(sprintf(
+                'MCP client <%s> progress callback failed: %s',
+                $this->config->serverName,
+                $exception->getMessage(),
+            ));
+        }
     }
 
     /**
@@ -885,6 +923,43 @@ final class TransportMcpClient implements McpClient
                 $durationMs,
             ),
         );
+    }
+
+    private function assertListPageAvailable(int $pageCount): void
+    {
+        if ($this->config->listMaxPages !== 0 && $pageCount >= $this->config->listMaxPages) {
+            throw new \RuntimeException(sprintf(
+                'MCP list exceeded the configured page cap (%d). Use an explicit pagination token or raise listMaxPages.',
+                $this->config->listMaxPages,
+            ));
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function listResponse(string $method, string $key, ?string $paginationToken): array
+    {
+        if ($paginationToken !== null) {
+            return $this->request($method, $this->paginationParams($paginationToken));
+        }
+
+        $items = [];
+        $pageCount = 0;
+        do {
+            $this->assertListPageAvailable($pageCount++);
+            $response = $this->request($method, $this->paginationParams($paginationToken));
+            $pageItems = $response[$key] ?? [];
+            if (!is_array($pageItems)) {
+                throw new \UnexpectedValueException(sprintf('MCP %s response must include a %s array.', $method, $key));
+            }
+
+            foreach ($pageItems as $item) {
+                $items[] = $item;
+            }
+
+            $paginationToken = $this->paginationToken($response);
+        } while ($paginationToken !== null);
+
+        return [$key => $items];
     }
 
     /** @return array<string, mixed> */

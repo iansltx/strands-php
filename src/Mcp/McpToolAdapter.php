@@ -38,6 +38,11 @@ final readonly class McpToolAdapter implements Tool
         );
     }
 
+    public function client(): McpClient
+    {
+        return $this->client;
+    }
+
     public function name(): string
     {
         return $this->localName;
@@ -86,7 +91,13 @@ final readonly class McpToolAdapter implements Tool
 
         try {
             return $this->client
-                ->callTool($this->remoteTool->name, $input)
+                ->callTool(
+                    $this->remoteTool->name,
+                    $input,
+                    cancellation: $context->cancellationSignal === null
+                        ? null
+                        : new McpCancellationToken($context->cancellationSignal),
+                )
                 ->toToolResultBlock($context->toolUse->toolUseId);
         } catch (\Throwable $exception) {
             return new ToolResultBlock(

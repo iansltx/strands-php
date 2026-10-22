@@ -29,6 +29,22 @@ final readonly class McpToolProvider
         }
 
         foreach ($remoteTools as $remoteTool) {
+            $prefix = $this->config->toolNamePrefix ?? '';
+            if ($prefix !== '' && strlen($prefix . $remoteTool->name) > 64) {
+                $message = sprintf(
+                    'MCP server <%s> tool <%s> prefixed name <%s> exceeds the 64 character limit; use a shorter prefix.',
+                    $this->config->serverName,
+                    $remoteTool->name,
+                    $prefix . $remoteTool->name,
+                );
+                if (!$this->config->continueOnError) {
+                    throw new \InvalidArgumentException($message);
+                }
+
+                error_log($message . ' Skipping tool (continueOnError).');
+                continue;
+            }
+
             $tools[] = McpToolAdapter::fromRemoteTool(
                 $this->client,
                 $remoteTool,

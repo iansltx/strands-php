@@ -48,7 +48,7 @@ final class McpLifecycleParityTest extends TestCase
         ]);
         $client = new TransportMcpClient(
             $transport,
-            new McpClientConfig(serverName: 'docs', hooks: $hooks),
+            new McpClientConfig(serverName: 'docs', hooks: $hooks, useServerDiscovery: false),
         );
 
         $result = $client->initialize();
@@ -155,7 +155,7 @@ final class McpLifecycleParityTest extends TestCase
         ]);
         $client = new TransportMcpClient($transport);
 
-        $prompts = $client->listPrompts();
+        $prompts = $client->listPrompts('first-page');
         $prompt = $client->getPrompt('review', ['path' => 'src/Foo.php']);
         $resources = $client->listResources();
         $resource = $client->readResource('file:///docs/readme.md');
@@ -263,6 +263,7 @@ final class McpLifecycleParityTest extends TestCase
             new McpClientConfig(
                 hooks: $hooks,
                 taskExecution: new McpTaskExecutionConfig(pollIntervalMilliseconds: 1),
+                useServerDiscovery: false,
             ),
         );
 

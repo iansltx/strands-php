@@ -359,6 +359,12 @@ final class McpConfigLoader
             elicitationHandler: $base->elicitationHandler,
             hooks: $base->hooks,
             continueOnError: $continueOnError,
+            progressHandler: $base->progressHandler,
+            onToolsChanged: $base->onToolsChanged,
+            useServerDiscovery: self::optionalBool($server, 'useServerDiscovery', $base->useServerDiscovery),
+            inputRequiredMaxRounds: self::optionalInt($server, 'inputRequiredMaxRounds', $base->inputRequiredMaxRounds),
+            meta: array_key_exists('meta', $server) ? self::optionalArray($server, 'meta', []) : $base->meta,
+            listMaxPages: self::optionalInt($server, 'listMaxPages', $base->listMaxPages),
             taskExecution: self::taskExecutionConfig(
                 $server,
                 $base->taskExecution,

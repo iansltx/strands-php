@@ -394,7 +394,7 @@ final class UpstreamVendedToolsRound2Test extends TestCase
             'docs' => new McpResolvedServerConfig(
                 'docs',
                 $transport,
-                new McpClientConfig(serverName: 'docs', toolNamePrefix: 'docs_'),
+                new McpClientConfig(serverName: 'docs', toolNamePrefix: 'docs_', useServerDiscovery: false),
             ),
         ]));
         $agent = new Agent(new AgentConfig(model: new ScriptedModel([])));
@@ -857,7 +857,7 @@ final class UpstreamVendedToolsRound2Test extends TestCase
         return new McpResolvedServerConfig(
             $name,
             $transport,
-            new McpClientConfig(serverName: $name),
+            new McpClientConfig(serverName: $name, useServerDiscovery: false),
         );
     }
 

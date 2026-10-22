@@ -18,6 +18,7 @@ final readonly class McpClientConfig
     /**
      * @param array<string, mixed> $clientInfo
      * @param array<string, mixed> $capabilities
+     * @param array<string, mixed>|null $meta
      */
     public function __construct(
         public string $serverName = "mcp",
@@ -36,8 +37,10 @@ final readonly class McpClientConfig
         public bool $continueOnError = false,
         public ?McpProgressHandler $progressHandler = null,
         public ?McpToolsChangedHandler $onToolsChanged = null,
-        public bool $useServerDiscovery = false,
+        public bool $useServerDiscovery = true,
         public int $inputRequiredMaxRounds = self::DEFAULT_INPUT_REQUIRED_MAX_ROUNDS,
+        public ?array $meta = null,
+        public int $listMaxPages = 64,
     ) {
         if ($serverName === "") {
             throw new \InvalidArgumentException(
@@ -55,6 +58,10 @@ final readonly class McpClientConfig
             throw new \InvalidArgumentException(
                 "MCP protocol version must not be empty.",
             );
+        }
+
+        if ($listMaxPages < 0) {
+            throw new \InvalidArgumentException("MCP list page cap must not be negative; zero disables the cap.");
         }
 
         if ($inputRequiredMaxRounds < 1) {

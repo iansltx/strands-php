@@ -14,18 +14,26 @@ interface McpClient
 
     public function isInitialized(): bool;
 
-    /** @return list<McpTool> */
+    /**
+     * Aggregate tool pages, bounded by McpClientConfig::listMaxPages.
+     *
+     * @return list<McpTool>
+     */
     public function listTools(?McpToolFilter $filter = null): array;
 
-    /** @return PaginatedList<McpTool> */
+    /**
+     * Fetch exactly one page, even when no token is supplied.
+     *
+     * @return PaginatedList<McpTool>
+     */
     public function listToolsPage(
         ?string $paginationToken = null,
         ?McpToolFilter $filter = null,
     ): PaginatedList;
 
     /**
-         * @param array<string, mixed> $arguments
-         * @param array<string, mixed>|null $meta
+     * @param array<string, mixed> $arguments
+     * @param array<string, mixed>|null $meta Replaces client metadata when non-null; [] disables it.
      */
     public function callTool(
         string $name,
@@ -35,7 +43,11 @@ interface McpClient
         ?McpProgressHandler $progress = null,
     ): McpToolResult;
 
-    /** @return PaginatedList<McpPrompt> */
+    /**
+     * Aggregate bounded pages without a token; an explicit token fetches one page.
+     *
+     * @return PaginatedList<McpPrompt>
+     */
     public function listPrompts(?string $paginationToken = null): PaginatedList;
 
     /** @param array<string, mixed> $arguments */
@@ -50,14 +62,22 @@ interface McpClient
         array $arguments = [],
     ): McpPromptResult;
 
-    /** @return PaginatedList<McpResource> */
+    /**
+     * Aggregate bounded pages without a token; an explicit token fetches one page.
+     *
+     * @return PaginatedList<McpResource>
+     */
     public function listResources(
         ?string $paginationToken = null,
     ): PaginatedList;
 
     public function readResource(string $uri): McpReadResourceResult;
 
-    /** @return PaginatedList<McpResourceTemplate> */
+    /**
+     * Aggregate bounded pages without a token; an explicit token fetches one page.
+     *
+     * @return PaginatedList<McpResourceTemplate>
+     */
     public function listResourceTemplates(
         ?string $paginationToken = null,
     ): PaginatedList;

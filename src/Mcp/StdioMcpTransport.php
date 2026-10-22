@@ -136,6 +136,8 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             if ($status['running'] === true) {
                 return;
             }
+
+            $this->close();
         }
 
         $descriptors = [
@@ -180,7 +182,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
         $frame = 'Content-Length: ' . strlen($json) . "\r\n\r\n" . $json;
         $written = fwrite($this->pipes[0], $frame);
         if ($written === false || $written < strlen($frame)) {
-            throw new \RuntimeException('Failed to write MCP stdio frame.');
+            throw new McpConnectionException('Failed to write MCP stdio frame.');
         }
 
         fflush($this->pipes[0]);
@@ -225,7 +227,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
                 // A closed pipe means the server dropped the connection: surface
                 // it now rather than spinning until the request timeout expires.
                 if (feof($stream)) {
-                    throw new \RuntimeException(
+                    throw new McpConnectionException(
                         'Connection to the MCP server was closed.',
                     );
                 }
@@ -251,7 +253,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             $chunk = fread($stream, max(1, $length - strlen($body)));
             if ($chunk === false || $chunk === '') {
                 if (feof($stream)) {
-                    throw new \RuntimeException(
+                    throw new McpConnectionException(
                         'Connection to the MCP server was closed.',
                     );
                 }
@@ -269,7 +271,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
     private function assertBeforeDeadline(float $deadline): void
     {
         if (microtime(true) > $deadline) {
-            throw new \RuntimeException('Timed out waiting for MCP stdio response.');
+            throw new McpConnectionException('Timed out waiting for MCP stdio response.');
         }
     }
 
