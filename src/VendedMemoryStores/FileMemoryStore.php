@@ -11,6 +11,7 @@ use Strands\Memory\WritableMemoryStore;
 use Strands\Storage\LocalFileStorage;
 use Strands\Storage\NamespacedStorage;
 use Strands\Storage\Storage;
+use Strands\Storage\StorageError;
 
 final readonly class FileMemoryStore implements WritableMemoryStore
 {
@@ -39,8 +40,18 @@ final readonly class FileMemoryStore implements WritableMemoryStore
     {
         $limit = ($options ?? new SearchOptions())->maxSearchResults ?? $this->configuration->maxSearchResults ?? 10;
         $entries = [];
-        foreach (array_slice($this->storage->search($query), 0, $limit) as $result) {
-            $content = $result->data ?? $this->storage->read($result->key);
+        foreach ($this->storage->search($query) as $result) {
+            if (count($entries) >= $limit) {
+                break;
+            }
+            $content = $result->data;
+            if ($content === null) {
+                try {
+                    $content = $this->storage->read($result->key);
+                } catch (StorageError) {
+                    continue;
+                }
+            }
             if ($content !== null) {
                 $entries[] = new MemoryEntry(trim($content), metadata: ['path' => $result->key, 'score' => $result->score]);
             }

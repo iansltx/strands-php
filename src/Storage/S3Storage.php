@@ -11,7 +11,7 @@ use Psr\Http\Message\ResponseInterface;
 use Strands\Storage\Search\KeywordSearchStrategy;
 use Strands\Storage\Search\SearchStrategy;
 
-final class S3Storage extends AbstractStorage
+final class S3Storage extends AbstractStorage implements ScopedStorage
 {
     private readonly ClientInterface $client;
     private readonly string $region;
@@ -19,7 +19,7 @@ final class S3Storage extends AbstractStorage
     private readonly string $secretAccessKey;
     private readonly ?string $sessionToken;
     private readonly string $endpoint;
-    private readonly string $prefix;
+    private string $prefix;
     /** @var Closure(): \DateTimeInterface */
     private readonly Closure $clock;
 
@@ -114,6 +114,15 @@ final class S3Storage extends AbstractStorage
         sort($keys, SORT_STRING);
 
         return $keys;
+    }
+
+    public function scopedBackend(string $prefix): self
+    {
+        $prefix = rtrim(StorageKey::prefix($prefix), '/');
+        $scoped = clone $this;
+        $scoped->prefix = $this->prefix . ($prefix === '' ? '' : $prefix . '/');
+
+        return $scoped;
     }
 
     /** @param array<string, string> $query */

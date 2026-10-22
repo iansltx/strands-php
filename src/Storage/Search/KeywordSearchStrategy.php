@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Storage\Search;
 
 use Strands\Storage\Storage;
+use Strands\Storage\StorageError;
 use Strands\Storage\StorageSearchResult;
 
 final class KeywordSearchStrategy implements SearchStrategy
@@ -22,7 +23,11 @@ final class KeywordSearchStrategy implements SearchStrategy
         }
         $results = [];
         foreach ($storage->list() as $key) {
-            $data = $storage->read($key);
+            try {
+                $data = $storage->read($key);
+            } catch (StorageError) {
+                continue;
+            }
             if ($data === null) {
                 continue;
             }
