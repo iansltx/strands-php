@@ -380,50 +380,52 @@ abstract class Model
                 }
 
                 if ($event instanceof ModelContentBlockStopEvent) {
-                    $block = null;
+                    $blocks = [];
                     if ($toolUseId !== "") {
                         try {
                             $input = $accumulatedToolInput === ""
                                 ? []
                                 : json_decode($accumulatedToolInput, true, 512, JSON_THROW_ON_ERROR);
+                            $blocks[] = new ToolUseBlock(
+                                $toolName,
+                                $toolUseId,
+                                $input,
+                                $toolReasoningSignature,
+                            );
                         } catch (\JsonException $exception) {
                             // A provider may report max_tokens after stopping an incomplete tool block.
                             $toolInputError = $exception;
-                            continue;
                         }
-                        $block = new ToolUseBlock(
-                            $toolName,
-                            $toolUseId,
-                            $input,
-                            $toolReasoningSignature,
-                        );
-                    } elseif (
-                        $reasoningText !== null ||
-                        $reasoningSignature !== null ||
-                        $reasoningRedacted !== null
-                    ) {
-                        $block = new ReasoningBlock(
-                            $reasoningText,
-                            $reasoningSignature,
-                            $reasoningRedacted,
-                        );
-                    } elseif ($accumulatedCitations !== []) {
+                    }
+                    if ($accumulatedCitations !== []) {
                         $citationContent = $accumulatedCitationContent;
                         if ($citationContent === [] && $accumulatedText !== "") {
                             $citationContent = [["text" => $accumulatedText]];
                         }
-                        $block = new CitationsBlock(
-                            $accumulatedCitations,
-                            $citationContent,
-                        );
-                        $accumulatedCitations = [];
-                        $accumulatedCitationContent = [];
-                    } else {
-                        $block = new TextBlock($accumulatedText);
+                        $blocks[] = new CitationsBlock($accumulatedCitations, $citationContent);
+                    } elseif ($accumulatedText !== "") {
+                        $blocks[] = new TextBlock($accumulatedText);
                     }
-
-                    $contentBlocks[] = $block;
-                    yield $block;
+                    if ($reasoningText !== null || $reasoningSignature !== null) {
+                        $blocks[] = new ReasoningBlock($reasoningText, $reasoningSignature);
+                    }
+                    if ($reasoningRedacted !== null) {
+                        $blocks[] = new ReasoningBlock(redactedContent: $reasoningRedacted);
+                    }
+                    foreach ($blocks as $block) {
+                        $contentBlocks[] = $block;
+                        yield $block;
+                    }
+                    $toolName = "";
+                    $toolUseId = "";
+                    $toolReasoningSignature = null;
+                    $accumulatedToolInput = "";
+                    $accumulatedText = "";
+                    $reasoningText = null;
+                    $reasoningSignature = null;
+                    $reasoningRedacted = null;
+                    $accumulatedCitations = [];
+                    $accumulatedCitationContent = [];
                     continue;
                 }
 

@@ -170,7 +170,14 @@ final class GeminiModel extends Model
             $body["generationConfig"] = $generationConfig;
         }
 
-        return $this->mergeProviderRequestFields($body);
+        $body = $this->mergeProviderRequestFields($body);
+        if ($options !== null && $options->toolSpecs !== [] && $this->configArray("geminiTools", "gemini_tools") !== []) {
+            $toolConfig = is_array($body["toolConfig"] ?? null) ? $body["toolConfig"] : [];
+            $toolConfig["includeServerSideToolInvocations"] ??= true;
+            $body["toolConfig"] = $toolConfig;
+        }
+
+        return $body;
     }
 
     /** @return array<string, mixed> */

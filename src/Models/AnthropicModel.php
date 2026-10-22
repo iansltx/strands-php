@@ -6,6 +6,8 @@ namespace Strands\Models;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\RequestException;
+use Psr\Http\Message\ResponseInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\CitationsBlock;
@@ -44,6 +46,7 @@ final class AnthropicModel extends Model
 
     private ClientInterface $client;
     private string $apiKey;
+    private ?string $dropStaleThinkingModelId = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -93,14 +96,7 @@ final class AnthropicModel extends Model
         try {
             $body = $this->anthropicRequest($messages, $options, false);
             unset($body["max_tokens"], $body["stream"]);
-            $response = $this->client->request(
-                "POST",
-                "/v1/messages/count_tokens",
-                [
-                    "headers" => $this->headers(),
-                    "json" => $body,
-                ],
-            );
+            $response = $this->sendRequest("/v1/messages/count_tokens", $body);
             $data = Json::decodeObject((string) $response->getBody());
 
             return (int) ($data["input_tokens"] ?? 0);
@@ -123,20 +119,8 @@ final class AnthropicModel extends Model
             $options,
             $this->streamingEnabled(),
         );
-        $requestOptions = [
-            "headers" => $this->headers(),
-            "json" => $body,
-        ];
-        if (($body["stream"] ?? false) === true) {
-            $requestOptions["stream"] = true;
-        }
-
         try {
-            $response = $this->client->request(
-                "POST",
-                "/v1/messages",
-                $requestOptions,
-            );
+            $response = $this->requestMessages($body);
             $rawBody = (string) $response->getBody();
             if (ProviderStreamDecoder::isSse($rawBody)) {
                 yield from $this->streamAnthropicSse($rawBody, $started);
@@ -152,18 +136,98 @@ final class AnthropicModel extends Model
         }
     }
 
-    /** @return array<string, string> */
-    private function headers(): array
+    /**
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    private function headers(array $request = []): array
     {
-        return [
+        $headers = [
             "x-api-key" => $this->apiKey,
             "anthropic-version" => (string) $this->configValue(
                 "anthropicVersion",
                 "anthropic_version",
                 "2023-06-01",
             ),
-            "Content-Type" => "application/json",
+            "content-type" => "application/json",
         ];
+        $betas = $this->configArray("betas");
+        if ($betas !== []) {
+            $headers["anthropic-beta"] = implode(",", $betas);
+        }
+        $extraHeaders = $request["extra_headers"] ?? [];
+        if (is_array($extraHeaders)) {
+            foreach ($extraHeaders as $name => $value) {
+                $headers[strtolower((string) $name)] = $value;
+            }
+        }
+
+        return $headers;
+    }
+
+    /** @param array<string, mixed> $body */
+    private function sendRequest(string $path, array $body): ResponseInterface
+    {
+        $headers = $this->headers($body);
+        unset($body["extra_headers"]);
+        $options = ["headers" => $headers, "json" => $body];
+        if (($body["stream"] ?? false) === true) {
+            $options["stream"] = true;
+        }
+
+        return $this->client->request("POST", $path, $options);
+    }
+
+    /** @param array<string, mixed> $body */
+    private function requestMessages(array $body): ResponseInterface
+    {
+        try {
+            return $this->sendRequest("/v1/messages", $body);
+        } catch (RequestException $error) {
+            $retry = $error->getResponse()?->getStatusCode() === 400 && ThinkingBinding::isError($error)
+                ? $this->requestWithDropBlock($body)
+                : null;
+            if ($retry === null) {
+                throw $error;
+            }
+        }
+
+        $this->dropStaleThinkingModelId = $this->modelId();
+
+        return $this->sendRequest("/v1/messages", $retry);
+    }
+
+    /**
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>|null
+     */
+    private function requestWithDropBlock(array $request): ?array
+    {
+        $thinking = ThinkingBinding::withDropBlock($request["thinking"] ?? null);
+        if ($thinking === null) {
+            return null;
+        }
+        $configured = $this->headers($request)["anthropic-beta"] ?? null;
+        if ($configured === null || $configured === "" || $configured === []) {
+            $clientHeaders = $this->client->getConfig("headers");
+            foreach (is_array($clientHeaders) ? $clientHeaders : [] as $name => $value) {
+                if (strtolower((string) $name) === "anthropic-beta") {
+                    $configured = $value;
+                    break;
+                }
+            }
+        }
+        $extraHeaders = is_array($request["extra_headers"] ?? null) ? $request["extra_headers"] : [];
+        foreach (array_keys($extraHeaders) as $name) {
+            if (strtolower((string) $name) === "anthropic-beta") {
+                unset($extraHeaders[$name]);
+            }
+        }
+        $extraHeaders["anthropic-beta"] = ThinkingBinding::betaHeader($configured);
+        $request["thinking"] = $thinking;
+        $request["extra_headers"] = $extraHeaders;
+
+        return $request;
     }
 
     /**
@@ -237,6 +301,10 @@ final class AnthropicModel extends Model
             $merged["tools"] = $body["tools"];
         } else {
             unset($merged["tools"]);
+        }
+
+        if ($this->dropStaleThinkingModelId !== null && $this->dropStaleThinkingModelId === $this->modelId()) {
+            $merged = $this->requestWithDropBlock($merged) ?? $merged;
         }
 
         return $merged;

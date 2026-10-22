@@ -6,6 +6,8 @@ namespace Strands\Models;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\RequestException;
+use Psr\Http\Message\ResponseInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Messages\AudioBlock;
 use Strands\Messages\CachePointBlock;
@@ -64,6 +66,7 @@ final class BedrockModel extends Model
     private string $secretAccessKey;
     private ?string $sessionToken;
     private ?string $apiKey;
+    private ?string $dropStaleThinkingModelId = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -179,16 +182,12 @@ final class BedrockModel extends Model
             "/model/" .
             rawurlencode((string) $this->modelId()) .
             ($this->streamingEnabled() ? "/converse-stream" : "/converse");
-        $payload = Json::encode($this->formatRequest($messages, $options));
-        $requestOptions = [
-            "headers" => $this->signedHeaders("POST", $path, $payload),
-            "body" => $payload,
-        ];
-        if ($this->streamingEnabled()) {
-            $requestOptions["stream"] = true;
+        $body = $this->formatRequest($messages, $options);
+        try {
+            $response = $this->converse($path, $body);
+        } catch (RequestException $error) {
+            throw $this->mapProviderException($error, "bedrock");
         }
-
-        $response = $this->client->request("POST", $path, $requestOptions);
         $rawBody = (string) $response->getBody();
         if (ProviderStreamDecoder::isSse($rawBody)) {
             yield from $this->streamBedrockEvents(
@@ -296,7 +295,92 @@ final class BedrockModel extends Model
             $body = array_replace($body, $additionalArgs);
         }
 
+        if ($this->dropStaleThinkingModelId !== null && $this->dropStaleThinkingModelId === $this->modelId()) {
+            $fields = $this->fieldsWithDropBlock($body["additionalModelRequestFields"] ?? null);
+            if ($fields !== null) {
+                $body["additionalModelRequestFields"] = $fields;
+            }
+        }
+
         return $body;
+    }
+
+    /** @param array<string, mixed> $body */
+    private function converse(string $path, array $body): ResponseInterface
+    {
+        try {
+            return $this->sendConverse($path, $body);
+        } catch (RequestException $error) {
+            $retryFields = $this->isThinkingBindingError($error)
+                ? $this->fieldsWithDropBlock($body["additionalModelRequestFields"] ?? null)
+                : null;
+            if ($retryFields === null) {
+                throw $error;
+            }
+        }
+
+        $this->dropStaleThinkingModelId = $this->modelId();
+        $body["additionalModelRequestFields"] = $retryFields;
+
+        return $this->sendConverse($path, $body);
+    }
+
+    /** @param array<string, mixed> $body */
+    private function sendConverse(string $path, array $body): ResponseInterface
+    {
+        $payload = Json::encode($body);
+        $options = [
+            "headers" => $this->signedHeaders("POST", $path, $payload),
+            "body" => $payload,
+        ];
+        if ($this->streamingEnabled()) {
+            $options["stream"] = true;
+        }
+
+        return $this->client->request("POST", $path, $options);
+    }
+
+    private function isThinkingBindingError(RequestException $error): bool
+    {
+        if (!ThinkingBinding::isError($error)) {
+            return false;
+        }
+        $response = $error->getResponse();
+        $data = json_decode((string) $response?->getBody(), true);
+        $code = $response?->getHeaderLine("x-amzn-errortype") ?? "";
+        if ($code === "" && is_array($data)) {
+            $code = $data["__type"] ?? $data["code"] ?? $data["Error"]["Code"] ?? "";
+        }
+        if (!is_string($code)) {
+            return false;
+        }
+        $code = explode(":", $code, 2)[0];
+        $namespace = strrpos($code, "#");
+        if ($namespace !== false) {
+            $code = substr($code, $namespace + 1);
+        }
+
+        return $code === "ValidationException";
+    }
+
+    /** @return array<string, mixed>|null */
+    private function fieldsWithDropBlock(mixed $fields): ?array
+    {
+        if (!is_array($fields)) {
+            return null;
+        }
+        $thinking = ThinkingBinding::withDropBlock($fields["thinking"] ?? null);
+        if ($thinking === null) {
+            return null;
+        }
+        $betas = is_array($fields["anthropic_beta"] ?? null) ? $fields["anthropic_beta"] : [];
+        if (!in_array(ThinkingBinding::BETA, $betas, true)) {
+            $betas[] = ThinkingBinding::BETA;
+        }
+        $fields["thinking"] = $thinking;
+        $fields["anthropic_beta"] = $betas;
+
+        return $fields;
     }
 
     /** @return list<array<string, mixed>> */
