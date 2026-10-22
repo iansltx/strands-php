@@ -48,13 +48,17 @@ use Strands\Middleware\ExecuteToolContext;
 use Strands\Middleware\InvokeModelContext;
 use Strands\Middleware\MiddlewareRegistry;
 use Strands\Middleware\MiddlewareStages;
+use Strands\Models\BedrockModel;
 use Strands\Models\Model;
+use Strands\Models\Routing\ModelRouter;
 use Strands\Models\StreamOptions;
 use Strands\Models\StreamResult;
 use Strands\Models\StructuredOutputRequest;
 use Strands\Models\StructuredOutputSchema;
 use Strands\Models\StructuredOutputValidationResult;
 use Strands\Plugins\PluginRegistry;
+use Strands\Sandbox\NotASandboxLocalEnvironment;
+use Strands\Sandbox\Sandbox;
 use Strands\Support\Json;
 use Strands\Session\IdentifiedSessionManager;
 use Strands\Session\LifecycleSessionManager;
@@ -62,6 +66,8 @@ use Strands\Session\SessionManager;
 use Strands\Types\SnapshotException;
 use Strands\Storage\Storage;
 use Strands\Storage\InMemoryStorage;
+use Strands\Storage\LocalFileStorage;
+use Strands\Storage\NamespacedStorage;
 use Strands\Telemetry\EventLoopMetrics;
 use Strands\Telemetry\Trace;
 use Strands\Tools\StructuredOutputTool;
@@ -88,6 +94,10 @@ final class Agent implements AgentBase
     private PluginRegistry $pluginRegistry;
 
     private Model $model;
+
+    private ?Model $auxModel = null;
+
+    private readonly Sandbox $sandbox;
 
     private MiddlewareRegistry $middlewareRegistry;
 
@@ -174,12 +184,23 @@ final class Agent implements AgentBase
         if ($this->contextManager !== null) {
             $this->pluginRegistry->add($this->contextManager);
         }
-        $this->model = $this->pluginRegistry->decorateModel($config->model);
+        $this->setModel($config->model);
+        $this->setAuxModel($config->auxModel);
         $this->middlewareRegistry = new MiddlewareRegistry();
         $this->eventLoopMetrics = new EventLoopMetrics();
         $this->messages = array_map($this->withMessageId(...), $config->messages);
-        $this->storage = $config->storage ?? new InMemoryStorage();
+        $this->sandbox = $config->sandbox ?? new NotASandboxLocalEnvironment();
+        $storage = $config->storage ?? new InMemoryStorage();
+        if ($config->sandbox !== null && ($storage instanceof LocalFileStorage || $storage instanceof NamespacedStorage)) {
+            $storage = $storage->forSandbox($this->sandbox);
+        }
+        $this->storage = $storage;
         $this->toolRegistry = new ToolRegistry($config->tools);
+        foreach ($this->sandbox->getTools() as $sandboxTool) {
+            if ($this->toolRegistry->get($sandboxTool->name()) === null) {
+                $this->toolRegistry->add($sandboxTool);
+            }
+        }
         $this->appState = new StateStore($config->appState);
         $this->modelState = new StateStore($config->modelState);
         $this->systemPrompt = $config->systemPrompt;
@@ -228,6 +249,35 @@ final class Agent implements AgentBase
     public function model(): Model
     {
         return $this->model;
+    }
+
+    public function setModel(Model|string $model): void
+    {
+        $this->model = $this->pluginRegistry->decorateModel(self::resolveModel($model));
+    }
+
+    /**
+     * Resolved auxiliary model, falling back to the current main model.
+     * Extraction captures it on attachment; other auxiliary consumers resolve it per call.
+     */
+    public function auxModel(): Model
+    {
+        return $this->auxModel ?? $this->model;
+    }
+
+    /** Null reverts to following the main model. Routers require the main agent loop. */
+    public function setAuxModel(Model|string|null $model): void
+    {
+        if ($model instanceof ModelRouter) {
+            throw new \InvalidArgumentException('auxModel must be a Model or a Bedrock model id, not a ModelRouter');
+        }
+        $this->auxModel = $model === null ? null : self::resolveModel($model);
+    }
+
+    /** The configured environment or this agent's stable host default (no isolation). */
+    public function sandbox(): Sandbox
+    {
+        return $this->sandbox;
     }
 
     /**
@@ -2771,6 +2821,11 @@ final class Agent implements AgentBase
         }
 
         return $block;
+    }
+
+    private static function resolveModel(Model|string $model): Model
+    {
+        return is_string($model) ? new BedrockModel(modelId: $model) : $model;
     }
 
     private function requireSessionManager(): \Strands\Session\SessionManager

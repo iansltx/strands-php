@@ -16,6 +16,7 @@ use Strands\Models\Model;
 use Strands\Plugins\Plugin;
 use Strands\Retry\DefaultModelRetryStrategy;
 use Strands\Retry\ModelRetryStrategy;
+use Strands\Sandbox\Sandbox;
 use Strands\Session\SessionManager;
 use Strands\Tools\Tool;
 use Strands\Storage\Storage;
@@ -23,6 +24,10 @@ use Strands\Storage\Storage;
 final readonly class AgentConfig
 {
     /**
+     * @param Model|string $model Model instance or Bedrock model ID.
+     * @param Model|string|null $auxModel Auxiliary model; null follows the current main model.
+     *   Component-specific models take precedence. ModelRouter is not accepted here.
+     * @param Sandbox|null $sandbox Execution environment; null creates a per-agent host default with no isolation.
      * @param list<Message> $messages
      * @param list<Tool|callable|AgentBase|iterable<mixed>> $tools
      * @param string|list<ContentBlock>|null $systemPrompt
@@ -36,7 +41,7 @@ final readonly class AgentConfig
      * @param list<HookProvider>|array<class-string, callable(object): void> $hooks
      */
     public function __construct(
-        public Model $model,
+        public Model|string $model,
         public array $messages = [],
         public array $tools = [],
         public string|array|null $systemPrompt = null,
@@ -63,6 +68,8 @@ final readonly class AgentConfig
         public ?MemoryManager $memoryManager = null,
         public bool $checkpointing = false,
         public ConcurrentInvocationMode $concurrentInvocationMode = ConcurrentInvocationMode::Throw,
+        public Model|string|null $auxModel = null,
+        public ?Sandbox $sandbox = null,
     ) {
     }
 }

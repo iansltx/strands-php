@@ -159,7 +159,7 @@ final class GoalJudge
     /**
      * Judge a response against a natural-language goal with an internal agent.
      *
-     * The judge is built from the host's model (or the explicitly configured one) and never
+     * The judge uses the explicit model, then the host's auxiliary/main fallback, and never
      * receives the GoalLoop plugin itself, so validation cannot recurse. Upstream reads the verdict
      * from structured output only; prose is not a valid judge answer and fails the attempt.
      */
@@ -170,7 +170,7 @@ final class GoalJudge
         string $systemPrompt = self::SYSTEM_PROMPT,
     ): ValidationOutcome {
         $judge = new Agent(new AgentConfig(
-            model: $model ?? $hostAgent->model(),
+            model: $model ?? $hostAgent->auxModel(),
             systemPrompt: $systemPrompt,
         ));
 

@@ -9,7 +9,8 @@ use Strands\Models\Model;
 /**
  * Context passed to Extractor::extract().
  *
- * The agent's model, supplied so an extractor can default to it.
+ * The agent's auxiliary model (falling back to its main model), resolved when
+ * extraction is attached. An extractor's explicitly configured model takes precedence.
  */
 final readonly class ExtractorContext
 {

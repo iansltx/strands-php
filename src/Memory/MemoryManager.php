@@ -365,7 +365,7 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
             return;
         }
 
-        $coordinator = new ExtractionCoordinator($this->extractionStores, $agent->model());
+        $coordinator = new ExtractionCoordinator($this->extractionStores, $agent->auxModel());
         $this->coordinator = $coordinator;
 
         // Buffer every message so extraction has its own copy to save from.

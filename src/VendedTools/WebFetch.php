@@ -89,9 +89,9 @@ final class WebFetch
      * max_content_chars: maximum characters of extracted content delivered to the
      * model or analyst, truncated with a visible marker beyond that; client: when
      * provided, used directly and never closed; model: analyst model used in
-     * agentic mode. Resolution order: this model, then the host agent's model
-     * (the upstream WebFetchError leg when neither exists is unreachable here
-     * because Agent::model() is non-nullable); mode: markdown or agentic.
+     * agentic mode. Resolution order: this model, then the host agent's auxiliary
+     * model (which falls back to its main model). Agent::auxModel() is non-nullable;
+     * mode: markdown or agentic.
      */
     public static function make(
         ?string $name = null,
@@ -171,11 +171,7 @@ final class WebFetch
                     throw new WebFetchException('web_fetch: agentic mode requires a non-empty prompt.');
                 }
 
-                // Resolution order mirrors upstream: the configured analyst model, then
-                // the host agent's model. Agent::model() is non-nullable in this port,
-                // so the final upstream leg (WebFetchError when neither exists) is
-                // unreachable and therefore not represented here.
-                $analystModel = $model ?? $context->agent->model();
+                $analystModel = $model ?? $context->agent->auxModel();
 
                 ['contentType' => $contentType, 'text' => $bodyText] = self::fetchOnce(
                     $url,

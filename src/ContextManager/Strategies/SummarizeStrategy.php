@@ -191,6 +191,6 @@ final class SummarizeStrategy extends BaseOffloadStrategy
      */
     private function resolveModel(Agent $agent): ?Model
     {
-        return $this->config->model ?? $agent->model();
+        return $this->config->model ?? $agent->auxModel();
     }
 }
