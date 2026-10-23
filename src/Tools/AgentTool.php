@@ -11,6 +11,7 @@ use Strands\Exceptions\ConcurrentInvocationException;
 use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
+use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Support\Json;
@@ -84,6 +85,13 @@ final class AgentTool implements Tool
                 new InvokeOptions(invocationState: $context->invocationState->all()),
             );
             $context->invocationState->replace($result->invocationState);
+            if ($result->stopReason === StopReason::Cancelled && $result->cancelSignalSet) {
+                return new ToolResultBlock(
+                    $context->toolUse->toolUseId,
+                    'error',
+                    [new TextBlock(sprintf("Agent '%s' cancelled", $this->toolName))],
+                );
+            }
             $content = $this->delegate
                 ? $this->delegatedContent($result->lastMessage->content)
                 : [new TextBlock($result->text())];

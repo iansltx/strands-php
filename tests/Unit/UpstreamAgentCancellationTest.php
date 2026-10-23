@@ -32,7 +32,9 @@ final class UpstreamAgentCancellationTest extends TestCase
         $result = $agent->invoke('work', new InvokeOptions(cancellationSignal: $token));
         self::assertSame(StopReason::Cancelled, $result->stopReason);
         self::assertSame(0, $model->calls);
-        self::assertTrue($agent->isCancelled());
+        self::assertTrue($result->cancelSignalSet);
+        self::assertFalse($agent->isCancelled());
+        self::assertTrue($token->isCancelled());
         self::assertNull($agent->currentCancellationSignal());
         self::assertSame('done', $agent->invoke('next')->text());
         self::assertFalse($agent->isCancelled());
@@ -78,8 +80,12 @@ final class UpstreamAgentCancellationTest extends TestCase
         $result = $agent->invoke('work');
         self::assertSame(StopReason::Cancelled, $result->stopReason);
         self::assertSame(1, $calls);
-        self::assertCount(2, $result->lastMessage->content);
-        self::assertSame('Tool execution cancelled', $result->lastMessage->content[1]->toArray()['toolResult']['content'][0]['text']);
+        self::assertCount(2, $result->lastMessage->toolUses());
+        $toolResults = $result->messages[2]->content;
+        self::assertCount(2, $toolResults);
+        self::assertSame('Tool execution cancelled', $toolResults[1]->toArray()['toolResult']['content'][0]['text']);
+        self::assertTrue($result->cancelSignalSet);
+        self::assertFalse($agent->isCancelled());
     }
 
     public function testCleanupFailureIsNotDispatchedAgain(): void

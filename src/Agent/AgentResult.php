@@ -36,6 +36,8 @@ final readonly class AgentResult implements \JsonSerializable
         ?int $contextSize = null,
         ?int $projectedContextSize = null,
         public ?Checkpoint $checkpoint = null,
+        // Snapshot of the actual signal, not a cooperative stop; invocation cleanup clears the live signal.
+        public bool $cancelSignalSet = false,
     ) {
         $this->message = $lastMessage;
         $this->metrics = $metrics ?? new EventLoopMetrics();
@@ -123,6 +125,7 @@ final readonly class AgentResult implements \JsonSerializable
                 $this->interrupts,
             ),
             "checkpoint" => $this->checkpoint?->toArray(),
+            "cancelSignalSet" => $this->cancelSignalSet,
         ];
     }
 

@@ -58,10 +58,12 @@ final class ConversationInterruptVendedTest extends TestCase
         $stream = $agent->stream("hi");
         $stream->current();
         $agent->cancel();
+        self::assertTrue($agent->isCancelled());
         foreach ($stream as $_) {
         }
 
-        self::assertTrue($agent->isCancelled());
+        self::assertFalse($agent->isCancelled());
+        self::assertTrue($stream->getReturn()->cancelSignalSet);
         self::assertSame(
             \Strands\Messages\StopReason::Cancelled,
             $stream->getReturn()->stopReason,

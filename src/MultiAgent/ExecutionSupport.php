@@ -76,14 +76,12 @@ final class ExecutionSupport
             return $result->status();
         }
 
-        if (
-            in_array(
-                $result->stopReason,
-                [StopReason::Cancelled, StopReason::Interrupt],
-                true,
-            )
-        ) {
+        if ($result->stopReason === StopReason::Interrupt) {
             return MultiAgentStatus::Interrupted;
+        }
+
+        if ($result->stopReason === StopReason::Cancelled) {
+            return $result->cancelSignalSet ? MultiAgentStatus::Failed : MultiAgentStatus::Completed;
         }
 
         if (
