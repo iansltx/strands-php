@@ -18,9 +18,9 @@ final readonly class TelemetryContext implements \JsonSerializable
         self::assertHex($this->traceFlags, 2, "traceFlags");
 
         foreach ($this->baggage as $key => $value) {
-            if ($key === "" || $value === "") {
+            if (preg_match('/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/D', $key) !== 1) {
                 throw new \InvalidArgumentException(
-                    "Baggage keys and values cannot be empty.",
+                    "Baggage keys must be valid W3C tokens.",
                 );
             }
         }
@@ -48,9 +48,11 @@ final readonly class TelemetryContext implements \JsonSerializable
         if (
             preg_match(
                 '/^00-([a-f0-9]{32})-([a-f0-9]{16})-([a-f0-9]{2})$/',
-                strtolower($traceParent),
+                $traceParent,
                 $matches,
-            ) !== 1
+            ) !== 1 ||
+            $matches[1] === str_repeat('0', 32) ||
+            $matches[2] === str_repeat('0', 16)
         ) {
             return null;
         }
@@ -61,6 +63,14 @@ final readonly class TelemetryContext implements \JsonSerializable
             traceFlags: $matches[3],
             baggage: self::parseBaggage($baggage),
         );
+    }
+
+    /** Baggage propagates independently of trace context; start a local trace when needed. */
+    public static function fromBaggage(string $header): ?self
+    {
+        $baggage = self::parseBaggage($header);
+
+        return $baggage === [] ? null : self::create(baggage: $baggage);
     }
 
     public function traceParent(): string
@@ -81,7 +91,7 @@ final readonly class TelemetryContext implements \JsonSerializable
 
         $pairs = [];
         foreach ($this->baggage as $key => $value) {
-            $pairs[] = rawurlencode($key) . "=" . rawurlencode($value);
+            $pairs[] = $key . "=" . rawurlencode($value);
         }
 
         return implode(",", $pairs);
@@ -134,11 +144,17 @@ final readonly class TelemetryContext implements \JsonSerializable
                 continue;
             }
 
-            $key = rawurldecode(trim($parts[0]));
-            $value = rawurldecode(trim($parts[1]));
-            if ($key !== "" && $value !== "") {
-                $baggage[$key] = $value;
+            $key = trim($parts[0]);
+            $value = trim(explode(';', $parts[1], 2)[0]);
+            if (
+                preg_match('/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/D', $key) !== 1 ||
+                preg_match('/[^\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]/', $value) === 1 ||
+                preg_match('/%(?![0-9A-Fa-f]{2})/', $value) === 1
+            ) {
+                continue;
             }
+            // Metadata is not part of the value; '+' is literal, not form encoding.
+            $baggage[$key] ??= rawurldecode($value);
         }
 
         return $baggage;

@@ -52,7 +52,7 @@ final class TelemetryModel extends ModelDecorator
                 $systemInstructions,
             );
         }
-        $span = $this->telemetry->tracer->startSpan(
+        $span = $this->telemetry->startSpan(
             'model.stream',
             $attributes,
         );

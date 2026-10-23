@@ -16,11 +16,12 @@ use Strands\Support\Json;
 
 final class TelemetryHooks implements HookProvider
 {
-    /** @var array<string, Span> */
-    private array $spans = [];
+    /** @var \WeakMap<\Strands\Agent\Agent, TelemetryHookState> */
+    private \WeakMap $states;
 
     public function __construct(private readonly Telemetry $telemetry)
     {
+        $this->states = new \WeakMap();
     }
 
     public function registerHooks(HookRegistry $registry): void
@@ -29,6 +30,8 @@ final class TelemetryHooks implements HookProvider
             if (!$event instanceof BeforeInvocationEvent) {
                 return;
             }
+            $state = new TelemetryHookState($this->states[$event->agent] ?? null);
+            $this->states[$event->agent] = $state;
             $attributes = $this->attributes('invoke_agent');
             $attributes['gen_ai.agent.name'] = $event->agent->name();
             $systemInstructions = ContentParts::systemInstructions($event->agent->systemPrompt());
@@ -36,95 +39,114 @@ final class TelemetryHooks implements HookProvider
                 $attributes['gen_ai.system_instructions'] =
                     $this->telemetry->config->redact('gen_ai.system_instructions', $systemInstructions);
             }
-            $this->spans['agent'] = $this->telemetry->tracer->startSpan('invoke_agent', $attributes);
+            $state->start('agent', $this->telemetry->startSpan('invoke_agent', $attributes));
         });
         $registry->add(AfterInvocationEvent::class, function (object $event): void {
             if (!$event instanceof AfterInvocationEvent) {
                 return;
             }
-            $span = $this->spans['agent'] ?? null;
-            if ($span !== null && $event->result !== null) {
-                $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
-                TelemetryUsage::record($span, $event->result->metrics->accumulatedUsage);
+            $state = $this->states[$event->agent] ?? null;
+            if ($state === null) {
+                return;
             }
-            $cancellationType = $this->cancellationType($event);
-            foreach ($this->spans as $key => $active) {
-                if ($event->error !== null) {
-                    $active->recordException($event->error);
+            try {
+                $span = $state->spans['agent'] ?? null;
+                if ($span !== null && $event->result !== null) {
+                    $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
+                    TelemetryUsage::record($span, $event->result->metrics->accumulatedUsage);
                 }
-                if ($key === 'agent' && $cancellationType !== null) {
-                    // Cancelled invocations end the agent trace span without an error marker,
-                    // mirroring upstream end_span_with_cancellation on BaseException aborts.
-                    SpanCancellation::endWithCancellation($active, $cancellationType);
-                    continue;
+                $cancellationType = $this->cancellationType($event);
+                foreach (array_reverse($state->spans, true) as $key => $active) {
+                    if ($event->error !== null) {
+                        $active->recordException($event->error);
+                    }
+                    if ($key === 'agent' && $cancellationType !== null) {
+                        // Cancelled invocations end the agent trace span without an error marker,
+                        // mirroring upstream end_span_with_cancellation on BaseException aborts.
+                        SpanCancellation::endWithCancellation($active, $cancellationType);
+                        continue;
+                    }
+                    $active->end();
                 }
-                $active->end();
+            } finally {
+                $state->detach();
+                if ($state->parent !== null) {
+                    $this->states[$event->agent] = $state->parent;
+                } else {
+                    unset($this->states[$event->agent]);
+                }
             }
-            $this->spans = [];
         });
         $registry->add(BeforeModelCallEvent::class, function (object $event): void {
             if (!$event instanceof BeforeModelCallEvent) {
                 return;
             }
+            $state = $this->states[$event->agent] ??= new TelemetryHookState();
             $attributes = $this->attributes('chat');
             $attributes['gen_ai.request.model'] = ($event->model ?? $event->agent->model())->modelId();
             $attributes['gen_ai.input.messages'] = $this->content('gen_ai.input.messages', $event->messages);
-            $this->spans['chat'] = $this->telemetry->tracer->startSpan('chat', $attributes);
+            $state->start('chat', $this->telemetry->startSpan('chat', $attributes));
         });
         $registry->add(AfterModelCallEvent::class, function (object $event): void {
             if (!$event instanceof AfterModelCallEvent) {
                 return;
             }
-            $span = $this->spans['chat'] ?? null;
+            $state = $this->states[$event->agent] ?? null;
+            $span = $state?->spans['chat'] ?? null;
             if ($span === null) {
                 return;
             }
-            if ($event->message !== null) {
-                $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
+            try {
+                if ($event->message !== null) {
+                    $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
+                }
+                if ($event->result?->metadata?->usage !== null) {
+                    TelemetryUsage::record($span, $event->result->metadata->usage);
+                }
+                if ($event->error !== null) {
+                    $span->recordException($event->error);
+                }
+            } finally {
+                $state->finish('chat');
             }
-            if ($event->result?->metadata?->usage !== null) {
-                TelemetryUsage::record($span, $event->result->metadata->usage);
-            }
-            if ($event->error !== null) {
-                $span->recordException($event->error);
-            }
-            $span->end();
-            unset($this->spans['chat']);
         });
         $registry->add(BeforeToolCallEvent::class, function (object $event): void {
             if (!$event instanceof BeforeToolCallEvent) {
                 return;
             }
+            $state = $this->states[$event->agent] ??= new TelemetryHookState();
             $attributes = $this->attributes('execute_tool');
             $attributes['gen_ai.tool.name'] = $event->toolUse->name;
             $attributes['gen_ai.tool.call.id'] = $event->toolUse->toolUseId;
             $attributes['gen_ai.tool.call.arguments'] = $this->content('gen_ai.tool.call.arguments', $event->toolUse->input);
-            $this->spans['tool:' . $event->toolUse->toolUseId] =
-                $this->telemetry->tracer->startSpan('execute_tool', $attributes);
+            $state->start('tool:' . $event->toolUse->toolUseId, $this->telemetry->startSpan('execute_tool', $attributes));
         });
         $registry->add(AfterToolCallEvent::class, function (object $event): void {
             if (!$event instanceof AfterToolCallEvent) {
                 return;
             }
             $key = 'tool:' . $event->toolUse->toolUseId;
-            $span = $this->spans[$key] ?? null;
+            $state = $this->states[$event->agent] ?? null;
+            $span = $state?->spans[$key] ?? null;
             if ($span === null) {
                 return;
             }
-            $span->setAttribute('gen_ai.tool.call.status', $event->result->status);
+            try {
+                $span->setAttribute('gen_ai.tool.call.status', $event->result->status);
             // The execute_tool convention scopes gen_ai.tool.call.result to successful
             // executions; failures are recorded on the span as the exception instead.
-            if ($event->result->status !== 'error') {
-                $span->setAttribute('gen_ai.tool.call.result', $this->content('gen_ai.tool.call.result', $event->result->content));
+                if ($event->result->status !== 'error') {
+                    $span->setAttribute('gen_ai.tool.call.result', $this->content('gen_ai.tool.call.result', $event->result->content));
+                }
+                if ($event->duration !== null) {
+                    $span->setAttribute('gen_ai.tool.call.duration', $event->duration);
+                }
+                if ($event->error !== null) {
+                    $span->recordException($event->error);
+                }
+            } finally {
+                $state->finish($key);
             }
-            if ($event->duration !== null) {
-                $span->setAttribute('gen_ai.tool.call.duration', $event->duration);
-            }
-            if ($event->error !== null) {
-                $span->recordException($event->error);
-            }
-            $span->end();
-            unset($this->spans[$key]);
         });
     }
 

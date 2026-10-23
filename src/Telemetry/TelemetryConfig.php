@@ -9,7 +9,11 @@ final readonly class TelemetryConfig
     /** @var list<string>|null */
     public ?array $unredactedAttributes;
 
+    /** @var bool|\Closure(string): bool|list<callable(string): bool> */
+    public bool|\Closure|array $baggageProcessor;
+
     /**
+     * @param bool|callable(string): bool|list<callable(string): bool> $baggageProcessor
      * @param array<string, bool|int|float|string|null> $attributes
      * @param list<string>|null $unredactedAttributes Null preserves content unless the environment opts into redaction.
      */
@@ -18,7 +22,10 @@ final readonly class TelemetryConfig
         public string $serviceName = "strands-php",
         public array $attributes = [],
         ?array $unredactedAttributes = null,
+        bool|callable|array $baggageProcessor = false,
     ) {
+        $this->baggageProcessor = is_callable($baggageProcessor)
+            ? \Closure::fromCallable($baggageProcessor) : $baggageProcessor;
         if ($unredactedAttributes === null) {
             $optIn = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
             foreach (explode(',', $optIn === false ? '' : $optIn) as $token) {
@@ -59,6 +66,22 @@ final readonly class TelemetryConfig
         }
 
         return '[REDACTED]';
+    }
+
+    public function stampBaggageKey(string $key): bool
+    {
+        if (is_bool($this->baggageProcessor)) {
+            return $this->baggageProcessor;
+        }
+        $predicates = $this->baggageProcessor instanceof \Closure
+            ? [$this->baggageProcessor] : $this->baggageProcessor;
+        foreach ($predicates as $predicate) {
+            if ($predicate($key)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function resource(): TelemetryResource

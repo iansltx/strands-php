@@ -13,6 +13,12 @@ final readonly class Telemetry
     ) {
     }
 
+    /** @param array<string, bool|int|float|string|null> $attributes */
+    public function startSpan(string $name, array $attributes = []): ContextualSpan
+    {
+        return (new ContextualTracer($this->tracer, $this->config))->startSpan($name, $attributes);
+    }
+
     public static function create(
         ?TelemetryConfig $config = null,
         ?Tracer $tracer = null,
@@ -124,6 +130,7 @@ final readonly class Telemetry
                 serviceName: $serviceName,
                 attributes: $this->config->attributes,
                 unredactedAttributes: $this->config->unredactedAttributes,
+                baggageProcessor: $this->config->baggageProcessor,
             ),
         );
     }
@@ -139,6 +146,7 @@ final readonly class Telemetry
                 serviceName: $this->config->serviceName,
                 attributes: $attributes,
                 unredactedAttributes: $this->config->unredactedAttributes,
+                baggageProcessor: $this->config->baggageProcessor,
             ),
         );
     }

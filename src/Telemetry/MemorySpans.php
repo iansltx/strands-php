@@ -12,15 +12,14 @@ use Strands\Support\Json;
  *
  * Mirrors the upstream strands-py Tracer memory span methods added in d9b90614
  * (start/end for memory.search, memory.add, memory.inject, memory.extract) so the
- * memory subsystem can emit upstream-identical spans. Upstream records memory content
- * verbatim (queries, writes, and results are not run through the redaction policy; the
- * docs direct PII-sensitive setups to suppress content at the exporter instead) and, in
+ * memory subsystem can emit upstream-shaped spans. PHP additionally preserves its
+ * configured input/output content redaction policy. In
  * span-attributes-only mode, promotes each event's attributes onto the span under the
  * `content` key. PHP spans have no event channel, so the promoted form is always used.
  *
  * The optional `parent_span`/`force_root`/link parameters of the upstream signatures are
- * omitted: PHP spans are explicit objects with no ambient parent context, so detached
- * work (background extraction) starts unparented by construction; the scheduling agent
+ * omitted: background extraction explicitly clears ambient context to start detached;
+ * the scheduling agent
  * run is still recorded via `memory.parent.trace_id`/`memory.parent.span_id` attributes.
  */
 final readonly class MemorySpans
@@ -47,8 +46,8 @@ final readonly class MemorySpans
         }
         $attributes = array_replace($attributes, $customTraceAttributes);
 
-        $span = $this->telemetry->tracer->startSpan('memory.search', $attributes);
-        $span->setAttribute('content', $query);
+        $span = $this->telemetry->startSpan('memory.search', $attributes);
+        $span->setAttribute('content', $this->telemetry->config->redact('gen_ai.input.messages', $query));
 
         return $span;
     }
@@ -74,7 +73,7 @@ final readonly class MemorySpans
         $span->setAttribute('memory.result.count', count($rows));
         $span->setAttribute('memory.store.failure_count', $storeFailureCount);
         if ($error === null) {
-            $span->setAttribute('content', Json::encode($rows));
+            $span->setAttribute('content', $this->telemetry->config->redact('gen_ai.output.messages', Json::encode($rows)));
         }
         if ($error !== null) {
             $span->recordException($error);
@@ -97,8 +96,8 @@ final readonly class MemorySpans
         $attributes['memory.store.count'] = count($storeNames);
         $attributes = array_replace($attributes, $customTraceAttributes);
 
-        $span = $this->telemetry->tracer->startSpan('memory.add', $attributes);
-        $span->setAttribute('content', $content);
+        $span = $this->telemetry->startSpan('memory.add', $attributes);
+        $span->setAttribute('content', $this->telemetry->config->redact('gen_ai.input.messages', $content));
 
         return $span;
     }
@@ -128,7 +127,7 @@ final readonly class MemorySpans
         }
         $attributes = array_replace($attributes, $customTraceAttributes);
 
-        return $this->telemetry->tracer->startSpan('memory.inject', $attributes);
+        return $this->telemetry->startSpan('memory.inject', $attributes);
     }
 
     public function endMemoryInjectSpan(?Span $span, bool $injected, int $entryCount = 0, bool $formatError = false): void
@@ -177,7 +176,7 @@ final readonly class MemorySpans
         }
         $attributes = array_replace($attributes, $customTraceAttributes);
 
-        return $this->telemetry->tracer->startSpan('memory.extract', $attributes);
+        return CurrentContext::run(null, fn(): Span => $this->telemetry->startSpan('memory.extract', $attributes));
     }
 
     public function endMemoryExtractSpan(?Span $span, ?int $entryCount = null, ?\Throwable $error = null): void

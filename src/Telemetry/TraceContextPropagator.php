@@ -14,6 +14,11 @@ final readonly class TraceContextPropagator implements TelemetryPropagator
         TelemetryContext $context,
         array $carrier = [],
     ): array {
+        foreach (array_keys($carrier) as $key) {
+            if (in_array(strtolower($key), ['traceparent', 'baggage'], true)) {
+                unset($carrier[$key]);
+            }
+        }
         $carrier["traceparent"] = $context->traceParent();
         $baggage = $context->baggageHeader();
         if ($baggage !== null) {
@@ -31,13 +36,10 @@ final readonly class TraceContextPropagator implements TelemetryPropagator
             $normalized[strtolower($key)] = $value;
         }
 
-        if (!isset($normalized["traceparent"])) {
-            return null;
-        }
+        $baggage = $normalized['baggage'] ?? '';
+        $context = isset($normalized['traceparent'])
+            ? TelemetryContext::fromTraceParent($normalized['traceparent'], $baggage) : null;
 
-        return TelemetryContext::fromTraceParent(
-            $normalized["traceparent"],
-            $normalized["baggage"] ?? "",
-        );
+        return $context ?? TelemetryContext::fromBaggage($baggage);
     }
 }

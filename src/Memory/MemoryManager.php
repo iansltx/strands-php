@@ -17,7 +17,7 @@ use Strands\Messages\Role;
 use Strands\Models\Model;
 use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
-use Strands\Support\Json;
+use Strands\Telemetry\MemorySpans;
 use Strands\Telemetry\Telemetry;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
@@ -131,10 +131,8 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
     {
         $options ??= new MemorySearchOptions();
         $targets = $this->targets($options->stores);
-        $span = $this->telemetry->tracer->startSpan('memory.search', [
-            'memory.query' => $this->telemetry->config->redact('gen_ai.input.messages', $query),
-            'memory.stores' => Json::encode(array_keys($targets)),
-        ]);
+        $spans = new MemorySpans($this->telemetry);
+        $span = $spans->startMemorySearchSpan($query, array_keys($targets), $options->maxSearchResults);
         $entries = [];
         $failures = 0;
         try {
@@ -150,23 +148,20 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
                     $failures++;
                 }
             }
-            $span->setAttribute('memory.results.count', count($entries));
-            $span->setAttribute('memory.store_failure_count', $failures);
 
             return $entries;
         } finally {
-            $span->end();
+            $spans->endMemorySearchSpan($span, $entries, $failures);
         }
     }
 
     public function add(string $content, ?MemoryAddOptions $options = null): void
     {
         $targets = $this->targets($options?->stores, true);
-        $span = $this->telemetry->tracer->startSpan('memory.add', [
-            'memory.content' => $this->telemetry->config->redact('gen_ai.input.messages', $content),
-            'memory.stores' => Json::encode(array_keys($targets)),
-        ]);
+        $spans = new MemorySpans($this->telemetry);
+        $span = $spans->startMemoryAddSpan($content, array_keys($targets));
         $errors = [];
+        $aggregate = null;
         try {
             foreach ($targets as $store) {
                 if (!$store instanceof WritableMemoryStore) {
@@ -179,12 +174,11 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
                 }
             }
             if ($errors !== []) {
-                $error = new AggregateMemoryException($errors);
-                $span->recordException($error);
-                throw $error;
+                $aggregate = new AggregateMemoryException($errors);
+                throw $aggregate;
             }
         } finally {
-            $span->end();
+            $spans->endMemoryAddSpan($span, count($errors), $aggregate);
         }
     }
 
@@ -392,33 +386,50 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
         if ($config === false) {
             return null;
         }
-        if ($config->query !== null) {
-            $query = ($config->query)($context);
-        } else {
-            $role = MessageInjection::shouldInject($context, InjectionTrigger::UserTurn) ? Role::User : Role::Assistant;
-            $query = null;
-            foreach (array_reverse($context->messages) as $message) {
-                if ($message->role === $role) {
-                    $query = trim($message->text());
-                    break;
+        $spans = new MemorySpans($this->telemetry);
+        $span = $spans->startMemoryInjectSpan($config->maxEntries);
+        $entries = [];
+        $injected = false;
+        $formatError = false;
+        try {
+            if ($config->query !== null) {
+                $query = ($config->query)($context);
+            } else {
+                $role = MessageInjection::shouldInject($context, InjectionTrigger::UserTurn) ? Role::User : Role::Assistant;
+                $query = null;
+                foreach (array_reverse($context->messages) as $message) {
+                    if ($message->role === $role) {
+                        $query = trim($message->text());
+                        break;
+                    }
                 }
             }
-        }
-        if ($query === null || trim($query) === '') {
-            return null;
-        }
-        $entries = array_slice($this->search($query, new MemorySearchOptions($config->maxEntries)), 0, $config->maxEntries);
-        if ($entries === []) {
-            return null;
-        }
-        if ($config->format !== null) {
-            return ($config->format)($entries);
-        }
-        $escape = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_XML1, 'UTF-8');
-        $lines = array_map(static fn(MemoryEntry $entry): string => '<entry source="' .
+            if ($query === null || trim($query) === '') {
+                return null;
+            }
+            $entries = array_slice($this->search($query, new MemorySearchOptions($config->maxEntries)), 0, $config->maxEntries);
+            if ($entries === []) {
+                return null;
+            }
+            if ($config->format !== null) {
+                try {
+                    $formatted = ($config->format)($entries);
+                    $injected = $formatted !== null && $formatted !== '';
+                    return $formatted;
+                } catch (\Throwable $error) {
+                    $formatError = true;
+                    throw $error;
+                }
+            }
+            $escape = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_XML1, 'UTF-8');
+            $lines = array_map(static fn(MemoryEntry $entry): string => '<entry source="' .
             $escape($entry->storeName ?? '') . '">' . $escape($entry->content) . '</entry>', $entries);
 
-        return "<memory>\n" . implode("\n", $lines) . "\n</memory>";
+            $injected = true;
+            return "<memory>\n" . implode("\n", $lines) . "\n</memory>";
+        } finally {
+            $spans->endMemoryInjectSpan($span, $injected, count($entries), $formatError);
+        }
     }
 
     /**
