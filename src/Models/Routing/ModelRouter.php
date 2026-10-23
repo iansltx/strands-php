@@ -138,7 +138,7 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
         }
 
         $this->attachedTo[$agent] = true;
-        $agent->middlewareRegistry()->addMiddleware(
+        $agent->addMiddleware(
             MiddlewareStages::invokeModel()->input(),
             $this->selectionMiddleware(),
         );

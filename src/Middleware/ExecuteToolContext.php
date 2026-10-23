@@ -51,6 +51,37 @@ final class ExecuteToolContext
     ) {
     }
 
+    /** Return a shallow copy; executor-owned agent, cancellation, and interrupt state stay unchanged. */
+    public function replace(
+        Tool|ContextField|null $tool = ContextField::Unchanged,
+        ToolUseBlock|ContextField $toolUse = ContextField::Unchanged,
+        StateStore|ContextField $invocationState = ContextField::Unchanged,
+    ): self {
+        return new self(
+            agent: $this->agent,
+            tool: $tool === ContextField::Unchanged ? $this->tool : $tool,
+            toolUse: $toolUse === ContextField::Unchanged ? $this->toolUse : $toolUse,
+            invocationState: $invocationState === ContextField::Unchanged ? $this->invocationState : $invocationState,
+            cancelSignal: $this->cancelSignal,
+            interruptState: $this->interruptState,
+        );
+    }
+
+    public function withTool(?Tool $tool): self
+    {
+        return $this->replace(tool: $tool);
+    }
+
+    public function withToolUse(ToolUseBlock $toolUse): self
+    {
+        return $this->replace(toolUse: $toolUse);
+    }
+
+    public function withInvocationState(StateStore $invocationState): self
+    {
+        return $this->replace(invocationState: $invocationState);
+    }
+
     /**
      * Request a human-in-the-loop interrupt.
      *

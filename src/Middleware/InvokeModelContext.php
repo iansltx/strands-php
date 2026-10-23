@@ -9,6 +9,7 @@ use Strands\Agent\StateStore;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
 use Strands\Models\Model;
+use Strands\Models\StructuredOutputRequest;
 use Strands\Tools\ToolChoice;
 use Strands\Tools\ToolSpec;
 
@@ -43,6 +44,87 @@ final class InvokeModelContext
         public Model $model,
         public ?int $projectedInputTokens = null,
         public int $dynamicTrailingBlocks = 0,
+        public ?StructuredOutputRequest $structuredOutputRequest = null,
     ) {
+    }
+
+    /**
+     * Shallow copy with only the supplied fields replaced. Null clears nullable fields.
+     *
+     * @param list<Message>|ContextField $messages
+     * @param string|list<ContentBlock>|ContextField|null $systemPrompt
+     * @param list<ToolSpec>|ContextField $toolSpecs
+     */
+    public function replace(
+        array|ContextField $messages = ContextField::Unchanged,
+        string|array|ContextField|null $systemPrompt = ContextField::Unchanged,
+        array|ContextField $toolSpecs = ContextField::Unchanged,
+        ToolChoice|ContextField|null $toolChoice = ContextField::Unchanged,
+        StateStore|ContextField $invocationState = ContextField::Unchanged,
+        Model|ContextField $model = ContextField::Unchanged,
+        int|ContextField|null $projectedInputTokens = ContextField::Unchanged,
+        int|ContextField $dynamicTrailingBlocks = ContextField::Unchanged,
+        StructuredOutputRequest|ContextField|null $structuredOutputRequest = ContextField::Unchanged,
+    ): self {
+        return new self(
+            agent: $this->agent,
+            messages: $messages === ContextField::Unchanged ? $this->messages : $messages,
+            systemPrompt: $systemPrompt === ContextField::Unchanged ? $this->systemPrompt : $systemPrompt,
+            toolSpecs: $toolSpecs === ContextField::Unchanged ? $this->toolSpecs : $toolSpecs,
+            toolChoice: $toolChoice === ContextField::Unchanged ? $this->toolChoice : $toolChoice,
+            invocationState: $invocationState === ContextField::Unchanged ? $this->invocationState : $invocationState,
+            model: $model === ContextField::Unchanged ? $this->model : $model,
+            projectedInputTokens: $projectedInputTokens === ContextField::Unchanged ? $this->projectedInputTokens : $projectedInputTokens,
+            dynamicTrailingBlocks: $dynamicTrailingBlocks === ContextField::Unchanged ? $this->dynamicTrailingBlocks : $dynamicTrailingBlocks,
+            structuredOutputRequest: $structuredOutputRequest === ContextField::Unchanged ? $this->structuredOutputRequest : $structuredOutputRequest,
+        );
+    }
+
+    /** @param list<Message> $messages */
+    public function withMessages(array $messages): self
+    {
+        return $this->replace(messages: $messages);
+    }
+
+    /** @param string|list<ContentBlock>|null $systemPrompt */
+    public function withSystemPrompt(string|array|null $systemPrompt): self
+    {
+        return $this->replace(systemPrompt: $systemPrompt);
+    }
+
+    /** @param list<ToolSpec> $toolSpecs */
+    public function withToolSpecs(array $toolSpecs): self
+    {
+        return $this->replace(toolSpecs: $toolSpecs);
+    }
+
+    public function withToolChoice(?ToolChoice $toolChoice): self
+    {
+        return $this->replace(toolChoice: $toolChoice);
+    }
+
+    public function withInvocationState(StateStore $invocationState): self
+    {
+        return $this->replace(invocationState: $invocationState);
+    }
+
+    public function withModel(Model $model): self
+    {
+        return $this->replace(model: $model);
+    }
+
+    public function withProjectedInputTokens(?int $projectedInputTokens): self
+    {
+        return $this->replace(projectedInputTokens: $projectedInputTokens);
+    }
+
+    public function withDynamicTrailingBlocks(int $dynamicTrailingBlocks): self
+    {
+        return $this->replace(dynamicTrailingBlocks: $dynamicTrailingBlocks);
+    }
+
+    public function withStructuredOutputRequest(?StructuredOutputRequest $structuredOutputRequest): self
+    {
+        return $this->replace(structuredOutputRequest: $structuredOutputRequest);
     }
 }

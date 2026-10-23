@@ -252,7 +252,7 @@ final class ContextManager implements Plugin, RuntimePlugin
             // so the per-call block reaches the model without touching agent history, and
             // the window reported is the one of the model that handles the call — which is
             // what a routing middleware registered earlier on the same stage selects.
-            $agent->middlewareRegistry()->addMiddleware(
+            $agent->addMiddleware(
                 MiddlewareStages::invokeModel()->input(),
                 ContextStatusInjection::create(),
             );

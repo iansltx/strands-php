@@ -18,10 +18,10 @@ use Strands\Support\Uuid5;
  * can filter, transform, or inject events across a whole invocation pass, or gate the pass
  * behind a human-in-the-loop interrupt.
  *
- * ``messages`` is the input for this pass, shared by reference (the executor already
- * appended them to history). ``invocationState`` is likewise shared by reference, matching
- * how hooks and tools receive it. The copy-vs-reference contract is not yet finalized;
- * middleware that needs isolation should copy explicitly.
+ * ``messages`` is only the input for this pass, not history. The terminal appends it,
+ * so replacements reach durable history and a short-circuit appends nothing.
+ * ``invocationState`` is shared with the event loop. The upstream copy-vs-reference
+ * contract is not finalized; PHP message values are immutable and arrays use copy-on-write.
  *
  * Supports middleware-initiated interrupts via {@see interrupt()} for human-in-the-loop
  * approval flows.
@@ -34,7 +34,7 @@ final class AgentStreamContext
     private const string INTERRUPT_ID_PREFIX = 'v1:middleware_agent_stream:';
 
     /**
-     * @param list<Message> $messages Shared by reference (the input for this pass).
+     * @param list<Message> $messages Input for this pass, appended only by the terminal.
      * @param array<string, Interrupt> $interrupts A SNAPSHOT of the agent's interrupts
      *   taken before the pass, threaded in so ``interrupt()`` can resolve prior responses.
      *   It is a snapshot rather than the live map because this context's lifetime spans the
@@ -47,6 +47,34 @@ final class AgentStreamContext
         public StateStore $invocationState,
         private readonly array $interrupts,
     ) {
+    }
+
+    /**
+     * Return a shallow copy while retaining the pass-start interrupt snapshot.
+     *
+     * @param list<Message>|ContextField $messages
+     */
+    public function replace(
+        array|ContextField $messages = ContextField::Unchanged,
+        StateStore|ContextField $invocationState = ContextField::Unchanged,
+    ): self {
+        return new self(
+            agent: $this->agent,
+            messages: $messages === ContextField::Unchanged ? $this->messages : $messages,
+            invocationState: $invocationState === ContextField::Unchanged ? $this->invocationState : $invocationState,
+            interrupts: $this->interrupts,
+        );
+    }
+
+    /** @param list<Message> $messages */
+    public function withMessages(array $messages): self
+    {
+        return $this->replace(messages: $messages);
+    }
+
+    public function withInvocationState(StateStore $invocationState): self
+    {
+        return $this->replace(invocationState: $invocationState);
     }
 
     /**

@@ -414,7 +414,9 @@ final class UpstreamAgentMiddlewareTest extends TestCase
         $agent->middlewareRegistry()->addMiddleware(
             MiddlewareStages::agentStream(),
             static function (AgentStreamContext $context, callable $next): Generator {
-                $last = $context->messages[count($context->messages) - 1] ?? null;
+                // Resume passes have no new input; inspect durable history for the pending tool.
+                $history = $context->agent->messages();
+                $last = $history[count($history) - 1] ?? null;
                 if ($last instanceof Message && $last->toolUses() !== []) {
                     $context->interrupt('gate');
                 }
