@@ -68,20 +68,17 @@ final class UpstreamUsageTokensTest extends TestCase
         self::assertSame(0, (new Usage(0, 0, null, null, 0))->totalTokens());
     }
 
-    public function testRoundTripThroughTheOwnSerializerDoesNotFabricateAProviderTotal(): void
+    public function testRoundTripKeepsTheFallbackTotalAndSubsetConvention(): void
     {
-        // A usage that never saw a provider total must come back without one, otherwise
-        // `input + output == total` would hold for every provider and the subset branch
-        // would silently drop cached tokens from context sizing.
         $original = new Usage(10, 5, 80, 20);
         $restored = Usage::fromArray($original->toArray());
 
-        self::assertNull($restored->providerTotalTokens);
+        self::assertSame(15, $restored->providerTotalTokens);
         self::assertSame(15, $restored->totalTokens());
         self::assertSame(
             10,
             TelemetryUsage::totalPromptTokens($restored, $restored->providerTotalTokens),
-            'a fabricated total would have hidden the disjoint cache counters',
+            'a fallback total retains the original unknown-total subset convention',
         );
         self::assertSame(
             $original->toArray(),
@@ -107,7 +104,7 @@ final class UpstreamUsageTokensTest extends TestCase
         self::assertArrayNotHasKey('providerTotalTokens', $usage->toArray());
     }
 
-    public function testFromArrayIgnoresEveryProviderTotalSpelling(): void
+    public function testFromArrayPreservesEveryProviderTotalSpelling(): void
     {
         foreach (['totalTokens', 'total_tokens', 'totalTokenCount'] as $key) {
             $usage = Usage::fromArray([
@@ -117,17 +114,17 @@ final class UpstreamUsageTokensTest extends TestCase
                 $key => 9999,
             ]);
 
-            self::assertNull($usage->providerTotalTokens, $key);
-            self::assertSame(15, $usage->totalTokens(), $key);
+            self::assertSame(9999, $usage->providerTotalTokens, $key);
+            self::assertSame(9999, $usage->totalTokens(), $key);
         }
     }
 
-    public function testJsonRoundTripAlsoAvoidsFabricatingAProviderTotal(): void
+    public function testJsonRoundTripPreservesTheSerializedTotal(): void
     {
         /** @var array<string, mixed> $decoded */
         $decoded = Json::decodeObject(Json::encode(new Usage(10, 5, 80, 20)));
 
-        self::assertNull(Usage::fromArray($decoded)->providerTotalTokens);
+        self::assertSame(15, Usage::fromArray($decoded)->providerTotalTokens);
     }
 
     public function testProviderPayloadParsesEachProviderTotalSpelling(): void
@@ -201,7 +198,7 @@ final class UpstreamUsageTokensTest extends TestCase
     // Accumulation
     // ---------------------------------------------------------------------
 
-    public function testAccumulationSumsProviderTotalsOnlyWhenBothSidesReportedOne(): void
+    public function testAccumulationPreservesReportedTotalsWhenTheOtherSliceHasOnlyAFallback(): void
     {
         $sum = (new Usage(10, 5, 80, 20, 115))->plus(new Usage(2, 1, 3, 4, 10));
         self::assertSame(125, $sum->providerTotalTokens);
@@ -209,16 +206,16 @@ final class UpstreamUsageTokensTest extends TestCase
         self::assertSame(83, $sum->cacheReadInputTokens);
         self::assertSame(24, $sum->cacheWriteInputTokens);
 
-        // A slice that never saw a provider total must not lend the sum one.
-        $unknown = (new Usage(10, 5, 80, 20, 115))->plus(new Usage(2, 1, 3, 4));
-        self::assertNull($unknown->providerTotalTokens);
-        self::assertSame(18, $unknown->totalTokens());
+        $mixed = (new Usage(10, 5, 80, 20, 115))->plus(new Usage(2, 1, 3, 4));
+        self::assertSame(118, $mixed->providerTotalTokens);
+        self::assertSame(118, $mixed->totalTokens());
     }
 
     public function testIsEmptyIdentifiesTheIdentitySeed(): void
     {
         self::assertTrue((new Usage())->isEmpty());
-        self::assertTrue((new Usage(0, 0, null, null, 42))->isEmpty());
+        self::assertFalse((new Usage(0, 0, null, null, 42))->isEmpty());
+        self::assertTrue((new Usage(0, 0, null, null, 0))->isEmpty());
         self::assertFalse((new Usage(1))->isEmpty());
         self::assertFalse((new Usage(0, 0, 0))->isEmpty());
     }

@@ -50,6 +50,7 @@ final class TelemetryUsage
      */
     public static function totalPromptTokens(Usage $usage, ?int $providerTotalTokens = null): int
     {
+        $providerTotalTokens ??= $usage->providerTotalTokens;
         if (
             $providerTotalTokens !== null &&
             $usage->inputTokens + $usage->outputTokens !== $providerTotalTokens

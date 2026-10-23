@@ -61,19 +61,25 @@ final readonly class Usage implements \JsonSerializable
         return $this->inputTokens === 0
             && $this->outputTokens === 0
             && $this->cacheReadInputTokens === null
-            && $this->cacheWriteInputTokens === null;
+            && $this->cacheWriteInputTokens === null
+            && ($this->providerTotalTokens === null || $this->providerTotalTokens === 0);
     }
 
     /**
      * Sum two slices of usage from consecutive model calls.
      *
-     * Provider totals add up only when both slices reported one. A slice that never saw
-     * a provider total must not inherit one, otherwise `TelemetryUsage` would read the
-     * sum back as proof that cache tokens sit inside `inputTokens` and drop them from
-     * context sizing.
+     * Totals are independent counters upstream. Preserve every reported total when
+     * combining calls, using input + output only for a slice with no reported total.
      */
     public function plus(self $other): self
     {
+        if ($this->isEmpty()) {
+            return $other;
+        }
+        if ($other->isEmpty()) {
+            return $this;
+        }
+
         return new self(
             inputTokens: $this->inputTokens + $other->inputTokens,
             outputTokens: $this->outputTokens + $other->outputTokens,
@@ -85,10 +91,7 @@ final readonly class Usage implements \JsonSerializable
                 $this->cacheWriteInputTokens,
                 $other->cacheWriteInputTokens,
             ),
-            providerTotalTokens: $this->providerTotalTokens === null
-                || $other->providerTotalTokens === null
-                ? null
-                : $this->providerTotalTokens + $other->providerTotalTokens,
+            providerTotalTokens: $this->totalTokens() + $other->totalTokens(),
         );
     }
 
@@ -97,10 +100,7 @@ final readonly class Usage implements \JsonSerializable
      */
     public function toArray(): array
     {
-        // `totalTokens` stays a derived convenience value here and the reported counter is
-        // deliberately not serialized: `toArray()` is the persisted shape consumed by
-        // `fromArray()`, and writing the provider total under a second key would either
-        // change the snapshot format or re-enter as a fabricated provider total.
+
         /** @var array<string, int> $data */
         $data = Json::omitNull([
             "inputTokens" => $this->inputTokens,
@@ -124,13 +124,9 @@ final readonly class Usage implements \JsonSerializable
     /**
      * Deserialize the canonical `toArray()` shape (sessions, snapshots, graph state).
      *
-     * Any `totalTokens`/`total_tokens`/`totalTokenCount` key in `$data` is ignored on
-     * purpose. In this shape the key is this class' own derived total, not a provider
-     * counter, and reading it back would make `input + output == total` true for every
-     * usage — which silently flips the cache-convention inference in
-     * {@see \Strands\Telemetry\TelemetryUsage::totalPromptTokens()} onto the subset
-     * branch and undercounts context size for disjoint providers. Provider payloads go
-     * through {@see self::fromProviderPayload()} instead.
+     * Upstream persists totalTokens alongside the other counters. Retaining that
+     * counter is essential for cache-aware context sizing after session or graph
+     * restoration. Older payloads without a total still fall back to input + output.
      *
      * @param array<string, mixed> $data
      */
@@ -143,14 +139,15 @@ final readonly class Usage implements \JsonSerializable
                 ($data["output_tokens"] ?? ($data["completion_tokens"] ?? 0))),
             cacheReadInputTokens: self::cacheReadFrom($data),
             cacheWriteInputTokens: self::cacheWriteFrom($data),
+            providerTotalTokens: self::providerTotalFrom($data),
         );
     }
 
     /**
      * Deserialize a raw provider `usage` payload, keeping its reported total.
      *
-     * Adds {@see self::fromArray()}'s parsing with the provider's own total key
-     * (`totalTokens`, `total_tokens`, `totalTokenCount`). Providers that publish no total
+     * Accepts the provider's own total key (`totalTokens`, `total_tokens`,
+     * `totalTokenCount`), as does {@see self::fromArray()}. Providers that publish no total
      * (Anthropic, Ollama) keep `null` and fall back to the derived sum; the Anthropic
      * adapter computes the upstream four-counter total itself because Anthropic bills
      * `input_tokens` separately from its cache counters.
@@ -159,15 +156,7 @@ final readonly class Usage implements \JsonSerializable
      */
     public static function fromProviderPayload(array $data): self
     {
-        $usage = self::fromArray($data);
-
-        return new self(
-            inputTokens: $usage->inputTokens,
-            outputTokens: $usage->outputTokens,
-            cacheReadInputTokens: $usage->cacheReadInputTokens,
-            cacheWriteInputTokens: $usage->cacheWriteInputTokens,
-            providerTotalTokens: self::providerTotalFrom($data),
-        );
+        return self::fromArray($data);
     }
 
     /** @param array<string, mixed> $data */
