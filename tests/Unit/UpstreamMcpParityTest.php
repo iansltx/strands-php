@@ -808,11 +808,10 @@ final class UpstreamMcpParityTest extends TestCase
     }
 
     /**
-     * `83982c2e`: the finalized SEP-2663 tasks extension in the 2026-07-28
-     * extension registry enables task-augmented execution, matching the
-     * upstream `server_task_capable` 2.x branch.
+     * An extension entry on a legacy-initialized session must not select either
+     * finalized SEP-2663 traffic or the legacy task route.
      */
-    public function testTasksExtensionRegistryEnablesTaskExecution(): void
+    public function testTasksExtensionRequiresModernNegotiation(): void
     {
         $transport = new RecordingMcpTransport([
             'initialize' => [
@@ -829,9 +828,7 @@ final class UpstreamMcpParityTest extends TestCase
                     ],
                 ],
             ],
-            'tools/call_as_task' => ['taskId' => 't-1'],
-            'tasks/get' => ['task' => ['status' => 'completed']],
-            'tasks/get_result' => ['result' => ['content' => [], 'isError' => false]],
+            'tools/call' => ['content' => [], 'isError' => false],
         ]);
         $client = new TransportMcpClient(
             $transport,
@@ -843,7 +840,7 @@ final class UpstreamMcpParityTest extends TestCase
         $result = $client->callTool('slow', []);
 
         self::assertFalse($result->isError);
-        self::assertContains('tools/call_as_task', array_column($transport->requests, 'method'));
+        self::assertSame(['initialize', 'tools/list', 'tools/call'], array_column($transport->requests, 'method'));
     }
 
     /**

@@ -9,11 +9,16 @@ final readonly class McpTaskExecutionConfig
     public function __construct(
         public int $ttlMilliseconds = 60_000,
         public int $pollTimeoutSeconds = 300,
-        public int $pollIntervalMilliseconds = 250,
+        public int $pollIntervalMilliseconds = 1_000,
         public string $createMethod = 'tools/call_as_task',
         public string $getMethod = 'tasks/get',
         public string $resultMethod = 'tasks/get_result',
+        public int $requestTimeoutMilliseconds = 60_000,
     ) {
+        if ($requestTimeoutMilliseconds < 1) {
+            throw new \InvalidArgumentException('MCP task request timeout must be positive.');
+        }
+
         if ($ttlMilliseconds < 1) {
             throw new \InvalidArgumentException('MCP task TTL must be at least one millisecond.');
         }

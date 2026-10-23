@@ -13,13 +13,13 @@ final readonly class McpToolResult implements \JsonSerializable
 {
     /**
      * @param list<ContentBlock> $content
-     * @param array<string, mixed>|null $structuredContent
+
      * @param array<string, mixed>|null $metadata
      */
     public function __construct(
         public array $content = [],
         public bool $isError = false,
-        public ?array $structuredContent = null,
+        public mixed $structuredContent = null,
         public ?array $metadata = null,
     ) {
     }
@@ -52,16 +52,14 @@ final readonly class McpToolResult implements \JsonSerializable
         }
 
         $structuredContent = $data["structuredContent"] ?? null;
-        if ($structuredContent !== null && !is_array($structuredContent)) {
-            $structuredContent = null;
-        }
+
 
         $metadata = $data["_meta"] ?? ($data["metadata"] ?? null);
         if ($metadata !== null && !is_array($metadata)) {
             $metadata = null;
         }
 
-        /** @var array<string, mixed>|null $structuredContent */
+
         /** @var array<string, mixed>|null $metadata */
         return new self($content, $isError, $structuredContent, $metadata);
     }

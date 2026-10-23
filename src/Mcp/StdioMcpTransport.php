@@ -6,7 +6,7 @@ namespace Strands\Mcp;
 
 use Strands\Support\Json;
 
-final class StdioMcpTransport implements McpTransport, McpNotificationTransport, McpClosableTransport
+final class StdioMcpTransport implements McpTransport, McpNotificationTransport, McpClosableTransport, McpRequestOptionsTransport
 {
     /** @var list<string> */
     private readonly array $arguments;
@@ -20,6 +20,10 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
     private mixed $process = null;
 
     private int $nextId = 1;
+
+    private ?int $requestTimeoutMilliseconds = null;
+
+    private ?float $requestDeadline = null;
 
     /**
      * @param list<string> $arguments
@@ -93,6 +97,24 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
 
             /** @var array<string, mixed> $result */
             return $result;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
+    {
+        $previous = $this->requestTimeoutMilliseconds;
+        $previousDeadline = $this->requestDeadline;
+        $this->requestTimeoutMilliseconds = $options->timeoutMilliseconds;
+        $this->requestDeadline = microtime(true) + $options->timeoutMilliseconds / 1_000;
+        try {
+            return $this->request($method, $params);
+        } finally {
+            $this->requestTimeoutMilliseconds = $previous;
+            $this->requestDeadline = $previousDeadline;
         }
     }
 
@@ -195,7 +217,8 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             throw new \RuntimeException('MCP stdio stdout is not available.');
         }
 
-        $deadline = microtime(true) + $this->timeoutSeconds;
+        $deadline = $this->requestDeadline ?? microtime(true) + ($this->requestTimeoutMilliseconds === null
+                    ? $this->timeoutSeconds : $this->requestTimeoutMilliseconds / 1_000);
         $contentLength = null;
         while (true) {
             $line = $this->readLine($this->pipes[1], $deadline);

@@ -13,11 +13,14 @@ class HttpMcpTransport implements
     McpTransport,
     McpNotificationTransport,
     McpClosableTransport,
-    McpServerNotificationTransport
+    McpServerNotificationTransport,
+    McpRequestOptionsTransport
 {
     private ClientInterface $client;
 
     private int $nextId = 1;
+
+    private ?McpRequestOptions $requestOptions = null;
 
     private ?McpOAuthTokenProvider $tokenProvider = null;
 
@@ -102,6 +105,21 @@ class HttpMcpTransport implements
         return $result;
     }
 
+    /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
+    {
+        $previous = $this->requestOptions;
+        $this->requestOptions = $options;
+        try {
+            return $this->request($method, $params);
+        } finally {
+            $this->requestOptions = $previous;
+        }
+    }
+
     /** @param array<string, mixed> $params */
     public function notify(string $method, array $params = []): void
     {
@@ -137,7 +155,7 @@ class HttpMcpTransport implements
             'headers' => $this->requestHeaders(),
             'body' => Json::encode($payload),
             'http_errors' => false,
-            'timeout' => $this->timeoutSeconds,
+            'timeout' => $this->requestOptions === null ? $this->timeoutSeconds : $this->requestOptions->timeoutMilliseconds / 1_000,
         ]);
 
         if ($response->getStatusCode() >= 400) {
@@ -161,14 +179,20 @@ class HttpMcpTransport implements
     {
         $auth = $this->tokenProvider?->authorizationHeaders() ?? [];
 
-        return array_replace(
-            [
-                'Accept' => $this->acceptHeader,
-                'Content-Type' => 'application/json',
-            ],
+        $headers = array_replace(
+            ['Accept' => $this->acceptHeader, 'Content-Type' => 'application/json'],
             $auth,
             $this->headers,
         );
+        foreach ($this->requestOptions->headers ?? [] as $name => $value) {
+            foreach (array_keys($headers) as $existing) {
+                if (strcasecmp($existing, $name) === 0) {
+                    unset($headers[$existing]);
+                }
+            }
+            $headers[$name] = $value;
+        }
+        return $headers;
     }
 
     /** @return array<string, mixed> */

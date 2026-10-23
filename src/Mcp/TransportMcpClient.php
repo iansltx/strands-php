@@ -5,10 +5,14 @@ declare(strict_types=1);
 namespace Strands\Mcp;
 
 use Strands\Messages\TextBlock;
+use Strands\Telemetry\CurrentContext;
+use Strands\Telemetry\TraceContextPropagator;
 use Strands\Types\PaginatedList;
 
-final class TransportMcpClient implements McpClient
+final class TransportMcpClient implements McpTaskClient
 {
+    use McpV2TaskMethods;
+
     /**
      * The finalized SEP-2663 tasks extension identifier.
      *
@@ -45,9 +49,15 @@ final class TransportMcpClient implements McpClient
 
     private bool $refreshingTools = false;
 
+    private bool $taskProgressWarned = false;
+
+    /** @var array<string, McpTool> */
+    private array $toolDefinitions = [];
+
     public function __construct(
         private McpTransport $transport,
         public McpClientConfig $config = new McpClientConfig(),
+        private McpTaskRuntime $taskRuntime = new McpSystemTaskRuntime(),
     ) {
     }
 
@@ -89,9 +99,12 @@ final class TransportMcpClient implements McpClient
         $this->legacySession = false;
         if ($this->config->useServerDiscovery) {
             try {
-                $this->initializeResult = McpInitializeResult::fromArray(
-                    $this->request("server/discover"),
-                );
+                $discovered = $this->request("server/discover");
+                $versions = $discovered['supportedVersions'] ?? ($discovered['protocolVersions'] ?? []);
+                if (is_array($versions) && in_array('2026-07-28', $versions, true)) {
+                    $discovered['protocolVersion'] = '2026-07-28';
+                }
+                $this->initializeResult = McpInitializeResult::fromArray($discovered);
 
                 return $this->initializeResult;
             } catch (McpProtocolException $exception) {
@@ -129,6 +142,7 @@ final class TransportMcpClient implements McpClient
 
         $this->initializeResult = null;
         $this->toolTaskSupport = [];
+        $this->toolDefinitions = [];
         $this->loadedTools = null;
         $this->activeProgressHandler = null;
         $this->activeProgressToken = null;
@@ -280,10 +294,22 @@ final class TransportMcpClient implements McpClient
             return $this->cancelledResult();
         }
 
+        if ($this->config->taskExecution !== null) {
+            $this->initialize();
+            if ($this->supportsV2Tasks()) {
+                if (!$this->taskProgressWarned && ($progress ?? $this->config->progressHandler) !== null) {
+                    $this->taskProgressWarned = true;
+                    error_log('MCP progress callbacks are not delivered for task-routed tool calls.');
+                }
+                return (new McpTaskRunner($this, $this->taskRuntime))->call($name, $arguments, $meta, $cancellation);
+            }
+        }
+
         if ($this->shouldUseTask($name)) {
             return $this->callToolAsTask($name, $arguments, $meta);
         }
 
+        $meta = $this->effectiveToolMeta($meta);
         $effectiveProgress = $progress ?? $this->config->progressHandler;
         $previousHandler = $this->activeProgressHandler;
         $previousToken = $this->activeProgressToken;
@@ -352,7 +378,11 @@ final class TransportMcpClient implements McpClient
         }
 
         try {
-            return $this->request("tools/call", $params);
+            $result = $this->request("tools/call", $params);
+            if (($result['resultType'] ?? null) === 'task') {
+                throw new McpProtocolException(-32603, 'MCP task handle returned without a negotiated, enabled task lifecycle.');
+            }
+            return $result;
         } catch (McpProtocolException $exception) {
             if (
                 $exception->jsonRpcCode === -32042 &&
@@ -695,7 +725,7 @@ final class TransportMcpClient implements McpClient
         array $arguments,
         ?array $meta = null,
     ): McpToolResult {
-        $meta ??= $this->config->meta;
+        $meta = $this->effectiveToolMeta($meta);
         $taskConfig = $this->config->taskExecution;
         if ($taskConfig === null) {
             return McpToolResult::text(
@@ -765,7 +795,7 @@ final class TransportMcpClient implements McpClient
      * @param array<string, mixed> $params
      * @return array<string, mixed>
      */
-    private function request(string $method, array $params = []): array
+    private function request(string $method, array $params = [], ?McpRequestOptions $options = null): array
     {
         if ($this->closed) {
             throw new \RuntimeException(
@@ -773,10 +803,19 @@ final class TransportMcpClient implements McpClient
             );
         }
 
+        if ($this->supportsV2Tasks()) {
+            $params['_meta'] = array_replace(
+                is_array($params['_meta'] ?? null) ? $params['_meta'] : [],
+                $this->taskMetadata(),
+            );
+        }
+
         $this->dispatchEvent("mcp.request.started", $method, $params);
         $startedAt = hrtime(true);
         try {
-            $result = $this->transport->request($method, $params);
+            $result = $options !== null && $this->transport instanceof McpRequestOptionsTransport
+                ? $this->transport->requestWithOptions($method, $params, $options)
+                : $this->transport->request($method, $params);
             $durationMs = (hrtime(true) - $startedAt) / 1_000_000;
             $this->dispatchEvent(
                 "mcp.request.completed",
@@ -978,6 +1017,26 @@ final class TransportMcpClient implements McpClient
     }
 
     /**
+     * @param array<string, mixed>|null $meta
+     * @return array<string, mixed>|null
+     */
+    private function effectiveToolMeta(?array $meta): ?array
+    {
+        $meta ??= $this->config->meta;
+        $context = CurrentContext::current();
+        if ($context === null) {
+            return $meta;
+        }
+        $meta ??= [];
+        foreach (array_keys($meta) as $key) {
+            if (in_array(strtolower($key), ['traceparent', 'baggage'], true)) {
+                unset($meta[$key]);
+            }
+        }
+        return array_replace($meta, (new TraceContextPropagator())->inject($context));
+    }
+
+    /**
      * @param array<string, mixed> $arguments
      * @param array<string, mixed>|null $meta
      * @return array<string, mixed>
@@ -1001,6 +1060,7 @@ final class TransportMcpClient implements McpClient
 
     private function cacheToolTaskSupport(McpTool $tool): void
     {
+        $this->toolDefinitions[$tool->name] = $tool;
         $taskSupport = $tool->execution["taskSupport"] ?? null;
         if (is_string($taskSupport) && $taskSupport !== "") {
             $this->toolTaskSupport[$tool->name] = $taskSupport;
@@ -1011,6 +1071,8 @@ final class TransportMcpClient implements McpClient
     {
         if (
             $this->config->taskExecution === null ||
+            !$this->legacySession ||
+            $this->initializeResult?->protocolVersion !== '2025-11-25' ||
             !$this->hasServerTaskSupport()
         ) {
             return false;
@@ -1026,10 +1088,6 @@ final class TransportMcpClient implements McpClient
     private function hasServerTaskSupport(): bool
     {
         $capabilities = $this->serverCapabilities();
-
-        if ($this->advertisesTasksExtension($capabilities)) {
-            return true;
-        }
 
         $tasks =
             $capabilities["tasks"] ??
@@ -1075,7 +1133,8 @@ final class TransportMcpClient implements McpClient
             return false;
         }
 
-        return array_key_exists(self::TASKS_EXTENSION, $extensions);
+        return isset($extensions[self::TASKS_EXTENSION]) &&
+            (is_array($extensions[self::TASKS_EXTENSION]) || $extensions[self::TASKS_EXTENSION] instanceof \stdClass);
     }
 
     /** @param array<string, mixed> $response */

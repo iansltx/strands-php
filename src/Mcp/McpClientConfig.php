@@ -41,6 +41,7 @@ final readonly class McpClientConfig
         public int $inputRequiredMaxRounds = self::DEFAULT_INPUT_REQUIRED_MAX_ROUNDS,
         public ?array $meta = null,
         public int $listMaxPages = 64,
+        public ?McpTaskInputHandler $taskInputHandler = null,
     ) {
         if ($serverName === "") {
             throw new \InvalidArgumentException(

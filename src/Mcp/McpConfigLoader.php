@@ -365,6 +365,7 @@ final class McpConfigLoader
             inputRequiredMaxRounds: self::optionalInt($server, 'inputRequiredMaxRounds', $base->inputRequiredMaxRounds),
             meta: array_key_exists('meta', $server) ? self::optionalArray($server, 'meta', []) : $base->meta,
             listMaxPages: self::optionalInt($server, 'listMaxPages', $base->listMaxPages),
+            taskInputHandler: $base->taskInputHandler,
             taskExecution: self::taskExecutionConfig(
                 $server,
                 $base->taskExecution,
@@ -418,6 +419,7 @@ final class McpConfigLoader
                 $base->getMethod,
             resultMethod: self::optionalString($value, "resultMethod") ??
                 $base->resultMethod,
+            requestTimeoutMilliseconds: self::optionalInt($value, 'requestTimeoutMilliseconds', $base->requestTimeoutMilliseconds),
         );
     }
 
