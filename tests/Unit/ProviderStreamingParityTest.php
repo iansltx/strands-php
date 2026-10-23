@@ -109,7 +109,7 @@ final class ProviderStreamingParityTest extends TestCase
             ])),
         ], $history);
         $state = new StateStore();
-        $model = new OpenAIResponsesModel(apiKey: "openai-key", client: $client);
+        $model = new OpenAIResponsesModel(apiKey: "openai-key", client: $client, additionalConfig: ["stateful" => true]);
 
         $stream = $model->streamAggregated(
             [Message::user("hi")],

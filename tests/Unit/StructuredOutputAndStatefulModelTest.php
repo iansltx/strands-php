@@ -94,7 +94,7 @@ final class StructuredOutputAndStatefulModelTest extends TestCase
         ], $history);
 
         $agent = new Agent(new AgentConfig(
-            model: new OpenAIResponsesModel(apiKey: 'test-key', client: $client),
+            model: new OpenAIResponsesModel(apiKey: 'test-key', client: $client, additionalConfig: ['stateful' => true]),
         ));
 
         $first = $agent->invoke('hello');

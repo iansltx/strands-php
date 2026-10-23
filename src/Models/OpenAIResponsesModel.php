@@ -87,7 +87,15 @@ final class OpenAIResponsesModel extends Model
 
     public function isStateful(): bool
     {
-        return true;
+        return $this->configBool("stateful");
+    }
+
+    /** @param array<string, mixed> $config */
+    public function updateConfig(array $config): void
+    {
+        // The Agent chooses history retention and context management when it is constructed.
+        unset($config["stateful"]);
+        parent::updateConfig($config);
     }
 
     public function supportsStructuredOutput(): bool
@@ -159,11 +167,6 @@ final class OpenAIResponsesModel extends Model
             ];
         }
 
-        $previousResponseId = $options?->modelState?->get("response_id");
-        if (is_string($previousResponseId) && $previousResponseId !== "") {
-            $body["previous_response_id"] = $previousResponseId;
-        }
-
         if ($this->streamingEnabled()) {
             $body["stream"] = true;
         }
@@ -173,7 +176,14 @@ final class OpenAIResponsesModel extends Model
             $body["service_tier"] = $serviceTier;
         }
 
-        return $this->applyOpenAICacheConfig($this->mergeProviderRequestFields($body), $options);
+        $body = $this->mergeProviderRequestFields($body);
+        $body["store"] = $this->isStateful();
+        $previousResponseId = $options?->modelState?->get("response_id");
+        if ($this->isStateful() && is_string($previousResponseId) && $previousResponseId !== "") {
+            $body["previous_response_id"] = $previousResponseId;
+        }
+
+        return $this->applyOpenAICacheConfig($body, $options);
     }
 
     private function formatToolChoice(?StreamOptions $options): mixed
@@ -356,8 +366,8 @@ final class OpenAIResponsesModel extends Model
         if (($data["status"] ?? null) === "failed") {
             throw new \Strands\Exceptions\ModelException("OpenAI Responses request failed.");
         }
-        if ($options?->modelState !== null && isset($data["id"])) {
-            $options->modelState->set("response_id", (string) $data["id"]);
+        if ($this->isStateful() && $options?->modelState !== null && is_string($data["id"] ?? null) && $data["id"] !== "") {
+            $options->modelState->set("response_id", $data["id"]);
         }
 
         yield new ModelMessageStartEvent(Role::Assistant);
@@ -447,11 +457,14 @@ final class OpenAIResponsesModel extends Model
             $response = is_array($payload["response"] ?? null)
                 ? $payload["response"]
                 : [];
-            if ($options?->modelState !== null && isset($response["id"])) {
-                $options->modelState->set(
-                    "response_id",
-                    (string) $response["id"],
-                );
+            if (
+                $this->isStateful() &&
+                $eventName === "response.created" &&
+                $options?->modelState !== null &&
+                is_string($response["id"] ?? null) &&
+                $response["id"] !== ""
+            ) {
+                $options->modelState->set("response_id", $response["id"]);
             }
 
             if ($eventName === "response.failed" || $eventName === "error") {
@@ -584,12 +597,6 @@ final class OpenAIResponsesModel extends Model
 
             if ($eventName === "response.completed") {
                 $completedResponse = $response;
-                if ($options?->modelState !== null && isset($response["id"])) {
-                    $options->modelState->set(
-                        "response_id",
-                        (string) $response["id"],
-                    );
-                }
                 if (is_array($response["usage"] ?? null)) {
                     $usage = Usage::fromProviderPayload($response["usage"]);
                 }
