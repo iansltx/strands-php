@@ -6,14 +6,21 @@ namespace Strands\Mcp;
 
 final readonly class McpTaskInputResponse
 {
+    /** @var array<string, mixed> */
+    public array $value;
+
     /** @param array<string, mixed> $value */
-    public function __construct(public array $value)
+    public function __construct(array $value)
     {
+        if (array_key_exists('action', $value) && ($value['content'] ?? null) === []) {
+            unset($value['content']);
+        }
+        $this->value = $value;
         if (array_key_exists('action', $value)) {
             if (!in_array($value['action'], ['accept', 'decline', 'cancel'], true)) {
                 throw new \UnexpectedValueException('Invalid MCP task elicitation action.');
             }
-            if (isset($value['content']) && !is_array($value['content'])) {
+            if (array_key_exists('content', $value) && !is_array($value['content'])) {
                 throw new \UnexpectedValueException('Invalid MCP task elicitation content.');
             }
             return;

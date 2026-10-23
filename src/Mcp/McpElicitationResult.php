@@ -32,16 +32,17 @@ final readonly class McpElicitationResult implements \JsonSerializable
         return new self('cancel');
     }
 
-    /** @return array{action: string, content: array<string, mixed>} */
+    /** @return array{action: string, content?: array<string, mixed>} */
     public function toArray(): array
     {
-        return [
-            'action' => $this->action,
-            'content' => $this->content,
-        ];
+        $result = ['action' => $this->action];
+        if ($this->content !== []) {
+            $result['content'] = $this->content;
+        }
+        return $result;
     }
 
-    /** @return array{action: string, content: array<string, mixed>} */
+    /** @return array{action: string, content?: array<string, mixed>} */
     public function jsonSerialize(): array
     {
         return $this->toArray();

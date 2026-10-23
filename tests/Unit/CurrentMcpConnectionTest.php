@@ -107,14 +107,8 @@ final class CurrentMcpConnectionTest extends TestCase
         self::assertNotFalse($log);
         $script = <<<'PHP'
         declare(strict_types=1);
-        while (($header = fgets(STDIN)) !== false) {
-            $length = (int) trim(substr($header, strlen('Content-Length:')));
-            fgets(STDIN);
-            $body = '';
-            while (strlen($body) < $length) {
-                $body .= fread(STDIN, $length - strlen($body));
-            }
-            $request = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+        while (($line = fgets(STDIN)) !== false) {
+            $request = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
             file_put_contents($argv[1], $request['method'] . ':' . getmypid() . "\n", FILE_APPEND);
             if ($request['method'] === 'server/discover') {
                 exit(0);
@@ -126,7 +120,7 @@ final class CurrentMcpConnectionTest extends TestCase
                 ? ['protocolVersion' => '2025-11-25', 'instructions' => 'Restarted legacy']
                 : ['tools' => [['name' => 'lookup']]];
             $response = json_encode(['jsonrpc' => '2.0', 'id' => $request['id'], 'result' => $result], JSON_THROW_ON_ERROR);
-            fwrite(STDOUT, 'Content-Length: ' . strlen($response) . "\r\n\r\n" . $response);
+            fwrite(STDOUT, $response . "\n");
             fflush(STDOUT);
         }
         PHP;

@@ -21,15 +21,16 @@ trait McpV2TaskMethods
             throw new \InvalidArgumentException('MCP tool name must not be empty.');
         }
         $this->assertTaskActive($options);
-        $taskConfig = $this->requireV2Tasks();
-        $meta = $this->effectiveToolMeta($meta);
+        $taskConfig = $this->taskConfiguration();
         $deadline = $this->taskRuntime->now() + ($options->timeoutMilliseconds ?? $taskConfig->requestTimeoutMilliseconds) / 1_000;
+        $this->requireV2Tasks($deadline, $options?->cancellation);
+        $meta = $this->effectiveToolMeta($meta);
         $responses = null;
         $state = null;
         for ($round = 0;; $round++) {
             $params = $this->toolCallParams($name, $arguments, $meta);
             if ($responses !== null) {
-                $params['inputResponses'] = $responses;
+                $params['inputResponses'] = (object) $responses;
             }
             if ($state !== null) {
                 $params['requestState'] = $state;
@@ -131,16 +132,21 @@ trait McpV2TaskMethods
             $this->advertisesTasksExtension($this->serverCapabilities());
     }
 
-    private function requireV2Tasks(): McpTaskExecutionConfig
+    private function taskConfiguration(): McpTaskExecutionConfig
     {
-        if ($this->config->taskExecution === null) {
-            throw new \RuntimeException('SEP-2663 task operations require taskExecution configuration.');
-        }
-        $this->initialize();
+        return $this->config->taskExecution ?? throw new \RuntimeException('SEP-2663 task operations require taskExecution configuration.');
+    }
+
+    private function requireV2Tasks(float $deadline, ?McpCancellationToken $cancellation): McpTaskExecutionConfig
+    {
+        $config = $this->taskConfiguration();
+        $this->initializeSession($deadline, $cancellation);
+        $this->assertTaskActive(new McpTaskRequestOptions(cancellation: $cancellation));
+        $this->taskRemaining($deadline);
         if (!$this->supportsV2Tasks()) {
             throw new \RuntimeException('SEP-2663 task operations require negotiated MCP protocol 2026-07-28 and the ' . self::TASKS_EXTENSION . ' extension.');
         }
-        return $this->config->taskExecution;
+        return $config;
     }
 
     /** @return array<string, mixed> */
@@ -164,16 +170,25 @@ trait McpV2TaskMethods
     private function v2TaskRequest(string $method, array $params, ?McpTaskRequestOptions $options): array
     {
         $this->assertTaskActive($options);
-        $taskConfig = $this->requireV2Tasks();
+        $taskConfig = $this->taskConfiguration();
         $timeout = $options->timeoutMilliseconds ?? $taskConfig->requestTimeoutMilliseconds;
+        $deadline = $this->taskRuntime->now() + $timeout / 1_000;
+        $this->requireV2Tasks($deadline, $options?->cancellation);
         $headers = ['Mcp-Method' => $method];
         $name = $params[$method === 'tools/call' ? 'name' : 'taskId'];
         $headers['Mcp-Name'] = McpTaskHeaders::encode($name);
         if ($method === 'tools/call') {
             $headers = array_replace($headers, McpTaskHeaders::parameters($this->toolDefinitions[$name]->inputSchema ?? null, $params['arguments']));
         }
-        $deadline = $this->taskRuntime->now() + $timeout / 1_000;
-        $result = $this->request($method, $params, new McpRequestOptions($timeout, $headers));
+        $timeout = $this->taskRemaining($deadline);
+        try {
+            $result = $this->request($method, $params, new McpRequestOptions($timeout, $headers));
+        } catch (\Throwable $exception) {
+            if ($this->taskRuntime->now() >= $deadline) {
+                throw new McpTaskTimeoutException('MCP task request deadline exceeded.', previous: $exception);
+            }
+            throw $exception;
+        }
         if ($method !== 'tools/call') {
             $this->assertTaskActive($options);
             $this->taskRemaining($deadline);

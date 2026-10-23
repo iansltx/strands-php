@@ -14,10 +14,10 @@ final readonly class McpTaskRunner
     /** @param array<string, mixed> $arguments
      * @param array<string, mixed>|null $meta
      */
-    public function call(string $name, array $arguments, ?array $meta, ?McpCancellationToken $cancellation): McpToolResult
+    public function call(string $name, array $arguments, ?array $meta, ?McpCancellationToken $cancellation, ?float $deadline = null): McpToolResult
     {
         $config = $this->client->config->taskExecution ?? throw new \LogicException('Tasks are not enabled.');
-        $deadline = $this->runtime->now() + $config->pollTimeoutSeconds;
+        $deadline ??= $this->runtime->now() + $config->pollTimeoutSeconds;
         $task = null;
         $settled = false;
         try {
@@ -88,7 +88,7 @@ final readonly class McpTaskRunner
             }
         } catch (McpTaskCancelledException) {
             return McpToolResult::text(TransportMcpClient::CANCELLED_MESSAGE, true);
-        } catch (McpTaskTimeoutException $exception) {
+        } catch (\Throwable $exception) {
             if ($this->runtime->now() < $deadline) {
                 throw $exception;
             }

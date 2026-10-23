@@ -6,7 +6,7 @@ namespace Strands\Mcp;
 
 use Strands\Support\Json;
 
-final class StdioMcpTransport implements McpTransport, McpNotificationTransport, McpClosableTransport, McpRequestOptionsTransport
+final class StdioMcpTransport implements McpTransport, McpNotificationTransport, McpClosableTransport, McpRequestOptionsTransport, McpServerNotificationTransport
 {
     /** @var list<string> */
     private readonly array $arguments;
@@ -21,9 +21,13 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
 
     private int $nextId = 1;
 
-    private ?int $requestTimeoutMilliseconds = null;
 
     private ?float $requestDeadline = null;
+
+    private string $readBuffer = '';
+
+    /** @var list<array{method: string, params: array<string, mixed>}> */
+    private array $notifications = [];
 
     /**
      * @param list<string> $arguments
@@ -81,6 +85,10 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
 
         while (true) {
             $message = $this->readJson();
+            if (isset($message['method']) && is_string($message['method'])) {
+                $this->handleServerMessage($message);
+                continue;
+            }
             if (($message['id'] ?? null) !== $id) {
                 continue;
             }
@@ -106,14 +114,11 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
      */
     public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
     {
-        $previous = $this->requestTimeoutMilliseconds;
         $previousDeadline = $this->requestDeadline;
-        $this->requestTimeoutMilliseconds = $options->timeoutMilliseconds;
         $this->requestDeadline = microtime(true) + $options->timeoutMilliseconds / 1_000;
         try {
             return $this->request($method, $params);
         } finally {
-            $this->requestTimeoutMilliseconds = $previous;
             $this->requestDeadline = $previousDeadline;
         }
     }
@@ -133,8 +138,18 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
         ]);
     }
 
+    /** @return list<array{method: string, params: array<string, mixed>}> */
+    public function drainNotifications(): array
+    {
+        $notifications = $this->notifications;
+        $this->notifications = [];
+        return $notifications;
+    }
+
     public function close(): void
     {
+        $this->readBuffer = '';
+        $this->notifications = [];
         foreach ($this->pipes as $pipe) {
             if (is_resource($pipe)) {
                 fclose($pipe);
@@ -200,13 +215,21 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             throw new \RuntimeException('MCP stdio stdin is not available.');
         }
 
-        $json = Json::encode($payload);
-        $frame = 'Content-Length: ' . strlen($json) . "\r\n\r\n" . $json;
-        $written = fwrite($this->pipes[0], $frame);
-        if ($written === false || $written < strlen($frame)) {
-            throw new McpConnectionException('Failed to write MCP stdio frame.');
+        $frame = Json::encode($payload) . "\n";
+        $offset = 0;
+        $deadline = $this->requestDeadline ?? microtime(true) + $this->timeoutSeconds;
+        while ($offset < strlen($frame)) {
+            $this->assertBeforeDeadline($deadline);
+            $written = fwrite($this->pipes[0], substr($frame, $offset));
+            if ($written === false) {
+                throw new McpConnectionException('Failed to write MCP stdio message.');
+            }
+            if ($written === 0) {
+                usleep(1_000);
+                continue;
+            }
+            $offset += $written;
         }
-
         fflush($this->pipes[0]);
     }
 
@@ -217,78 +240,53 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             throw new \RuntimeException('MCP stdio stdout is not available.');
         }
 
-        $deadline = $this->requestDeadline ?? microtime(true) + ($this->requestTimeoutMilliseconds === null
-                    ? $this->timeoutSeconds : $this->requestTimeoutMilliseconds / 1_000);
-        $contentLength = null;
-        while (true) {
-            $line = $this->readLine($this->pipes[1], $deadline);
-            if ($line === '') {
-                break;
-            }
-
-            $parts = explode(':', $line, 2);
-            if (count($parts) === 2 && strtolower(trim($parts[0])) === 'content-length') {
-                $contentLength = (int) trim($parts[1]);
-            }
-        }
-
-        if ($contentLength === null || $contentLength < 0) {
-            throw new \RuntimeException('MCP stdio response did not include a valid Content-Length header.');
-        }
-
-        return Json::decodeObject($this->readBytes($this->pipes[1], $contentLength, $deadline));
-    }
-
-    /** @param resource $stream */
-    private function readLine($stream, float $deadline): string
-    {
-        $line = '';
+        $deadline = $this->requestDeadline ?? microtime(true) + $this->timeoutSeconds;
         while (true) {
             $this->assertBeforeDeadline($deadline);
-            $char = fgetc($stream);
-            if ($char === false) {
-                // A closed pipe means the server dropped the connection: surface
-                // it now rather than spinning until the request timeout expires.
-                if (feof($stream)) {
-                    throw new McpConnectionException(
-                        'Connection to the MCP server was closed.',
-                    );
+            $newline = strpos($this->readBuffer, "\n");
+            if ($newline !== false) {
+                $line = substr($this->readBuffer, 0, $newline);
+                $this->readBuffer = substr($this->readBuffer, $newline + 1);
+                if (trim($line) === '') {
+                    continue;
                 }
-
-                usleep(1_000);
-                continue;
+                return Json::decodeObject($line);
             }
-
-            if ($char === "\n") {
-                return rtrim($line, "\r");
-            }
-
-            $line .= $char;
-        }
-    }
-
-    /** @param resource $stream */
-    private function readBytes($stream, int $length, float $deadline): string
-    {
-        $body = '';
-        while (strlen($body) < $length) {
-            $this->assertBeforeDeadline($deadline);
-            $chunk = fread($stream, max(1, $length - strlen($body)));
+            $chunk = fread($this->pipes[1], 8192);
             if ($chunk === false || $chunk === '') {
-                if (feof($stream)) {
-                    throw new McpConnectionException(
-                        'Connection to the MCP server was closed.',
-                    );
+                if (feof($this->pipes[1])) {
+                    throw new McpConnectionException('Connection to the MCP server was closed.');
                 }
-
                 usleep(1_000);
                 continue;
             }
-
-            $body .= $chunk;
+            $this->readBuffer .= $chunk;
         }
+    }
 
-        return $body;
+    /** @param array<string, mixed> $message */
+    private function handleServerMessage(array $message): void
+    {
+        $method = $message['method'];
+        $params = $message['params'] ?? [];
+        if (!is_string($method) || !is_array($params)) {
+            throw new \UnexpectedValueException('Invalid MCP stdio server message.');
+        }
+        if (!array_key_exists('id', $message)) {
+            /** @var array<string, mixed> $params */
+            $this->notifications[] = ['method' => $method, 'params' => $params];
+            return;
+        }
+        // Server requests have their own ID namespace, including IDs equal to
+        // our in-flight request. Never mistake them for its response or leave
+        // an unsupported request unanswered while the server waits on us.
+        $reply = ['jsonrpc' => '2.0', 'id' => $message['id']];
+        if ($method === 'ping') {
+            $reply['result'] = (object) [];
+        } else {
+            $reply['error'] = ['code' => -32601, 'message' => 'Method not found: ' . $method];
+        }
+        $this->writeJson($reply);
     }
 
     private function assertBeforeDeadline(float $deadline): void

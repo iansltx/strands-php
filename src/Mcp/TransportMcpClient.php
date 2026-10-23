@@ -70,12 +70,17 @@ final class TransportMcpClient implements McpTaskClient
 
     public function initialize(): McpInitializeResult
     {
+        return $this->initializeSession();
+    }
+
+    private function initializeSession(?float $deadline = null, ?McpCancellationToken $cancellation = null): McpInitializeResult
+    {
         if ($this->initializeResult instanceof McpInitializeResult) {
             return $this->initializeResult;
         }
 
         $this->closed = false;
-        $result = $this->negotiateSession();
+        $result = $this->negotiateSession($deadline, $cancellation);
         $this->initializeResult = $result;
 
         if ($this->legacySession && $this->transport instanceof McpNotificationTransport) {
@@ -94,12 +99,12 @@ final class TransportMcpClient implements McpTaskClient
      * Probe `server/discover` (SEP-2575), falling back to the legacy
      * `initialize` handshake for pre-2026 servers.
      */
-    private function negotiateSession(): McpInitializeResult
+    private function negotiateSession(?float $deadline, ?McpCancellationToken $cancellation): McpInitializeResult
     {
         $this->legacySession = false;
         if ($this->config->useServerDiscovery) {
             try {
-                $discovered = $this->request("server/discover");
+                $discovered = $this->initializationRequest('server/discover', [], $deadline, $cancellation);
                 $versions = $discovered['supportedVersions'] ?? ($discovered['protocolVersions'] ?? []);
                 if (is_array($versions) && in_array('2026-07-28', $versions, true)) {
                     $discovered['protocolVersion'] = '2026-07-28';
@@ -125,8 +130,33 @@ final class TransportMcpClient implements McpTaskClient
         $this->legacySession = true;
 
         return McpInitializeResult::fromArray(
-            $this->request("initialize", $this->config->initializeParams()),
+            $this->initializationRequest('initialize', $this->config->initializeParams(), $deadline, $cancellation),
         );
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    private function initializationRequest(string $method, array $params, ?float $deadline, ?McpCancellationToken $cancellation): array
+    {
+        if ($deadline === null) {
+            return $this->request($method, $params);
+        }
+        $options = new McpTaskRequestOptions(cancellation: $cancellation);
+        $this->assertTaskActive($options);
+        $timeout = min($this->taskRemaining($deadline), $this->config->taskExecution->requestTimeoutMilliseconds ?? PHP_INT_MAX);
+        try {
+            $result = $this->request($method, $params, new McpRequestOptions($timeout));
+        } catch (\Throwable $exception) {
+            if ($this->taskRuntime->now() >= $deadline) {
+                throw new McpTaskTimeoutException('MCP task negotiation deadline exceeded.', previous: $exception);
+            }
+            throw $exception;
+        }
+        $this->assertTaskActive($options);
+        $this->taskRemaining($deadline);
+        return $result;
     }
 
     public function close(): void
@@ -294,14 +324,27 @@ final class TransportMcpClient implements McpTaskClient
             return $this->cancelledResult();
         }
 
-        if ($this->config->taskExecution !== null) {
-            $this->initialize();
+        $taskConfig = $this->config->taskExecution;
+        if ($taskConfig !== null) {
+            $deadline = $this->taskRuntime->now() + $taskConfig->pollTimeoutSeconds;
+            try {
+                $this->initializeSession($deadline, $cancellation);
+                $this->assertTaskActive(new McpTaskRequestOptions(cancellation: $cancellation));
+                $this->taskRemaining($deadline);
+            } catch (McpTaskCancelledException) {
+                return $this->cancelledResult();
+            } catch (\Throwable $exception) {
+                if ($this->taskRuntime->now() < $deadline) {
+                    throw $exception;
+                }
+                return McpToolResult::text(sprintf('Task <pending> timed out after %d seconds', $taskConfig->pollTimeoutSeconds), true);
+            }
             if ($this->supportsV2Tasks()) {
                 if (!$this->taskProgressWarned && ($progress ?? $this->config->progressHandler) !== null) {
                     $this->taskProgressWarned = true;
                     error_log('MCP progress callbacks are not delivered for task-routed tool calls.');
                 }
-                return (new McpTaskRunner($this, $this->taskRuntime))->call($name, $arguments, $meta, $cancellation);
+                return (new McpTaskRunner($this, $this->taskRuntime))->call($name, $arguments, $meta, $cancellation, $deadline);
             }
         }
 

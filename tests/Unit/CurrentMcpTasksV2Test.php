@@ -166,7 +166,7 @@ final class CurrentMcpTasksV2Test extends TestCase
         self::assertInstanceOf(McpCreateTaskResult::class, $client->submitTool('slow', ['value' => 1]));
         self::assertSame(1, $handler->calls);
         self::assertSame('opaque', $transport->requests[2]['params']['requestState']);
-        self::assertSame(['approval' => ['action' => 'accept']], $transport->requests[2]['params']['inputResponses']);
+        self::assertSame(['approval' => ['action' => 'accept']], (array) $transport->requests[2]['params']['inputResponses']);
         self::assertSame(['value' => 1], $transport->requests[2]['params']['arguments']);
     }
 

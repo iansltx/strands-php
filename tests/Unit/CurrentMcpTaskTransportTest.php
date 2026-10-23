@@ -16,6 +16,10 @@ use Strands\Mcp\McpCancellationToken;
 use Strands\Mcp\McpClientConfig;
 use Strands\Mcp\McpConfigLoader;
 use Strands\Mcp\McpConnectionException;
+use Strands\Mcp\McpElicitationHandler;
+use Strands\Mcp\McpElicitationRequest;
+use Strands\Mcp\McpElicitationResult;
+use Strands\Mcp\McpTaskTimeoutException;
 use Strands\Mcp\McpProtocolException;
 use Strands\Mcp\McpRequestOptions;
 use Strands\Mcp\McpRequestOptionsTransport;
@@ -152,6 +156,9 @@ final class CurrentMcpTaskTransportTest extends TestCase
             public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
             {
                 $this->requests[] = [$method, $options];
+                if ($method === 'server/discover') {
+                    return $this->discovery;
+                }
                 if ($method === 'tasks/cancel') {
                     throw new \RuntimeException('cleanup also failed');
                 }
@@ -161,9 +168,10 @@ final class CurrentMcpTaskTransportTest extends TestCase
         };
         $client = new TransportMcpClient($transport, new McpClientConfig(taskExecution: new McpTaskExecutionConfig(requestTimeoutMilliseconds: 5_000)));
         self::assertTrue($client->callTool('slow', [], cancellation: $token)->isError);
-        self::assertSame(['tools/call', 'tasks/cancel'], array_column($transport->requests, 0));
+        self::assertSame(['server/discover', 'tools/call', 'tasks/cancel'], array_column($transport->requests, 0));
         self::assertLessThanOrEqual(5_000, $transport->requests[0][1]->timeoutMilliseconds);
-        self::assertSame(1_000, $transport->requests[1][1]->timeoutMilliseconds);
+        self::assertLessThanOrEqual(5_000, $transport->requests[1][1]->timeoutMilliseconds);
+        self::assertSame(1_000, $transport->requests[2][1]->timeoutMilliseconds);
     }
 
     public function testOverallBudgetClampsRequestsAndCleansUpAnOverdueCreateHandle(): void
@@ -201,6 +209,9 @@ final class CurrentMcpTaskTransportTest extends TestCase
             public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
             {
                 $this->state->requests[] = [$method, $options];
+                if ($method === 'server/discover') {
+                    return $this->discovery;
+                }
                 if ($method === 'tasks/cancel') {
                     return ['resultType' => 'complete'];
                 }
@@ -216,8 +227,8 @@ final class CurrentMcpTaskTransportTest extends TestCase
         $result = $client->callTool('slow', []);
         self::assertTrue($result->isError);
         self::assertStringContainsString('timed out', $result->content[0]->toArray()['text']);
-        self::assertSame(['tools/call', 'tasks/cancel'], array_column($state->requests, 0));
-        self::assertSame([1_000, 1_000], array_map(static fn (array $entry): int => $entry[1]->timeoutMilliseconds, $state->requests));
+        self::assertSame(['server/discover', 'tools/call', 'tasks/cancel'], array_column($state->requests, 0));
+        self::assertSame([1_000, 1_000, 1_000], array_map(static fn (array $entry): int => $entry[1]->timeoutMilliseconds, $state->requests));
     }
 
     public function testLegacyCapabilitiesCannotRouteFinalizedLifecycle(): void
@@ -246,6 +257,327 @@ final class CurrentMcpTaskTransportTest extends TestCase
             self::assertStringContainsString('Timed out', $exception->getMessage());
         } finally {
             $transport->close();
+        }
+    }
+
+    /** @return iterable<string, array{list<string>, string}> */
+    public static function numericInputKeys(): iterable
+    {
+        yield 'zero' => [['0'], 'accept'];
+        yield 'consecutive' => [['0', '1'], 'decline'];
+        yield 'cancel' => [['0'], 'cancel'];
+    }
+
+    /** @param list<string> $keys */
+    #[DataProvider('numericInputKeys')]
+    public function testNumericInputMapsAndEmptyElicitationContentInActualHttpJson(array $keys, string $action): void
+    {
+        $handler = new class ($action) implements McpElicitationHandler {
+            public function __construct(private string $action)
+            {
+            }
+
+            public function handle(McpElicitationRequest $request): McpElicitationResult
+            {
+                return match ($this->action) {
+                    'accept' => McpElicitationResult::accept(),
+                    'decline' => McpElicitationResult::decline(),
+                    default => McpElicitationResult::cancel(),
+                };
+            }
+        };
+        $inputs = [];
+        $responses = [];
+        foreach ($keys as $key) {
+            $inputs[$key] = ['method' => 'elicitation/create', 'params' => [
+                'mode' => 'form', 'message' => 'Approve?', 'requestedSchema' => ['type' => 'object'],
+            ]];
+            $responses[$key] = new McpTaskInputResponse(['action' => $action, 'content' => []]);
+        }
+        $wireResponses = [
+            self::discovery(), ['inputRequests' => (object) $inputs, 'requestState' => 'opaque'],
+            ['resultType' => 'complete', 'content' => []], ['resultType' => 'complete'],
+        ];
+        $history = [];
+        $mock = [];
+        foreach ($wireResponses as $index => $response) {
+            $mock[] = new Response(200, [], Json::encode(['jsonrpc' => '2.0', 'id' => $index + 1, 'result' => $response]));
+        }
+        $stack = HandlerStack::create(new MockHandler($mock));
+        $stack->push(Middleware::history($history));
+        $client = new TransportMcpClient(new HttpMcpTransport('https://mcp.example.test', new Client(['handler' => $stack])), new McpClientConfig(
+            taskExecution: new McpTaskExecutionConfig(),
+            elicitationHandler: $handler,
+        ));
+        $client->submitTool('input');
+        $client->updateTask('task-id', $responses);
+        self::assertIsArray($history);
+        foreach ([2, 3] as $index) {
+            // Decode without associative arrays: [] and {} must remain distinct.
+            $body = json_decode((string) $history[$index]['request']->getBody(), flags: JSON_THROW_ON_ERROR);
+            self::assertInstanceOf(\stdClass::class, $body->params->inputResponses);
+            foreach ($keys as $key) {
+                $answer = $body->params->inputResponses->{$key};
+                self::assertSame($action, $answer->action);
+                self::assertFalse(property_exists($answer, 'content'));
+            }
+        }
+        foreach ([McpElicitationResult::accept(), McpElicitationResult::decline(), McpElicitationResult::cancel()] as $result) {
+            $json = json_decode(Json::encode($result), flags: JSON_THROW_ON_ERROR);
+            self::assertFalse(property_exists($json, 'content'));
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function firstUseOperations(): iterable
+    {
+        foreach (['submit', 'get', 'update', 'cancel', 'automatic'] as $operation) {
+            yield $operation => [$operation];
+        }
+    }
+
+    #[DataProvider('firstUseOperations')]
+    public function testFirstUseNegotiationConsumesTheTaskBudgetAndPreventsLaterDispatch(string $operation): void
+    {
+        $state = (object) ['time' => 0.0, 'requests' => []];
+        $runtime = new class ($state) implements McpTaskRuntime {
+            public function __construct(private \stdClass $state)
+            {
+            }
+
+            public function now(): float
+            {
+                return $this->state->time;
+            }
+
+            public function sleep(int $milliseconds): void
+            {
+                $this->state->time += $milliseconds / 1_000;
+            }
+        };
+        $transport = new class ($state, self::discovery()) implements McpRequestOptionsTransport {
+            /** @param array<string, mixed> $discovery */
+            public function __construct(private \stdClass $state, private array $discovery)
+            {
+            }
+
+            public function request(string $method, array $params = []): array
+            {
+                throw new \LogicException('Negotiation must use bounded request options.');
+            }
+
+            public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
+            {
+                $this->state->requests[] = [$method, $options->timeoutMilliseconds];
+                $this->state->time += 2.0;
+                return $this->discovery;
+            }
+        };
+        $client = new TransportMcpClient($transport, new McpClientConfig(taskExecution: new McpTaskExecutionConfig(pollTimeoutSeconds: 1)), $runtime);
+        $options = new McpTaskRequestOptions(1);
+        if ($operation === 'automatic') {
+            $result = $client->callTool('slow', []);
+            self::assertTrue($result->isError);
+            self::assertSame([['server/discover', 1_000]], $state->requests);
+            return;
+        }
+        try {
+            match ($operation) {
+                'submit' => $client->submitTool('slow', options: $options),
+                'get' => $client->getTask('task-id', $options),
+                'update' => $client->updateTask('task-id', [], $options),
+                default => $client->cancelTask('task-id', $options),
+            };
+            self::fail('Expected negotiation to exhaust the original deadline.');
+        } catch (McpTaskTimeoutException) {
+            self::assertSame([['server/discover', 1]], $state->requests);
+        }
+    }
+
+    public function testAutomaticPollingRetainsTheBudgetRemainingAfterNegotiation(): void
+    {
+        $state = (object) ['time' => 0.0, 'requests' => []];
+        $runtime = new class ($state) implements McpTaskRuntime {
+            public function __construct(private \stdClass $state)
+            {
+            }
+
+            public function now(): float
+            {
+                return $this->state->time;
+            }
+
+            public function sleep(int $milliseconds): void
+            {
+                $this->state->time += $milliseconds / 1_000;
+            }
+        };
+        $transport = new class ($state, self::discovery(), self::task()) implements McpRequestOptionsTransport {
+            /**
+             * @param array<string, mixed> $discovery
+             * @param array<string, mixed> $task
+             */
+            public function __construct(private \stdClass $state, private array $discovery, private array $task)
+            {
+            }
+
+            public function request(string $method, array $params = []): array
+            {
+                throw new \LogicException('Task traffic must carry a request budget.');
+            }
+
+            public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
+            {
+                $this->state->requests[] = [$method, $options->timeoutMilliseconds];
+                if ($method === 'server/discover') {
+                    $this->state->time += 0.75;
+                    return $this->discovery;
+                }
+                if ($method === 'tasks/cancel') {
+                    return ['resultType' => 'complete'];
+                }
+                return array_replace($this->task, ['pollIntervalMs' => 10_000]);
+            }
+        };
+        $client = new TransportMcpClient($transport, new McpClientConfig(taskExecution: new McpTaskExecutionConfig(pollTimeoutSeconds: 1)), $runtime);
+        self::assertTrue($client->callTool('slow', [])->isError);
+        self::assertEqualsWithDelta(1.0, $state->time, 0.001);
+        self::assertSame([
+            ['server/discover', 1_000], ['tools/call', 250], ['tasks/cancel', 1_000],
+        ], $state->requests);
+    }
+
+    public function testNdjsonStdioBuffersChunksAndRoutesNotificationsAndServerRequests(): void
+    {
+        $script = <<<'PHP'
+        declare(strict_types=1);
+        $line = fgets(STDIN);
+        $call = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        if ($call['method'] !== 'tools/call' || strlen($call['params']['large']) !== 100_000) {
+            exit(1);
+        }
+        $messages = [
+            ['jsonrpc' => '2.0', 'method' => 'notifications/progress', 'params' => ['progressToken' => 'token', 'progress' => 1]],
+            ['jsonrpc' => '2.0', 'id' => $call['id'], 'method' => 'ping'],
+            ['jsonrpc' => '2.0', 'id' => 'server-request', 'method' => 'unknown/server-method'],
+        ];
+        foreach ($messages as $message) {
+            fwrite(STDOUT, json_encode($message, JSON_THROW_ON_ERROR) . "\n");
+        }
+        fflush(STDOUT);
+        $ping = json_decode(fgets(STDIN), true, flags: JSON_THROW_ON_ERROR);
+        $unknown = json_decode(fgets(STDIN), true, flags: JSON_THROW_ON_ERROR);
+        if ($ping['id'] !== $call['id'] || !array_key_exists('result', $ping) || $unknown['error']['code'] !== -32601) {
+            exit(2);
+        }
+        $response = json_encode(['jsonrpc' => '2.0', 'id' => $call['id'], 'result' => [
+            'content' => [['type' => 'text', 'text' => str_repeat('x', 100_000) . "\nlast line"]],
+        ]], JSON_THROW_ON_ERROR) . "\n";
+        fwrite(STDOUT, substr($response, 0, 7));
+        fflush(STDOUT);
+        usleep(2_000);
+        fwrite(STDOUT, substr($response, 7));
+        fflush(STDOUT);
+        $cancel = json_decode(fgets(STDIN), true, flags: JSON_THROW_ON_ERROR);
+        if ($cancel['method'] !== 'tasks/cancel') {
+            exit(3);
+        }
+        fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $cancel['id'], 'result' => ['resultType' => 'complete']], JSON_THROW_ON_ERROR) . "\n");
+        fflush(STDOUT);
+        PHP;
+        $transport = new StdioMcpTransport(PHP_BINARY, ['-r', $script], timeoutSeconds: 2);
+        try {
+            $result = $transport->request('tools/call', ['large' => str_repeat('a', 100_000)]);
+            self::assertSame(str_repeat('x', 100_000) . "\nlast line", $result['content'][0]['text']);
+            self::assertSame([[
+                'method' => 'notifications/progress', 'params' => ['progressToken' => 'token', 'progress' => 1],
+            ]], $transport->drainNotifications());
+            self::assertSame([], $transport->drainNotifications());
+            self::assertSame(['resultType' => 'complete'], $transport->request('tasks/cancel', ['taskId' => 'task-1']));
+        } finally {
+            $transport->close();
+        }
+    }
+
+    public function testRealLineServerTaskCancellationAndOverallTimeoutCleanup(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'mcp-line-task-');
+        self::assertNotFalse($log);
+        $script = <<<'PHP'
+        declare(strict_types=1);
+        while (($line = fgets(STDIN)) !== false) {
+            $request = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            file_put_contents($argv[1], $line, FILE_APPEND);
+            $result = match ($request['method']) {
+                'server/discover' => ['supportedVersions' => ['2026-07-28'], 'capabilities' => ['extensions' => ['io.modelcontextprotocol/tasks' => (object) []]]],
+                'tools/call' => [
+                    'resultType' => 'task', 'taskId' => 'line-task', 'status' => 'working',
+                    'createdAt' => '2026-09-01T00:00:00Z', 'lastUpdatedAt' => '2026-09-01T00:00:00Z', 'ttlMs' => null, 'pollIntervalMs' => 0,
+                ],
+                'tasks/cancel' => ['resultType' => 'complete'],
+                default => null,
+            };
+            if ($result === null) {
+                // Stay responsive to tasks/cancel while tasks/get has no reply.
+                continue;
+            }
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $request['id'], 'result' => $result], JSON_THROW_ON_ERROR) . "\n");
+            fflush(STDOUT);
+        }
+        PHP;
+        $client = new TransportMcpClient(
+            new StdioMcpTransport(PHP_BINARY, ['-r', $script, $log], timeoutSeconds: 5),
+            new McpClientConfig(taskExecution: new McpTaskExecutionConfig(pollTimeoutSeconds: 1)),
+        );
+        try {
+            $handle = $client->submitTool('explicit');
+            self::assertInstanceOf(\Strands\Mcp\McpCreateTaskResult::class, $handle);
+            self::assertSame(['resultType' => 'complete'], $client->cancelTask($handle->taskId)->toArray());
+            $result = $client->callTool('stall', []);
+            self::assertTrue($result->isError);
+            self::assertStringContainsString('Task line-task timed out after 1 seconds', $result->content[0]->toArray()['text']);
+            $lines = file($log, FILE_IGNORE_NEW_LINES);
+            self::assertNotFalse($lines);
+            $requests = array_map(static fn (string $line): array => Json::decodeObject($line), $lines);
+            self::assertSame([
+                'server/discover', 'tools/call', 'tasks/cancel', 'tools/call', 'tasks/get', 'tasks/cancel',
+            ], array_column($requests, 'method'));
+        } finally {
+            $client->close();
+            unlink($log);
+        }
+    }
+
+    public function testEarlyLineServerConnectionDropIsNotReportedAsOverallTimeout(): void
+    {
+        $script = <<<'PHP'
+        declare(strict_types=1);
+        while (($line = fgets(STDIN)) !== false) {
+            $request = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            if ($request['method'] === 'tasks/get') {
+                exit(0);
+            }
+            $result = match ($request['method']) {
+                'tools/call' => [
+                    'resultType' => 'task', 'taskId' => 'line-task', 'status' => 'working',
+                    'createdAt' => '2026-09-01T00:00:00Z', 'lastUpdatedAt' => '2026-09-01T00:00:00Z', 'ttlMs' => null, 'pollIntervalMs' => 0,
+                ],
+                'tasks/cancel' => ['resultType' => 'complete'],
+                default => ['supportedVersions' => ['2026-07-28'], 'capabilities' => ['extensions' => ['io.modelcontextprotocol/tasks' => (object) []]]],
+            };
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $request['id'], 'result' => $result], JSON_THROW_ON_ERROR) . "\n");
+            fflush(STDOUT);
+        }
+        PHP;
+        $client = new TransportMcpClient(new StdioMcpTransport(PHP_BINARY, ['-r', $script], timeoutSeconds: 2), new McpClientConfig(
+            taskExecution: new McpTaskExecutionConfig(pollTimeoutSeconds: 5),
+        ));
+        try {
+            $this->expectException(McpConnectionException::class);
+            $this->expectExceptionMessage('Connection to the MCP server was closed.');
+            $client->callTool('drop', []);
+        } finally {
+            $client->close();
         }
     }
 
