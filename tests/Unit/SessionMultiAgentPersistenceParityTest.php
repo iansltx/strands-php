@@ -131,7 +131,7 @@ final class SessionMultiAgentPersistenceParityTest extends TestCase
         );
     }
 
-    public function testGraphStateSerializationRestoresExecutableCompletedState(): void
+    public function testCompletedGraphStateRestartsExecution(): void
     {
         $graph = GraphBuilder::create()
             ->addNode("router", $this->orchestrator("router", "route:writer"))
@@ -141,27 +141,27 @@ final class SessionMultiAgentPersistenceParityTest extends TestCase
         $result = $graph->run("write");
         $state = $graph->serializeState($result);
 
-        $restoredWriter = $this->orchestrator("writer", "should not execute");
+        $restoredWriter = $this->orchestrator("writer", "fresh output");
         $restoredGraph = GraphBuilder::create()
             ->addNode(
                 "router",
-                $this->orchestrator("router", "should not execute"),
+                $this->orchestrator("router", "fresh output"),
             )
             ->addNode("writer", $restoredWriter)
             ->addEdge("router", "writer")
             ->build();
         $restoredGraph->deserializeState($state);
-        $restored = $restoredGraph->run("ignored");
+        $restored = $restoredGraph->run("new task");
 
         self::assertSame(MultiAgentStatus::Completed, $restored->status());
         self::assertSame(["router", "writer"], $restored->path());
-        self::assertSame("draft complete", $restored->text());
-        self::assertSame(0, $restoredWriter->calls());
+        self::assertSame("fresh output", $restored->text());
+        self::assertSame(1, $restoredWriter->calls());
         self::assertSame(["router", "writer"], $state["path"]);
         self::assertArrayHasKey("nodeResults", $state);
     }
 
-    public function testSwarmStateSerializationRestoresExecutableCompletedState(): void
+    public function testCompletedSwarmStateRestartsExecution(): void
     {
         $swarm = new Swarm(
             [
@@ -173,21 +173,21 @@ final class SessionMultiAgentPersistenceParityTest extends TestCase
         $result = $swarm->run("coordinate");
         $state = $swarm->serializeState($result);
 
-        $restoredBeta = $this->orchestrator("beta", "should not execute");
+        $restoredBeta = $this->orchestrator("beta", "fresh output");
         $restoredSwarm = new Swarm(
             [
-                "alpha" => $this->orchestrator("alpha", "should not execute"),
+                "alpha" => $this->orchestrator("alpha", "fresh output"),
                 "beta" => $restoredBeta,
             ],
             entryMemberId: "alpha",
         );
         $restoredSwarm->deserializeState($state);
-        $restored = $restoredSwarm->run("ignored");
+        $restored = $restoredSwarm->run("new task");
 
         self::assertSame(MultiAgentStatus::Completed, $restored->status());
         self::assertSame(["alpha", "beta"], $restored->path());
-        self::assertSame("beta final", $restored->text());
-        self::assertSame(0, $restoredBeta->calls());
+        self::assertSame("fresh output", $restored->text());
+        self::assertSame(1, $restoredBeta->calls());
         self::assertArrayHasKey("memberResults", $state);
         self::assertSame("beta", $state["handoffs"][0]["toMemberId"]);
     }

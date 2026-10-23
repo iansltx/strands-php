@@ -251,11 +251,7 @@ final class UpstreamSwarmParityTest extends TestCase
     }
 
     /**
-     * Repeated serialize/deserialize of a completed run is a fixed point.
-     *
-     * Mirrors upstream `test_swarm_repeated_crash_at_completed_turn_is_a_fixed_point`: the restored
-     * history feeds the step budget and every prompt, so a checkpoint that appended an entry per
-     * crash would eventually stop the swarm from running anything.
+     * Terminal checkpoints start fresh each time; previous history cannot exhaust the step budget.
      */
     public function testRepeatedSerializeDeserializeAtACompletedRunIsAFixedPoint(): void
     {
@@ -266,7 +262,7 @@ final class UpstreamSwarmParityTest extends TestCase
         $snapshot = $swarm->serializeState($result);
         for ($generation = 0; $generation < 3; $generation++) {
             $restored = new Swarm(
-                ['solo' => $this->agent('solo', 'should not execute')],
+                ['solo' => $this->agent('solo', 'fresh solo')],
                 entryMemberId: 'solo',
                 maxSteps: 2,
             );
@@ -275,6 +271,8 @@ final class UpstreamSwarmParityTest extends TestCase
 
             self::assertSame(MultiAgentStatus::Completed, $replayed->status());
             self::assertSame(['solo'], $replayed->path());
+            self::assertSame('fresh solo', $replayed->text());
+            self::assertSame(1, $replayed->executionCount);
 
             $snapshot = $restored->serializeState($replayed);
             self::assertSame(['solo'], $snapshot['path']);
@@ -282,12 +280,10 @@ final class UpstreamSwarmParityTest extends TestCase
     }
 
     /**
-     * A completed run restores without re-executing its members.
-     *
-     * Mirrors upstream `test_swarm_resume_after_completion_starts_clean_run` in the respect the
-     * PHP port actually shares: a terminal payload replays its recorded results.
+     * A completed run restores to a fresh entry invocation, matching upstream
+     * `test_swarm_resume_after_completion_starts_clean_run`.
      */
-    public function testCompletedRunResumesWithoutReExecutingMembers(): void
+    public function testCompletedRunRestartsFromEntryPoint(): void
     {
         $first = $this->agent('first', 'first output');
         $second = $this->agent('second', 'should not execute');
@@ -298,8 +294,8 @@ final class UpstreamSwarmParityTest extends TestCase
         $result = $swarm->run('test');
         $state = $swarm->serializeState($result);
 
-        $restoredFirst = $this->agent('first', 'should not execute');
-        $restoredSecond = $this->agent('second', 'should not execute');
+        $restoredFirst = $this->agent('first', 'fresh first');
+        $restoredSecond = $this->agent('second', 'fresh second');
         $restored = new Swarm(
             ['first' => $restoredFirst, 'second' => $restoredSecond],
             entryMemberId: 'first',
@@ -309,8 +305,9 @@ final class UpstreamSwarmParityTest extends TestCase
 
         self::assertSame(MultiAgentStatus::Completed, $replayed->status());
         self::assertSame($result->path(), $replayed->path());
-        self::assertSame($result->text(), $replayed->text());
-        self::assertSame([], $restoredSecond->messages());
+        self::assertSame('fresh second', $replayed->text());
+        self::assertSame('ignored', $restoredFirst->messages()[0]->text());
+        self::assertCount(2, $restoredSecond->messages());
     }
 
     // ---------------------------------------------------------------------
@@ -854,6 +851,10 @@ final class UpstreamSwarmParityTest extends TestCase
         $result = $swarm->run('go');
 
         $first = $swarm->serializeState($result);
+        // The upstream round-trip guarantee applies to resumable state, not a terminal run.
+        $first['status'] = 'executing';
+        $first['currentMemberId'] = 'second';
+        $first['readyMemberIds'] = ['second'];
         $restored = new Swarm(
             [
                 'first' => new PersistentFakeOrchestrator('first', 'unused'),

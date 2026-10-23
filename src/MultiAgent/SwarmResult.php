@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Strands\MultiAgent;
 
 use Strands\Agent\AgentResult;
+use Strands\Models\Metrics;
+use Strands\Models\Usage;
 
-final readonly class SwarmResult implements MultiAgentRunResult, \Stringable
+final readonly class SwarmResult implements MultiAgentRunResult, MultiAgentAccounting, \Stringable
 {
     /** @var list<SwarmMemberResult> */
     public array $results;
@@ -31,6 +33,10 @@ final readonly class SwarmResult implements MultiAgentRunResult, \Stringable
         public MultiAgentStatus $status = MultiAgentStatus::Completed,
         public ?string $reason = null,
         ?SharedContext $shared = null,
+        public int $executionCount = 0,
+        public int $executionTime = 0,
+        private Usage $accumulatedUsage = new Usage(),
+        private Metrics $accumulatedMetrics = new Metrics(0.0),
     ) {
         if ($results === []) {
             throw new \InvalidArgumentException(
@@ -42,6 +48,26 @@ final readonly class SwarmResult implements MultiAgentRunResult, \Stringable
         $this->sharedContext = $sharedContext;
         $this->handoffs = array_values($handoffs);
         $this->shared = $shared ?? new SharedContext();
+    }
+
+    public function accumulatedUsage(): Usage
+    {
+        return $this->accumulatedUsage;
+    }
+
+    public function accumulatedMetrics(): Metrics
+    {
+        return $this->accumulatedMetrics;
+    }
+
+    public function executionCount(): int
+    {
+        return $this->executionCount;
+    }
+
+    public function executionTime(): int
+    {
+        return $this->executionTime;
     }
 
     public function status(): MultiAgentStatus
@@ -206,6 +232,10 @@ final readonly class SwarmResult implements MultiAgentRunResult, \Stringable
             "shared" => $this->shared,
             "handoffs" => $this->handoffs,
             "reason" => $this->reason,
+            "accumulatedUsage" => $this->accumulatedUsage->toArray(),
+            "accumulatedMetrics" => $this->accumulatedMetrics->toArray(),
+            "executionCount" => $this->executionCount,
+            "executionTime" => $this->executionTime,
         ];
     }
 }

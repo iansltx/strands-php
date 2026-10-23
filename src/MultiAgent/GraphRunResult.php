@@ -8,7 +8,7 @@ use Strands\Agent\AgentResult;
 use Strands\Models\Metrics;
 use Strands\Models\Usage;
 
-final readonly class GraphRunResult implements MultiAgentRunResult
+final readonly class GraphRunResult implements MultiAgentRunResult, MultiAgentAccounting
 {
     /** @var list<GraphNodeResult> */
     public array $steps;
@@ -129,6 +129,16 @@ final readonly class GraphRunResult implements MultiAgentRunResult
     public function failureReason(): ?string
     {
         return $this->reason;
+    }
+
+    public function executionCount(): int
+    {
+        return $this->executionCount;
+    }
+
+    public function executionTime(): int
+    {
+        return $this->executionTime;
     }
 
     public function accumulatedUsage(): Usage

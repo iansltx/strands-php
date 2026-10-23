@@ -60,8 +60,8 @@ final class MultiAgentTest extends TestCase
         self::assertSame(MultiAgentStatus::Completed, $result->status());
         self::assertSame(["router", "writer", "reviewer"], $result->path());
         self::assertSame("review complete", $result->text());
-        self::assertSame("route:writer", $writer->messages()[0]->text());
-        self::assertSame("draft complete", $reviewer->messages()[0]->text());
+        self::assertSame("Original Task: build a feature\nInputs from previous nodes:\nFrom router:  - Agent: route:writer", $writer->messages()[0]->text());
+        self::assertSame("Original Task: build a feature\nInputs from previous nodes:\nFrom writer:  - Agent: draft complete", $reviewer->messages()[0]->text());
     }
 
     public function testGraphSupportsNestedSwarmNodes(): void
@@ -96,7 +96,7 @@ final class MultiAgentTest extends TestCase
         self::assertSame(["router", "team"], $result->path());
         self::assertSame("beta synthesis", $result->text());
         self::assertCount(3, $result->agentResults());
-        self::assertSame("route:team", $alpha->messages()[0]->text());
+        self::assertSame("Original Task: build a feature\nInputs from previous nodes:\nFrom router:  - Agent: route:team", $alpha->messages()[0]->text());
         self::assertStringContainsString(
             "alpha analysis",
             $beta->messages()[0]->text(),

@@ -334,12 +334,10 @@ final class UpstreamMultiAgentSnapshotSessionTest extends TestCase
     }
 
     /**
-     * A completed run persists an empty resume frontier. The PHP restore path replays the
-     * recorded results rather than re-running the graph from scratch — the recorded
-     * divergence from upstream `deserialize_state` (resume is driven through the public
-     * API because PHP's serializeState() is post-run only).
+     * A completed run persists an empty frontier; upstream deserialize_state resets it
+     * so the next invocation executes from the entry point.
      */
-    public function testCompletedGraphRestoreReplaysRecordedResultsWithoutReExecuting(): void
+    public function testCompletedGraphRestoreExecutesFromEntryPoint(): void
     {
         $storage = new InMemoryStorage();
         $sourceWriter = new RecordingScriptedModel([Events::text('draft complete')]);
@@ -358,9 +356,9 @@ final class UpstreamMultiAgentSnapshotSessionTest extends TestCase
         );
         self::assertSame([], $snapshot->data()['state']['nextNodesToExecute']);
 
-        $restoredWriter = new RecordingScriptedModel([Events::text('should not execute')]);
+        $restoredWriter = new RecordingScriptedModel([Events::text('fresh draft')]);
         $restored = GraphBuilder::create()
-            ->addNode('router', new Agent(new AgentConfig(new RecordingScriptedModel([Events::text('should not execute')]))))
+            ->addNode('router', new Agent(new AgentConfig(new RecordingScriptedModel([Events::text('fresh route')]))))
             ->addNode('writer', new Agent(new AgentConfig($restoredWriter)))
             ->addEdge('router', 'writer')
             ->id('g1')
@@ -370,8 +368,8 @@ final class UpstreamMultiAgentSnapshotSessionTest extends TestCase
         $result = $restored->run('go again');
 
         self::assertSame(MultiAgentStatus::Completed, $result->status());
-        self::assertSame('draft complete', $result->text());
-        self::assertSame([], $restoredWriter->invocations);
+        self::assertSame('fresh draft', $result->text());
+        self::assertCount(1, $restoredWriter->invocations);
     }
 
     public function testRestoreRunsOncePerOrchestrator(): void
@@ -388,8 +386,7 @@ final class UpstreamMultiAgentSnapshotSessionTest extends TestCase
         $graph->run('one');
         $graph->run('two');
 
-        // The second invocation must not re-restore the completed snapshot: it would
-        // replay the recorded results and skip the member. The member runs twice.
+        // Both invocations execute the member; terminal snapshots are not cached results.
         self::assertCount(2, $member->invocations);
     }
 
@@ -499,7 +496,8 @@ final class UpstreamMultiAgentSnapshotSessionTest extends TestCase
             ->build();
         self::assertTrue($manager->restoreMultiAgentSnapshot($freshGraph));
         self::assertSame('g1', $freshGraph->serializeState()['id']);
-        self::assertSame([], $freshGraph->serializeState()['nextNodesToExecute']);
+        self::assertSame('pending', $freshGraph->serializeState()['status']);
+                self::assertSame(['n1'], $freshGraph->serializeState()['nextNodesToExecute']);
 
         $manager->delete('mm');
         self::assertSame([], $storage->list());

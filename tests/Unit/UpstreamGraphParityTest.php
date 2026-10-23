@@ -63,8 +63,8 @@ final class UpstreamGraphParityTest extends TestCase
         self::assertSame(["root", "left", "right"], $result->path());
         self::assertCount(2, $left->messages());
         self::assertCount(2, $right->messages());
-        self::assertSame("root done", $left->messages()[0]->text());
-        self::assertSame("root done", $right->messages()[0]->text());
+        self::assertSame("Original Task: fan out\nInputs from previous nodes:\nFrom root:  - Agent: root done", $left->messages()[0]->text());
+        self::assertSame("Original Task: fan out\nInputs from previous nodes:\nFrom root:  - Agent: root done", $right->messages()[0]->text());
     }
 
     public function testGraphFansInAndJoinsEverySatisfiedPredecessorOutput(): void
@@ -476,7 +476,7 @@ final class UpstreamGraphParityTest extends TestCase
         $graph->run("task-input");
 
         $input = $agentB->messages()[0]->text();
-        self::assertSame("from-a", $input);
+        self::assertSame("Original Task: task-input\nInputs from previous nodes:\nFrom a:  - Agent: from-a", $input);
         self::assertStringNotContainsString("private reasoning", $input);
     }
 

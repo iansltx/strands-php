@@ -84,6 +84,9 @@ final class CurrentUsagePersistenceTest extends TestCase
         $restored = GraphBuilder::create()
             ->addNode('worker', new Agent(new AgentConfig(new ScriptedModel([]))))
             ->build();
+        // Totals survive a resumable checkpoint, not a terminal snapshot (which resets).
+        $state['status'] = 'executing';
+        $state['nextNodesToExecute'] = ['worker'];
         $restored->deserializeState($state);
         $resaved = $restored->serializeState();
 

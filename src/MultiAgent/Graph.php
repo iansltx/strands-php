@@ -9,6 +9,7 @@ use Strands\Agent\Agent;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\TextBlock;
 use Strands\Models\Metrics;
 use Strands\Models\Usage;
 use Strands\Session\SnapshotSessionManager;
@@ -34,9 +35,14 @@ final readonly class Graph implements MultiAgentOrchestrator
 
     private SharedContext $initialSharedContext;
 
+    private SharedContext $seedSharedContext;
+
     private RestoredMultiAgentState $restoredState;
 
     private LatestRunState $latestRunState;
+
+    /** @var \ArrayObject<int, string|ContentBlock|list<ContentBlock|array<string, mixed>>> */
+    private \ArrayObject $currentTask;
 
     /** @var \ArrayObject<string, MultiAgentStatus> */
     private \ArrayObject $nodeStatuses;
@@ -182,8 +188,12 @@ final readonly class Graph implements MultiAgentOrchestrator
         $this->resetOnRevisit = $resetOnRevisit;
         $this->initialSharedContext =
             $sharedContext?->copy() ?? new SharedContext();
+        $this->seedSharedContext = $this->initialSharedContext->copy();
         $this->restoredState = new RestoredMultiAgentState();
         $this->latestRunState = new LatestRunState();
+        /** @var \ArrayObject<int, string|ContentBlock|list<ContentBlock|array<string, mixed>>> $currentTask */
+        $currentTask = new \ArrayObject();
+        $this->currentTask = $currentTask;
         /** @var \ArrayObject<string, MultiAgentStatus> $nodeStatuses */
         $nodeStatuses = new \ArrayObject();
         $this->nodeStatuses = $nodeStatuses;
@@ -311,7 +321,8 @@ final readonly class Graph implements MultiAgentOrchestrator
             $this->restoredSharedContext($restored) ??
             $this->initialSharedContext->copy();
         /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>> $task */
-        $task = $this->restoredCurrentInput($restored, $input, $history);
+        $task = $this->restoredCurrentInput($restored, $input);
+        $this->currentTask->offsetSet(0, $task);
 
         $results = $this->indexResults($history);
         $completed = $this->indexStatus($history, MultiAgentStatus::Completed);
@@ -334,25 +345,6 @@ final readonly class Graph implements MultiAgentOrchestrator
 
         $startedAt = microtime(true);
 
-        if (
-            $restored !== null &&
-            $history !== [] &&
-            $this->statusFromPayload($restored) === MultiAgentStatus::Completed
-        ) {
-            $result = $this->buildResult(
-                history: $history,
-                status: MultiAgentStatus::Completed,
-                reason: $this->stringOrNull($restored["reason"] ?? null),
-                shared: $shared,
-                accumulatedUsage: $accumulatedUsage,
-                accumulatedMetrics: $accumulatedMetrics,
-                executionCount: $executionCount,
-                executionTimeMs: $committedExecutionTime +
-                    $this->elapsedMilliseconds($startedAt),
-            );
-
-            return yield from $this->finalize($result);
-        }
 
         if ($history !== []) {
             $this->latestRunState->record(
@@ -450,6 +442,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                         $invocationState,
                     );
 
+                $beforeAccounting = AccountingSnapshot::before($agent);
                 $nodeStartedAt = microtime(true);
                 $executionStream = ExecutionSupport::stream(
                     $agent,
@@ -472,17 +465,18 @@ final readonly class Graph implements MultiAgentOrchestrator
                     $reason = $this->nodeTimeoutReason($nodeId);
                 }
 
-                $nodeUsage = ExecutionSupport::resultUsage($execution);
-                $nodeMetrics = ExecutionSupport::resultMetrics($execution);
-                $nodeExecutionCount =
-                    ExecutionSupport::resultExecutionCount($execution);
+                $accounting = AccountingSnapshot::fromResult($execution, $beforeAccounting);
+                $nodeUsage = $accounting->usage;
+                $nodeMetrics = $accounting->metrics;
+                $nodeExecutionCount = $accounting->executionCount;
 
                 $nodeResult = new GraphNodeResult(
                     nodeId: $nodeId,
                     agent: $agent,
                     result: $execution,
                     status: $status,
-                    executionTime: (int) round($elapsed * 1000),
+                    executionTime: $execution instanceof MultiAgentAccounting
+                        ? $execution->executionTime() : (int) round($elapsed * 1000),
                     accumulatedUsage: $nodeUsage,
                     accumulatedMetrics: $nodeMetrics,
                     executionCount: $nodeExecutionCount,
@@ -745,9 +739,9 @@ final readonly class Graph implements MultiAgentOrchestrator
             "reason" =>
                 $result?->failureReason() ??
                 $this->stringOrNull($restored["reason"] ?? null),
-            "currentInput" => $this->stringOrNull(
-                $restored["currentInput"] ?? null,
-            ),
+            "currentInput" => $this->currentTask->offsetExists(0)
+                ? $this->currentTask->offsetGet(0)
+                : ($restored["currentInput"] ?? null),
             // Cumulative accounting is persisted so the overall-timeout budget and
             // the reported totals survive a serialize/deserialize round trip.
             "accumulatedUsage" =>
@@ -790,10 +784,27 @@ final readonly class Graph implements MultiAgentOrchestrator
             );
         }
 
+        $this->currentTask->exchangeArray([]);
+
+        // No frontier means the previous invocation ended, not a cached result to replay.
+        // Retain compatibility with older interrupted snapshots lacking an explicit frontier.
+        if (
+            ($payload["nextNodesToExecute"] ?? null) === [] ||
+            ($this->statusFromPayload($payload) === MultiAgentStatus::Completed &&
+                !isset($payload["nextNodesToExecute"]))
+        ) {
+            foreach ($this->nodes as $nodeId => $executor) {
+                ExecutionSupport::restoreSnapshot($executor, $this->nodeSnapshots[$nodeId] ?? null);
+            }
+            $this->latestRunState->clear();
+            $this->nodeStatuses->exchangeArray([]);
+            $this->restoredState->clear();
+            $this->initialSharedContext->replace($this->seedSharedContext->all());
+            return;
+        }
+
         if (is_array($payload["shared"] ?? null)) {
-            $this->initialSharedContext->replace(
-                $this->stringKeyed($payload["shared"]),
-            );
+            $this->initialSharedContext->replace($this->stringKeyed($payload["shared"]));
         }
 
         // A restored payload replaces the committed run state, mirroring upstream
@@ -880,7 +891,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                 ),
                 status: $status,
                 executionTime: (int) ($item["executionTime"] ?? 0),
-                accumulatedUsage: ExecutionSupport::usageFromArray(
+                accumulatedUsage: Usage::fromArray(
                     $this->arrayKeyed($item["accumulatedUsage"] ?? []),
                 ),
                 accumulatedMetrics: ExecutionSupport::metricsFromArray(
@@ -906,13 +917,11 @@ final readonly class Graph implements MultiAgentOrchestrator
     /**
      * @param array<string, mixed>|null $payload
      * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
-     * @param list<GraphNodeResult> $history
      * @return string|ContentBlock|list<ContentBlock|array<string, mixed>>
      */
     private function restoredCurrentInput(
         ?array $payload,
         string|ContentBlock|array $input,
-        array $history,
     ): string|ContentBlock|array {
         // An interrupted run resumes with the caller's response as the pending task,
         // mirroring upstream `resume(task)` applying the interrupt response to the
@@ -924,13 +933,13 @@ final readonly class Graph implements MultiAgentOrchestrator
             return $input;
         }
 
-        $currentInput = $this->stringOrNull($payload["currentInput"] ?? null);
-        if ($currentInput !== null) {
+        $currentInput = $payload["currentInput"] ?? null;
+        if (is_string($currentInput) || $currentInput instanceof ContentBlock) {
             return $currentInput;
         }
-
-        if ($history !== []) {
-            return $history[count($history) - 1]->text();
+        if (is_array($currentInput)) {
+            // Rehydrate the provider-neutral content blocks after a JSON session round trip.
+            return \Strands\Messages\Message::user(array_values($currentInput))->content;
         }
 
         return $input;
@@ -1117,18 +1126,25 @@ final readonly class Graph implements MultiAgentOrchestrator
                 continue;
             }
 
-            $dependencyTexts[] = $source->text();
+            $dependencyTexts[$edge->from] = $source;
         }
 
         if ($dependencyTexts === []) {
             return $task;
         }
 
-        if (count($dependencyTexts) === 1) {
-            return $dependencyTexts[0];
+        $nodeInput = is_string($task)
+            ? [new TextBlock("Original Task: " . $task)]
+            : [new TextBlock("Original Task:"), ...($task instanceof ContentBlock ? [$task] : $task)];
+        $nodeInput[] = new TextBlock("\nInputs from previous nodes:");
+        foreach ($dependencyTexts as $dependencyId => $source) {
+            $nodeInput[] = new TextBlock("\nFrom " . $dependencyId . ":");
+            foreach ($source->agentResults() as $agentResult) {
+                $nodeInput[] = new TextBlock("  - Agent: " . $agentResult->text());
+            }
         }
 
-        return implode("\n", $dependencyTexts);
+        return $nodeInput;
     }
 
     /**
@@ -1543,7 +1559,7 @@ final readonly class Graph implements MultiAgentOrchestrator
             return new Usage();
         }
 
-        return ExecutionSupport::usageFromArray(
+        return Usage::fromArray(
             $this->arrayKeyed($payload["accumulatedUsage"]),
         );
     }

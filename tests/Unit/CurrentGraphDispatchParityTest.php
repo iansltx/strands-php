@@ -220,7 +220,13 @@ final class CurrentGraphDispatchParityTest extends TestCase
         self::assertSame(0, $resumedLeft->calls);
         self::assertSame(1, $resumedRight->calls);
         self::assertSame(1, $resumedJoin->calls);
-        self::assertSame(["left done\nright done"], $resumedJoin->inputs);
+        self::assertCount(1, $resumedJoin->inputs);
+        /** @var list<\Strands\Messages\ContentBlock> $joinInput */
+        $joinInput = $resumedJoin->inputs[0];
+        self::assertSame(
+            "Original Task: two entry points\nInputs from previous nodes:\nFrom left:  - Agent: left done\nFrom right:  - Agent: right done",
+            ExecutionSupport::inputToText($joinInput),
+        );
         self::assertSame(3, $result->executionCount);
         self::assertSame(['left', 'right', 'join'], $result->completedNodeIds());
     }
@@ -302,7 +308,13 @@ final class CurrentGraphDispatchParityTest extends TestCase
         self::assertSame(0, $afterFailed->calls);
         self::assertSame(1, $healthy->calls);
         self::assertSame(1, $afterHealthy->calls);
-        self::assertSame(['healthy done'], $afterHealthy->inputs);
+        self::assertCount(1, $afterHealthy->inputs);
+        /** @var list<\Strands\Messages\ContentBlock> $healthyInput */
+        $healthyInput = $afterHealthy->inputs[0];
+        self::assertSame(
+            "Original Task: parallel branches\nInputs from previous nodes:\nFrom healthy:  - Agent: healthy done",
+            ExecutionSupport::inputToText($healthyInput),
+        );
     }
 
     public function testFailedEdgeCannotNominateSharedSuccessorWhenHealthyEdgeIsFalse(): void
