@@ -299,8 +299,11 @@ final class A2ARemoteTransport implements TaskDispatcher
         Task $requestTask,
         array $state,
     ): TaskResult {
-        if ($state["task"] !== null) {
-            $taskPayload = $state["task"];
+        if ($state["task"] !== null || ($state["artifacts"] !== [] && $state["statusUpdate"] !== null)) {
+            $taskPayload = $state["task"] ?? [
+                "id" => $state["statusUpdate"]["taskId"] ?? $requestTask->id,
+            ];
+            $taskPayload["contextId"] ??= $state["statusUpdate"]["contextId"] ?? null;
             if ($state["artifacts"] !== []) {
                 $taskPayload["artifacts"] = array_values($state["artifacts"]);
             }
@@ -327,18 +330,25 @@ final class A2ARemoteTransport implements TaskDispatcher
 
         if ($state["statusUpdate"] !== null) {
             $statusUpdate = $state["statusUpdate"];
+            $taskState = $this->taskStateFromStatusUpdate($statusUpdate);
+            $metadata = [
+                "a2aProtocolBinding" => $this->protocolBinding,
+                "a2aStatusUpdate" => $statusUpdate,
+            ];
+            $contextId = $statusUpdate["contextId"] ?? null;
+            if (is_string($contextId) && $contextId !== "") {
+                $metadata["a2aContextId"] = $contextId;
+            }
+            if ($taskState !== null) {
+                $metadata["a2aTaskState"] = $taskState;
+            }
 
             return new TaskResult(
                 taskId: (string) ($statusUpdate["taskId"] ?? $requestTask->id),
                 agentId: $executorId,
                 text: $this->textFromStatusUpdate($statusUpdate),
-                metadata: [
-                    "a2aProtocolBinding" => $this->protocolBinding,
-                    "a2aStatusUpdate" => $statusUpdate,
-                ],
-                stopReason: $this->stopReasonFromState(
-                    $this->taskStateFromStatusUpdate($statusUpdate),
-                ),
+                metadata: $metadata,
+                stopReason: $this->stopReasonFromState($taskState),
             );
         }
 
@@ -358,6 +368,13 @@ final class A2ARemoteTransport implements TaskDispatcher
         ?array $statusUpdate = null,
     ): TaskResult {
         $taskId = (string) ($taskPayload["id"] ?? $requestTask->id);
+        if ($statusUpdate !== null && is_array($statusUpdate["status"] ?? null)) {
+            $taskPayload["status"] = $this->mergeStatus(
+                $taskPayload["status"] ?? null,
+                $statusUpdate["status"],
+            );
+            $statusUpdate["status"] = $taskPayload["status"];
+        }
         $taskState = $this->taskStateFromTaskPayload($taskPayload);
         $contextId = $taskPayload["contextId"] ?? null;
         $text = $this->textFromTaskPayload($taskPayload);
@@ -400,6 +417,11 @@ final class A2ARemoteTransport implements TaskDispatcher
         if (isset($payload["task"]) && is_array($payload["task"])) {
             /** @var array<string, mixed> $taskPayload */
             $taskPayload = $payload["task"];
+            if (is_array($taskPayload["status"] ?? null)) {
+                $previousStatus = $state["statusUpdate"]["status"] ?? $state["task"]["status"] ?? null;
+                $taskPayload["status"] = $this->mergeStatus($previousStatus, $taskPayload["status"]);
+                $state["statusUpdate"] = null;
+            }
             $state["task"] = $taskPayload;
             foreach ($this->artifactsFromTaskPayload($taskPayload) as $artifact) {
                 $artifactId = (string) ($artifact["artifactId"] ?? "");
@@ -421,6 +443,10 @@ final class A2ARemoteTransport implements TaskDispatcher
         ) {
             /** @var array<string, mixed> $statusPayload */
             $statusPayload = $payload["statusUpdate"];
+            if (is_array($statusPayload["status"] ?? null)) {
+                $previousStatus = $state["statusUpdate"]["status"] ?? $state["task"]["status"] ?? null;
+                $statusPayload["status"] = $this->mergeStatus($previousStatus, $statusPayload["status"]);
+            }
             $state["statusUpdate"] = $statusPayload;
         }
 
@@ -638,6 +664,39 @@ final class A2ARemoteTransport implements TaskDispatcher
         }
 
         return $request;
+    }
+
+    /**
+     * An input-required update may omit the message or refresh only its prose.
+     * Interrupt advertisements remain current while the task is still waiting for input.
+     *
+     * @param array<string, mixed> $next
+     * @return array<string, mixed>
+     */
+    private function mergeStatus(mixed $previous, array $next): array
+    {
+        if (
+            !is_array($previous) ||
+            !A2AInterrupts::isInputRequired($previous["state"] ?? null) ||
+            !A2AInterrupts::isInputRequired($next["state"] ?? null) ||
+            !isset($previous["message"])
+        ) {
+            return $next;
+        }
+
+        $message = $next["message"] ?? null;
+        if ($message === null) {
+            $next["message"] = $previous["message"];
+        } elseif (is_array($message) && A2AInterrupts::advertisedDataParts($message) === []) {
+            $advertisements = A2AInterrupts::advertisedDataParts($previous["message"]);
+            if ($advertisements !== []) {
+                $parts = $message["parts"] ?? [];
+                $message["parts"] = array_merge(is_array($parts) ? $parts : [], $advertisements);
+                $next["message"] = $message;
+            }
+        }
+
+        return $next;
     }
 
     /** @param array<string, mixed> $taskPayload */

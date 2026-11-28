@@ -34,6 +34,83 @@ final class A2AInterrupts
     public const ADVERTISEMENT_KEY = "interrupts";
 
     /**
+     * Read only the explicit advertisement in an input_required status message.
+     *
+     * Unlike ordinary structured content, malformed advertisements must not supply ambiguous
+     * resume ids. Validate the entire advertisement before returning any interrupts.
+     *
+     * @return list<Interrupt>
+     */
+    public static function fromStatus(mixed $status): array
+    {
+        if (!is_array($status) || !self::isInputRequired($status["state"] ?? null)) {
+            return [];
+        }
+
+        $message = $status["message"] ?? null;
+        $interrupts = [];
+        $seenIds = [];
+        foreach (self::advertisedDataParts($message) as $part) {
+            $entries = $part["data"][self::ADVERTISEMENT_KEY];
+            if (!is_array($entries) || !array_is_list($entries)) {
+                throw new \UnexpectedValueException("A2A advertised interrupts must be a list.");
+            }
+
+            foreach ($entries as $entry) {
+                if (
+                    !is_array($entry) ||
+                    !is_string($entry["interruptId"] ?? null) || $entry["interruptId"] === "" ||
+                    !is_string($entry["name"] ?? null) || $entry["name"] === "" ||
+                    !array_key_exists("reason", $entry)
+                ) {
+                    throw new \UnexpectedValueException("Malformed A2A interrupt advertisement.");
+                }
+
+                $id = $entry["interruptId"];
+                if (isset($seenIds[$id])) {
+                    throw new \UnexpectedValueException("Duplicate A2A advertised interrupt id: " . $id);
+                }
+
+                $seenIds[$id] = true;
+                $interrupts[] = new Interrupt($id, $entry["name"], $entry["reason"]);
+            }
+        }
+
+        return $interrupts;
+    }
+
+    /** @return list<array{kind: 'data', data: array<string, mixed>}> */
+    public static function advertisedDataParts(mixed $message): array
+    {
+        $parts = is_array($message) ? ($message["parts"] ?? null) : null;
+        if (!is_array($parts)) {
+            return [];
+        }
+
+        $advertisements = [];
+        foreach ($parts as $part) {
+            if (!is_array($part) || ($part["kind"] ?? null) !== "data") {
+                continue;
+            }
+
+            $data = $part["data"] ?? null;
+            if (is_array($data) && array_key_exists(self::ADVERTISEMENT_KEY, $data)) {
+                /** @var array<string, mixed> $data */
+                $advertisements[] = ["kind" => "data", "data" => $data];
+            }
+        }
+
+        return $advertisements;
+    }
+
+    public static function isInputRequired(mixed $state): bool
+    {
+        return is_string($state) && strtolower(
+            str_replace(["TASK_STATE_", "_"], ["", "-"], $state),
+        ) === "input-required";
+    }
+
+    /**
      * Extract interrupt responses from the content blocks of an inbound message.
      *
      * @param list<ContentBlock> $blocks

@@ -55,6 +55,7 @@ final readonly class TaskResult implements \JsonSerializable
             stopReason: $this->stopReason(),
             messages: $messages,
             invocationState: $invocationState,
+            interrupts: A2AInterrupts::fromStatus($this->remoteStatus()),
         );
     }
 
@@ -77,6 +78,18 @@ final readonly class TaskResult implements \JsonSerializable
         }
 
         return $data;
+    }
+
+    private function remoteStatus(): mixed
+    {
+        $update = $this->metadata["a2aStatusUpdate"] ?? null;
+        if (is_array($update) && isset($update["status"])) {
+            return $update["status"];
+        }
+
+        $task = $this->metadata["a2aTask"] ?? null;
+
+        return is_array($task) ? ($task["status"] ?? null) : null;
     }
 
     private function stopReason(): StopReason
