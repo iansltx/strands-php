@@ -9,6 +9,7 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\Message;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\VideoBlock;
@@ -27,7 +28,13 @@ final class ModelRequest
         foreach ($messages as $index => $message) {
             $content = [];
             foreach ($message->content as $block) {
-                if ($block instanceof ToolResultBlock) {
+                if ($block instanceof ReasoningBlock && $block->providerData !== null) {
+                    $capabilities ??= $model->modelInfo()->capabilities;
+                    $candidate = $block->forProvider($capabilities->reasoningProvider);
+                    if ($candidate !== null) {
+                        $content[] = $candidate;
+                    }
+                } elseif ($block instanceof ToolResultBlock) {
                     $items = [];
                     foreach ($block->content as $item) {
                         $items[] = self::mediaForModel($model, $item, $capabilities);
@@ -40,6 +47,9 @@ final class ModelRequest
                 }
             }
             if ($content !== $message->content) {
+                if ($content === []) {
+                    $content = [new TextBlock('[blank text]')];
+                }
                 $messages[$index] = new Message($message->role, $content, $message->metadata, $message->trackingId);
             }
         }

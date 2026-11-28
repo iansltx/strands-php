@@ -77,6 +77,11 @@ final class AnthropicModel extends Model
             $client ?? new Client(["base_uri" => "https://api.anthropic.com"]);
     }
 
+    protected function providerCapabilities(ModelInfo $known): ModelCapabilities
+    {
+        return new ModelCapabilities(reasoningProvider: 'anthropic', temporaryMessages: false, serverSideSummary: false);
+    }
+
     /** @param list<Message> $messages */
     public function countTokens(
         array $messages,
@@ -387,6 +392,10 @@ final class AnthropicModel extends Model
     private function formatContentBlock(ContentBlock $block): ?array
     {
         if ($block instanceof ReasoningBlock) {
+            $block = $block->forProvider('anthropic');
+            if ($block === null) {
+                return null;
+            }
             if ($block->signature !== null && $block->signature !== "") {
                 return ["type" => "thinking", "thinking" => $block->text ?? "", "signature" => $block->signature];
             }
@@ -762,10 +771,10 @@ final class AnthropicModel extends Model
             }
             if (in_array($block["type"] ?? null, ["thinking", "redacted_thinking"], true)) {
                 yield new ModelContentBlockStartEvent();
-                yield new ModelContentBlockDeltaEvent(Json::omitNull([
+                yield new ModelContentBlockDeltaEvent($this->tagSignedReasoning(Json::omitNull([
                     "type" => "reasoningContentDelta", "text" => $block["thinking"] ?? null,
                     "signature" => $block["signature"] ?? null, "redactedContent" => $block["data"] ?? null,
-                ]));
+                ]), 'anthropic'));
                 yield new ModelContentBlockStopEvent();
             }
             if (($block["type"] ?? null) === "tool_use") {
@@ -882,7 +891,10 @@ final class AnthropicModel extends Model
                 } else {
                     yield new ModelContentBlockStartEvent();
                     if (($block["type"] ?? null) === "redacted_thinking") {
-                        yield new ModelContentBlockDeltaEvent(["type" => "reasoningContentDelta", "redactedContent" => $block["data"] ?? ""]);
+                        yield new ModelContentBlockDeltaEvent($this->tagSignedReasoning([
+                            "type" => "reasoningContentDelta",
+                            "redactedContent" => $block["data"] ?? "",
+                        ], 'anthropic'));
                     }
                 }
                 continue;
@@ -902,8 +914,11 @@ final class AnthropicModel extends Model
                     ]);
                 }
                 if (in_array($delta["type"] ?? null, ["thinking_delta", "signature_delta"], true)) {
-                    yield new ModelContentBlockDeltaEvent(Json::omitNull(["type" => "reasoningContentDelta",
-                        "text" => $delta["thinking"] ?? null, "signature" => $delta["signature"] ?? null]));
+                    yield new ModelContentBlockDeltaEvent($this->tagSignedReasoning(Json::omitNull([
+                        "type" => "reasoningContentDelta",
+                        "text" => $delta["thinking"] ?? null,
+                        "signature" => $delta["signature"] ?? null,
+                    ]), 'anthropic'));
                 }
                 if (($delta["type"] ?? null) === "citations_delta") {
                     yield from $this->anthropicCitationDeltas([

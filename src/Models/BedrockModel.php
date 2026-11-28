@@ -132,6 +132,23 @@ final class BedrockModel extends Model
             ]);
     }
 
+    protected function providerCapabilities(ModelInfo $known): ModelCapabilities
+    {
+        $modelId = basename($this->modelId() ?? '');
+
+        return new ModelCapabilities(
+            reasoningProvider: $this->namesAnthropic() || !str_contains($modelId, '.') ? 'anthropic' : null,
+            temporaryMessages: false,
+            serverSideSummary: false,
+            deferredToolLoading: $this->strictToolsEnabled() ? 'unsupported' : null,
+        );
+    }
+
+    private function namesAnthropic(): bool
+    {
+        return preg_match('/(?:^|\.)anthropic\.claude-|^claude-/i', basename($this->modelId() ?? '')) === 1;
+    }
+
     /** @param list<Message> $messages */
     public function countTokens(
         array $messages,
@@ -717,7 +734,8 @@ final class BedrockModel extends Model
             return ["toolResult" => $result];
         }
         if ($block instanceof ReasoningBlock) {
-            if ($this->rejectsReasoningBlock($block)) {
+            $block = $block->forProvider($this->modelInfo()->capabilities->reasoningProvider);
+            if ($block === null || $this->rejectsReasoningBlock($block)) {
                 return null;
             }
             $reasoning = [];
@@ -1169,7 +1187,7 @@ final class BedrockModel extends Model
 
         yield new ModelContentBlockStartEvent();
         foreach ($deltas as $delta) {
-            yield new ModelContentBlockDeltaEvent($delta);
+            yield new ModelContentBlockDeltaEvent($this->namesAnthropic() ? $this->tagSignedReasoning($delta, 'anthropic') : $delta);
         }
         yield new ModelContentBlockStopEvent();
     }
@@ -1354,7 +1372,9 @@ final class BedrockModel extends Model
                         $payload["redactedContent"] =
                             (string) $reasoning["redactedContent"];
                     }
-                    yield new ModelContentBlockDeltaEvent($payload);
+                    yield new ModelContentBlockDeltaEvent(
+                        $this->namesAnthropic() ? $this->tagSignedReasoning($payload, 'anthropic') : $payload,
+                    );
                 }
                 continue;
             }

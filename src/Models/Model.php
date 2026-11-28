@@ -14,6 +14,7 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\ReasoningBlock;
+use Strands\Messages\ReasoningProviderData;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
@@ -247,6 +248,20 @@ abstract class Model
         return is_int($maxTokens) && $maxTokens > 0 ? $maxTokens : null;
     }
 
+    /**
+     * @param array<string, mixed> $delta
+     * @return array<string, mixed>
+     */
+    protected function tagSignedReasoning(array $delta, string $vendor): array
+    {
+        $modelId = $this->modelId();
+        if ($modelId !== null && (!empty($delta['signature']) || !empty($delta['redactedContent']))) {
+            $delta['providerData'] = (new ReasoningProviderData($vendor, $modelId))->jsonSerialize();
+        }
+
+        return $delta;
+    }
+
     public function estimateUtilization(int $inputTokens): float
     {
         if ($inputTokens < 0) {
@@ -328,6 +343,8 @@ abstract class Model
         $reasoningText = null;
         $reasoningSignature = null;
         $reasoningRedacted = null;
+        $reasoningProviderData = null;
+        $completedReasoning = [];
         /** @var list<array<string, mixed>> $accumulatedCitations */
         $accumulatedCitations = [];
         /** @var list<array{text: string}> $accumulatedCitationContent */
@@ -367,6 +384,8 @@ abstract class Model
                     $reasoningText = null;
                     $reasoningSignature = null;
                     $reasoningRedacted = null;
+                    $reasoningProviderData = null;
+                    $completedReasoning = [];
                     $accumulatedCitations = [];
                     $accumulatedCitationContent = [];
                     continue;
@@ -381,6 +400,16 @@ abstract class Model
                         $accumulatedToolInput .=
                             (string) ($delta["input"] ?? "");
                     } elseif ($type === "reasoningContentDelta") {
+                        if ($reasoningSignature !== null && (isset($delta['text']) || isset($delta['signature']))) {
+                            $completedReasoning[] = new ReasoningBlock(
+                                $reasoningText,
+                                $reasoningSignature,
+                                providerData: $reasoningProviderData,
+                            );
+                            $reasoningText = null;
+                            $reasoningSignature = null;
+                            $reasoningProviderData = null;
+                        }
                         if (
                             array_key_exists("text", $delta) &&
                             $delta["text"] !== null
@@ -402,6 +431,8 @@ abstract class Model
                             $reasoningRedacted =
                                 (string) $delta["redactedContent"];
                         }
+                        $reasoningProviderData = ReasoningProviderData::fromArray($delta['providerData'] ?? null)
+                            ?? $reasoningProviderData;
                     } elseif ($type === "citationsDelta") {
                         $citations = $delta["citations"] ?? [];
                         if (is_array($citations)) {
@@ -455,11 +486,16 @@ abstract class Model
                     } elseif ($accumulatedText !== "") {
                         $blocks[] = new TextBlock($accumulatedText);
                     }
-                    if ($reasoningText !== null || $reasoningSignature !== null) {
-                        $blocks[] = new ReasoningBlock($reasoningText, $reasoningSignature);
+                    array_push($blocks, ...$completedReasoning);
+                    if ($reasoningText !== null || $reasoningSignature !== null || ($reasoningProviderData !== null && $reasoningRedacted === null)) {
+                        $blocks[] = new ReasoningBlock(
+                            $reasoningText,
+                            $reasoningSignature,
+                            providerData: $reasoningProviderData,
+                        );
                     }
                     if ($reasoningRedacted !== null) {
-                        $blocks[] = new ReasoningBlock(redactedContent: $reasoningRedacted);
+                        $blocks[] = new ReasoningBlock(redactedContent: $reasoningRedacted, providerData: $reasoningProviderData);
                     }
                     foreach ($blocks as $block) {
                         $contentBlocks[] = $block;
@@ -473,6 +509,8 @@ abstract class Model
                     $reasoningText = null;
                     $reasoningSignature = null;
                     $reasoningRedacted = null;
+                    $reasoningProviderData = null;
+                    $completedReasoning = [];
                     $accumulatedCitations = [];
                     $accumulatedCitationContent = [];
                     continue;

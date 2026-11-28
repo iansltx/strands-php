@@ -65,6 +65,16 @@ final class GeminiModel extends Model
         return true;
     }
 
+    protected function providerCapabilities(ModelInfo $known): ModelCapabilities
+    {
+        return new ModelCapabilities(
+            reasoningProvider: 'google',
+            nativeStructuredOutput: true,
+            temporaryMessages: false,
+            serverSideSummary: false,
+        );
+    }
+
     /** @param list<Message> $messages */
     public function countTokens(
         array $messages,
@@ -246,6 +256,10 @@ final class GeminiModel extends Model
             return [];
         }
         if ($block instanceof ReasoningBlock) {
+            $block = $block->forProvider('google');
+            if ($block === null) {
+                return [];
+            }
             return [Json::omitNull(["text" => $block->text, "thought" => true, "thoughtSignature" => $block->signature])];
         }
         if ($block instanceof TextBlock) {
@@ -683,14 +697,14 @@ final class GeminiModel extends Model
                 ]);
             }
             if (isset($part["thoughtSignature"]) && $part["thoughtSignature"] !== "") {
-                if ($openType !== "reasoning") {
-                    if ($openType !== null) {
-                        yield new ModelContentBlockStopEvent();
-                    }
+                if ($openType === null) {
                     yield new ModelContentBlockStartEvent();
                     $openType = "reasoning";
                 }
-                yield new ModelContentBlockDeltaEvent(["type" => "reasoningContentDelta", "signature" => $part["thoughtSignature"]]);
+                yield new ModelContentBlockDeltaEvent($this->tagSignedReasoning([
+                    "type" => "reasoningContentDelta",
+                    "signature" => $part["thoughtSignature"],
+                ], 'google'));
             }
         }
     }

@@ -6,6 +6,8 @@ namespace Strands\Models;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\ClientException;
+use Psr\Http\Message\ResponseInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\CitationsBlock;
@@ -15,6 +17,7 @@ use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\ReasoningBlock;
+use Strands\Messages\ReasoningProviderData;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
@@ -25,10 +28,14 @@ use Strands\Support\Media;
 
 final class OpenAIResponsesModel extends Model
 {
+    private const string REASONING_PROVIDER = 'openai_responses';
+    private const string ENCRYPTED_REASONING = 'reasoning.encrypted_content';
+
     private ClientInterface $client;
     private string $apiKey;
     private ?BedrockMantleConfig $bedrockMantle = null;
     private string $requestPath = "/v1/responses";
+    private ?string $rejectedReasoningModelId = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -96,11 +103,25 @@ final class OpenAIResponsesModel extends Model
         // The Agent chooses history retention and context management when it is constructed.
         unset($config["stateful"]);
         parent::updateConfig($config);
+        if ($this->bedrockMantle !== null && $this->modelId() !== null) {
+            $this->requestPath = BedrockMantle::basePath($this->modelId(), $this->bedrockMantle->endpoint) . "/responses";
+        }
     }
 
     public function supportsStructuredOutput(): bool
     {
         return true;
+    }
+
+    protected function providerCapabilities(ModelInfo $known): ModelCapabilities
+    {
+        return new ModelCapabilities(
+            stateful: $this->isStateful(),
+            nativeStructuredOutput: true,
+            serverSideSummary: false,
+            temporaryMessages: false,
+            reasoningProvider: self::REASONING_PROVIDER,
+        );
     }
 
     /**
@@ -113,23 +134,8 @@ final class OpenAIResponsesModel extends Model
     ): iterable {
         $started = hrtime(true);
         $body = $this->responsesRequest($messages, $options);
-        $requestOptions = [
-            "headers" => [
-                "Authorization" => "Bearer " . $this->bearerToken(),
-                "Content-Type" => "application/json",
-            ],
-            "json" => $body,
-        ];
-        if (($body["stream"] ?? false) === true) {
-            $requestOptions["stream"] = true;
-        }
-
         try {
-            $response = $this->client->request(
-                "POST",
-                $this->requestPath,
-                $requestOptions,
-            );
+            $response = $this->requestWithReasoningFallback($body);
             $rawBody = (string) $response->getBody();
             if (ProviderStreamDecoder::isSse($rawBody)) {
                 yield from $this->streamResponsesSse($rawBody, $started, $options);
@@ -140,6 +146,43 @@ final class OpenAIResponsesModel extends Model
             yield from $this->emitResponsesPayload(Json::decodeObject($rawBody), $started, $options);
         } catch (\Throwable $exception) {
             throw $this->mapProviderException($exception, "openai");
+        }
+    }
+
+    /** @param array<string, mixed> $body */
+    private function requestWithReasoningFallback(array $body): ResponseInterface
+    {
+        $options = [
+            'headers' => [
+                'Authorization' => 'Bearer ' . $this->bearerToken(),
+                'Content-Type' => 'application/json',
+            ],
+            'json' => $body,
+        ];
+        if (($body['stream'] ?? false) === true) {
+            $options['stream'] = true;
+        }
+        try {
+            return $this->client->request('POST', $this->requestPath, $options);
+        } catch (ClientException $error) {
+            $response = $error->getResponse();
+            $input = $body['input'] ?? null;
+            if ($response->getStatusCode() !== 400 || !is_array($input) || $this->isStateful()) {
+                throw $error;
+            }
+            $withoutReasoning = array_values(array_filter(
+                $input,
+                static fn(mixed $item): bool => !is_array($item) || ($item['type'] ?? null) !== 'reasoning',
+            ));
+            $message = strtolower((string) $response->getBody());
+            if (count($withoutReasoning) === count($input) || (!str_contains($message, 'reasoning') && !str_contains($message, 'encrypted'))) {
+                throw $error;
+            }
+
+            $this->rejectedReasoningModelId = $this->modelId();
+            $options['json']['input'] = $withoutReasoning;
+
+            return $this->client->request('POST', $this->requestPath, $options);
         }
     }
 
@@ -154,7 +197,6 @@ final class OpenAIResponsesModel extends Model
         $body = Json::omitNull([
             "model" => $this->modelId(),
             "input" => $this->formatMessages($messages),
-            "tools" => $this->formatTools($options),
             "tool_choice" => $this->formatToolChoice($options),
         ]);
         if (is_string($options?->systemPrompt)) {
@@ -177,10 +219,24 @@ final class OpenAIResponsesModel extends Model
         }
 
         $body = $this->mergeProviderRequestFields($body);
+        $tools = $this->formatTools($options);
+        if ($tools !== null) {
+            $nativeTools = $body['tools'] ?? [];
+            $body['tools'] = array_merge(is_array($nativeTools) ? array_values($nativeTools) : [], $tools);
+        }
         $body["store"] = $this->isStateful();
         $previousResponseId = $options?->modelState?->get("response_id");
         if ($this->isStateful() && is_string($previousResponseId) && $previousResponseId !== "") {
             $body["previous_response_id"] = $previousResponseId;
+        } elseif (!$this->isStateful()) {
+            if (array_key_exists('include', $body) && $body['include'] === null) {
+                unset($body['include']);
+            } else {
+                $include = $body['include'] ?? [];
+                if (is_array($include) && !in_array(self::ENCRYPTED_REASONING, $include, true)) {
+                    $body['include'] = [...array_values($include), self::ENCRYPTED_REASONING];
+                }
+            }
         }
 
         return $this->applyOpenAICacheConfig($body, $options);
@@ -210,11 +266,24 @@ final class OpenAIResponsesModel extends Model
     private function formatMessages(array $messages): array
     {
         $formatted = [];
+        $modelId = $this->modelId();
         foreach ($messages as $message) {
             $parts = [];
             $toolCalls = [];
             $toolResults = [];
+            $reasoning = [];
             foreach ($message->content as $block) {
+                if ($block instanceof ReasoningBlock) {
+                    $source = $block->providerData;
+                    if (
+                        !$this->isStateful() && $modelId !== $this->rejectedReasoningModelId
+                        && $source?->provider === self::REASONING_PROVIDER && $source->modelId === $modelId
+                    ) {
+                        $reasoning[] = ['type' => 'reasoning', 'summary' => $source->data['summary'] ?? []]
+                            + array_intersect_key($source->data, array_flip(['id', 'content', 'encrypted_content']));
+                    }
+                    continue;
+                }
                 if ($block instanceof ToolResultBlock) {
                     $toolResults[] = [
                         "type" => "function_call_output",
@@ -248,6 +317,9 @@ final class OpenAIResponsesModel extends Model
                     }
                 }
                 $text = implode("\n", $texts);
+                if ($text !== "" || $toolCalls !== []) {
+                    array_push($formatted, ...$reasoning);
+                }
                 if ($text !== "") {
                     $formatted[] = ["role" => "assistant", "content" => $text];
                 }
@@ -377,7 +449,9 @@ final class OpenAIResponsesModel extends Model
                 continue;
             }
 
-            if (($item["type"] ?? null) === "message") {
+            if (($item["type"] ?? null) === "reasoning" && !$this->isStateful()) {
+                yield from $this->emitReasoningItem($item);
+            } elseif (($item["type"] ?? null) === "message") {
                 foreach ($item["content"] ?? [] as $content) {
                     if (!is_array($content) || !isset($content["text"])) {
                         continue;
@@ -433,6 +507,45 @@ final class OpenAIResponsesModel extends Model
         };
     }
 
+    /**
+     * @param array<array-key, mixed> $item
+     * @return iterable<ModelStreamEvent>
+     */
+    private function emitReasoningItem(array $item, bool $blockOpen = false, bool $textAlreadySent = false): iterable
+    {
+        $parts = ($item['content'] ?? []) ?: ($item['summary'] ?? []);
+        $text = [];
+        if (!$textAlreadySent && is_array($parts)) {
+            foreach ($parts as $part) {
+                if (is_array($part) && is_string($part['text'] ?? null)) {
+                    $text[] = $part['text'];
+                }
+            }
+        }
+
+        $modelId = $this->modelId();
+        $replay = array_filter(array_intersect_key($item, array_flip(['id', 'summary', 'content', 'encrypted_content'])));
+        $providerData = $modelId !== null && (isset($replay['content']) || isset($replay['encrypted_content']))
+            ? new ReasoningProviderData(self::REASONING_PROVIDER, $modelId, $replay)
+            : null;
+        if (!$blockOpen && $text === [] && $providerData === null) {
+            return;
+        }
+        if (!$blockOpen) {
+            yield new ModelContentBlockStartEvent();
+        }
+        if ($text !== []) {
+            yield new ModelContentBlockDeltaEvent(['type' => 'reasoningContentDelta', 'text' => implode("\n", $text)]);
+        }
+        if ($providerData !== null) {
+            yield new ModelContentBlockDeltaEvent([
+                'type' => 'reasoningContentDelta',
+                'providerData' => $providerData->jsonSerialize(),
+            ]);
+        }
+        yield new ModelContentBlockStopEvent();
+    }
+
     /** @return iterable<ModelStreamEvent> */
     private function streamResponsesSse(
         string $body,
@@ -444,6 +557,10 @@ final class OpenAIResponsesModel extends Model
         $toolOpen = false;
         $toolUse = false;
         $toolArgumentDeltaEmitted = false;
+        $reasoningOpen = false;
+        $reasoningId = '';
+        $capturedReasoning = [];
+        $streamedReasoning = [];
         $usage = null;
         $completedResponse = [];
 
@@ -480,7 +597,50 @@ final class OpenAIResponsesModel extends Model
                 break;
             }
 
+            if (in_array($eventName, ['response.reasoning_summary_text.delta', 'response.reasoning_text.delta'], true)) {
+                if ($this->isStateful()) {
+                    continue;
+                }
+                if ($textOpen || $toolOpen) {
+                    yield new ModelContentBlockStopEvent();
+                    $textOpen = $toolOpen = false;
+                }
+                $itemId = (string) ($payload['item_id'] ?? '');
+                if (!$reasoningOpen || $itemId !== $reasoningId) {
+                    if ($reasoningOpen) {
+                        yield new ModelContentBlockStopEvent();
+                    }
+                    yield new ModelContentBlockStartEvent();
+                    $reasoningOpen = true;
+                    $reasoningId = $itemId;
+                }
+                $streamedReasoning[$itemId] = true;
+                yield new ModelContentBlockDeltaEvent(['type' => 'reasoningContentDelta', 'text' => (string) ($payload['delta'] ?? '')]);
+                continue;
+            }
+
+            $item = is_array($payload["item"] ?? null) ? $payload["item"] : [];
+            if ($eventName === 'response.output_item.done' && ($item['type'] ?? null) === 'reasoning') {
+                if (!$this->isStateful()) {
+                    $itemId = (string) ($item['id'] ?? '');
+                    if (!isset($capturedReasoning[$itemId])) {
+                        $openItem = $reasoningOpen && ($reasoningId === $itemId || $reasoningId === '' || $itemId === '');
+                        if (!$openItem && ($textOpen || $toolOpen || $reasoningOpen)) {
+                            yield new ModelContentBlockStopEvent();
+                        }
+                        yield from $this->emitReasoningItem($item, $openItem, $openItem || isset($streamedReasoning[$itemId]));
+                        $capturedReasoning[$itemId] = true;
+                        $reasoningOpen = $textOpen = $toolOpen = false;
+                    }
+                }
+                continue;
+            }
+
             if ($eventName === "response.output_text.delta") {
+                if ($reasoningOpen) {
+                    yield new ModelContentBlockStopEvent();
+                    $reasoningOpen = false;
+                }
                 if (!$textOpen) {
                     yield new ModelContentBlockStartEvent();
                     $textOpen = true;
@@ -529,14 +689,13 @@ final class OpenAIResponsesModel extends Model
                 continue;
             }
 
-            $item = is_array($payload["item"] ?? null) ? $payload["item"] : [];
             if (
                 $eventName === "response.output_item.added" &&
                 ($item["type"] ?? null) === "function_call"
             ) {
-                if ($textOpen) {
+                if ($textOpen || $reasoningOpen || $toolOpen) {
                     yield new ModelContentBlockStopEvent();
-                    $textOpen = false;
+                    $textOpen = $reasoningOpen = false;
                 }
                 yield new ModelContentBlockStartEvent([
                     "type" => "toolUseStart",
@@ -605,6 +764,28 @@ final class OpenAIResponsesModel extends Model
         }
 
         if ($textOpen || $toolOpen) {
+            yield new ModelContentBlockStopEvent();
+        }
+        $output = $completedResponse['output'] ?? [];
+        if (!$this->isStateful() && is_array($output)) {
+            foreach ($output as $item) {
+                if (!is_array($item) || ($item['type'] ?? null) !== 'reasoning') {
+                    continue;
+                }
+                $itemId = (string) ($item['id'] ?? '');
+                if (isset($capturedReasoning[$itemId])) {
+                    continue;
+                }
+                $openItem = $reasoningOpen && ($reasoningId === $itemId || $reasoningId === '' || $itemId === '');
+                if ($reasoningOpen && !$openItem) {
+                    yield new ModelContentBlockStopEvent();
+                }
+                yield from $this->emitReasoningItem($item, $openItem, $openItem || isset($streamedReasoning[$itemId]));
+                $capturedReasoning[$itemId] = true;
+                $reasoningOpen = false;
+            }
+        }
+        if ($reasoningOpen) {
             yield new ModelContentBlockStopEvent();
         }
 

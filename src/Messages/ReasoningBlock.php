@@ -12,12 +12,22 @@ final readonly class ReasoningBlock implements ContentBlock
         public ?string $text = null,
         public ?string $signature = null,
         public ?string $redactedContent = null,
+        public ?ReasoningProviderData $providerData = null,
     ) {
     }
 
     public function type(): string
     {
         return "reasoningBlock";
+    }
+
+    public function forProvider(?string $provider): ?self
+    {
+        if ($this->providerData === null || $this->providerData->provider === $provider) {
+            return $this;
+        }
+
+        return $this->text === null || $this->text === '' ? null : new self(text: $this->text);
     }
 
     /** @return array{reasoningContent: array<string, mixed>} */
@@ -34,11 +44,14 @@ final readonly class ReasoningBlock implements ContentBlock
         if ($this->redactedContent !== null) {
             $reasoningContent["redactedContent"] = $this->redactedContent;
         }
+        if ($this->providerData !== null) {
+            $reasoningContent["providerData"] = $this->providerData->jsonSerialize();
+        }
 
         return ["reasoningContent" => $reasoningContent];
     }
 
-    /** @return array{reasoning: array<string, string|null>} */
+    /** @return array{reasoning: array<string, mixed>} */
     public function toLegacyArray(): array
     {
         return [
@@ -46,6 +59,7 @@ final readonly class ReasoningBlock implements ContentBlock
                 "text" => $this->text,
                 "signature" => $this->signature,
                 "redactedContent" => $this->redactedContent,
+                "providerData" => $this->providerData?->jsonSerialize(),
             ]),
         ];
     }
@@ -80,6 +94,7 @@ final readonly class ReasoningBlock implements ContentBlock
                 redactedContent: isset($reasoning["redactedContent"])
                     ? (string) $reasoning["redactedContent"]
                     : null,
+                providerData: ReasoningProviderData::fromArray($reasoning["providerData"] ?? null),
             );
         }
 
@@ -95,6 +110,7 @@ final readonly class ReasoningBlock implements ContentBlock
             redactedContent: isset($reasoning["redactedContent"])
                 ? (string) $reasoning["redactedContent"]
                 : null,
+            providerData: ReasoningProviderData::fromArray($reasoning["providerData"] ?? null),
         );
     }
 }
