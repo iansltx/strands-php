@@ -156,12 +156,12 @@ final class A2ARemoteTransportExtraCoverageTest extends TestCase
         $result = $stream->getReturn();
 
         self::assertSame("fallback text", $result->text);
-        self::assertSame(StopReason::EndTurn, $result->stopReason);
+        self::assertSame(StopReason::Cancelled, $result->stopReason);
         self::assertSame(
             "named",
             $result->metadata["a2aTask"]["artifacts"][0]["name"],
         );
-        self::assertArrayNotHasKey("a2aTaskState", $result->metadata);
+        self::assertSame("TASK_STATE_CANCELED", $result->metadata["a2aTaskState"]);
     }
 
     public function testTransportCanHandleBlankStatusAndArtifactPayloads(): void
