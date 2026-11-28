@@ -6,6 +6,7 @@ namespace Strands\MultiAgent;
 
 use Generator;
 use Strands\Agent\Agent;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
@@ -295,6 +296,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
+        $options = ExecutionSupport::sharedRequestOptions($options);
         $invocationState =
             ExecutionSupport::mergeInvocationState($options, []);
 
@@ -349,6 +351,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         if ($history !== []) {
             $this->latestRunState->record(
                 $this->buildResult(
+                    invocationContext: $options->invocationContext,
                     history: $history,
                     status: MultiAgentStatus::Executing,
                     shared: $shared,
@@ -375,6 +378,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                 $reason = $this->overallTimeoutReason();
 
                 $result = $this->buildResult(
+                    invocationContext: $options->invocationContext,
                     history: $history,
                     status: MultiAgentStatus::Failed,
                     reason: $reason,
@@ -502,6 +506,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                 // state rather than a stale or empty serialization.
                 $this->latestRunState->record(
                     $this->buildResult(
+                        invocationContext: $options->invocationContext,
                         history: $history,
                         status: MultiAgentStatus::Executing,
                         shared: $shared,
@@ -547,6 +552,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                     ]);
 
                     $result = $this->buildResult(
+                        invocationContext: $options->invocationContext,
                         history: $history,
                         status: MultiAgentStatus::Interrupted,
                         shared: $shared,
@@ -571,6 +577,7 @@ final readonly class Graph implements MultiAgentOrchestrator
 
             if ($timeoutReason !== null) {
                 $result = $this->buildResult(
+                    invocationContext: $options->invocationContext,
                     history: $history,
                     status: MultiAgentStatus::Failed,
                     reason: $timeoutReason,
@@ -604,6 +611,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         }
 
         $result = $this->buildResult(
+            invocationContext: $options->invocationContext,
             history: $history,
             status: $failed === []
                 ? MultiAgentStatus::Completed
@@ -1532,6 +1540,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         ?Metrics $accumulatedMetrics = null,
         int $executionCount = 0,
         int $executionTimeMs = 0,
+        ?InvocationContext $invocationContext = null,
     ): GraphRunResult {
         if ($history === []) {
             throw new \RuntimeException(
@@ -1547,6 +1556,7 @@ final readonly class Graph implements MultiAgentOrchestrator
             totalNodes: count($this->nodes),
             executionCount: $executionCount,
             executionTime: $executionTimeMs,
+            invocationContext: $invocationContext,
             accumulatedUsage: $accumulatedUsage,
             accumulatedMetrics: $accumulatedMetrics,
         );

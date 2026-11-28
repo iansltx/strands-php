@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Middleware;
 
 use Strands\Agent\Agent;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
 use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
@@ -46,6 +47,7 @@ final class AgentStreamContext
         public array $messages,
         public StateStore $invocationState,
         private readonly array $interrupts,
+        public readonly ?InvocationContext $invocationContext = null,
     ) {
     }
 
@@ -63,6 +65,7 @@ final class AgentStreamContext
             messages: $messages === ContextField::Unchanged ? $this->messages : $messages,
             invocationState: $invocationState === ContextField::Unchanged ? $this->invocationState : $invocationState,
             interrupts: $this->interrupts,
+            invocationContext: $this->invocationContext,
         );
     }
 

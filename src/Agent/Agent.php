@@ -14,6 +14,7 @@ use Strands\Experimental\Checkpoint\CheckpointPosition;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\ContextWindowOverflowException;
 use Strands\Exceptions\JsonValidationError;
+use Strands\Exceptions\ModelException;
 use Strands\Exceptions\StructuredOutputError;
 use Strands\Exceptions\ToolException;
 use Strands\Handlers\CallbackHandler;
@@ -76,6 +77,7 @@ use Strands\Telemetry\EventLoopMetrics;
 use Strands\Telemetry\Trace;
 use Strands\Tools\StructuredOutputTool;
 use Strands\Tools\Tool;
+use Strands\Tools\ToolChoice;
 use Strands\Tools\ToolContext;
 use Strands\Tools\ToolRegistry;
 use Strands\Tools\ToolStreamEvent;
@@ -127,6 +129,8 @@ final class Agent implements AgentBase
     private bool $preservePendingOnCompletion = false;
 
     private ?StateStore $activeInvocationState = null;
+
+    private ?InvocationContext $activeInvocationContext = null;
 
     private ?string $modelInvocationId = null;
 
@@ -528,6 +532,7 @@ final class Agent implements AgentBase
         try {
             $invocationState = new StateStore($options !== null ? $options->invocationState : []);
             $this->activeInvocationState = $invocationState;
+            $this->activeInvocationContext = InvocationContext::resolve($options?->limits, $options?->invocationContext);
             $this->initializeCancellation($options?->cancellationSignal);
             $this->eventLoopMetrics->resetUsageMetrics();
             $currentInput = $input;
@@ -645,6 +650,11 @@ final class Agent implements AgentBase
             $this->initializeCancellation($pendingInvocation->options?->cancellationSignal);
             $invocationState = new StateStore($pendingInvocation->invocationState);
             $this->activeInvocationState = $invocationState;
+            $this->activeInvocationContext = $pendingInvocation->invocationContext
+                ?? InvocationContext::resolve(
+                    $pendingInvocation->options?->limits,
+                    $pendingInvocation->options?->invocationContext,
+                );
             $this->interruptState->resume($responses);
             $this->eventLoopMetrics->resetUsageMetrics();
             yield $this->emit(
@@ -749,6 +759,25 @@ final class Agent implements AgentBase
     }
 
     /**
+     * @param list<Message> $messages
+     * @return Generator<int, object, mixed, StreamResult>
+     */
+    private function streamModelCall(Model $model, array $messages, StreamOptions $options): Generator
+    {
+        $result = yield from (new CancellationAwareModelStream($model))->streamAggregated($messages, $options);
+        if ($result->metadata?->usage !== null) {
+            $usage = $result->metadata->usage;
+            $this->activeInvocationContext?->recordUsage($usage, $model->providerName(), $model->modelId());
+            $this->eventLoopMetrics->updateUsage($usage);
+        }
+        if ($result->metadata?->metrics !== null) {
+            $this->eventLoopMetrics->updateMetrics($result->metadata->metrics);
+        }
+
+        return $result;
+    }
+
+    /**
      * Stop at the next safe point, or let the current tool batch finish first.
      * Deferred cancellation does not set the signal and is a no-op on a plain-text turn.
      * Non-null messages replace earlier cancellation messages; null leaves them unchanged.
@@ -783,6 +812,11 @@ final class Agent implements AgentBase
     public function currentCancellationSignal(): ?CancellationSignal
     {
         return $this->invocationCancellation;
+    }
+
+    public function currentInvocationContext(): ?InvocationContext
+    {
+        return $this->activeInvocationContext;
     }
 
     /** @param array<string, mixed> $input */
@@ -1034,9 +1068,11 @@ final class Agent implements AgentBase
         $this->invocationCleanupDispatched = false;
         $this->activeInvocationState = $invocationState;
         $this->modelInvocationId = bin2hex(random_bytes(8));
+        $passMessages ??= $continuationMessages !== null && $input === '' ? [] : $this->passMessages($input);
         $beforeInvocation = new BeforeInvocationEvent(
             $this,
             $invocationState,
+            $passMessages,
         );
         $interrupts = $this->hooks->dispatch($beforeInvocation);
         if ($interrupts !== []) {
@@ -1049,6 +1085,7 @@ final class Agent implements AgentBase
                     input: $input,
                     options: $options,
                     invocationState: $invocationState->all(),
+                    invocationContext: $this->activeInvocationContext,
                 ),
             );
             yield $this->interruptEvent();
@@ -1076,7 +1113,6 @@ final class Agent implements AgentBase
         }
 
         $continuationEvent = $continuationMessages !== null ? $this->pendingContinuationEvent : null;
-        $passMessages ??= $continuationMessages !== null && $input === '' ? [] : $this->passMessages($input);
         $terminal = function (
             array $messages,
             StateStore $state,
@@ -1086,6 +1122,15 @@ final class Agent implements AgentBase
             $continuationMessages,
             $continuationEvent,
         ): Generator {
+            $limit = $this->activeInvocationContext?->reachedLimit();
+            if ($limit !== null) {
+                return $this->finalizeResult(
+                    $this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage(),
+                    $limit,
+                    $state,
+                );
+            }
+
             /** @var list<Message> $messages */
             if ($continuationMessages !== null) {
                 foreach (
@@ -1185,6 +1230,7 @@ final class Agent implements AgentBase
             messages: $messages,
             invocationState: $invocationState,
             interrupts: $interrupts,
+            invocationContext: $this->activeInvocationContext,
         );
 
         $terminal = function (mixed $context) use ($innerPass, &$passProducedResult, &$passCanResumeTools): Generator {
@@ -1270,6 +1316,7 @@ final class Agent implements AgentBase
                     invocationState: $invocationState,
                     lastMessage: $lastMessage,
                     resumedFrom: $reinterrupts,
+                    invocationContext: $this->activeInvocationContext,
                 ),
             );
             $unanswered = array_values(array_filter(
@@ -1288,6 +1335,7 @@ final class Agent implements AgentBase
                 invocationState: $invocationState,
                 interrupts: $unanswered,
                 metrics: $this->eventLoopMetrics,
+                invocationContext: $this->activeInvocationContext,
             );
         }
     }
@@ -1330,6 +1378,8 @@ final class Agent implements AgentBase
                     lastMessage: $pendingInvocation->lastMessage ??
                         ($this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage()),
                     structuredOutput: $pendingInvocation->structuredOutput,
+                    resumingTurn: true,
+                    structuredOutputRetry: $pendingInvocation->structuredOutputRetry,
                 ),
                 'before_tool_call' => yield from $this->resumePendingToolCalls($pendingInvocation, $state),
                 default => throw new ConfigurationException(sprintf(
@@ -1417,6 +1467,7 @@ final class Agent implements AgentBase
             lastMessage: $pendingInvocation->lastMessage ?? $assistantMessage,
             structuredOutput: $pendingInvocation->structuredOutput,
             toolResults: $pendingInvocation->toolResults,
+            structuredOutputRetry: $pendingInvocation->structuredOutputRetry,
         );
 
         if ($toolResults instanceof AgentResult) {
@@ -1438,10 +1489,9 @@ final class Agent implements AgentBase
         $toolResultMessage = new Message(Role::User, $toolResults);
         yield $this->appendMessageEvent($toolResultMessage, $invocationState);
 
-        $structuredMessage = $this->structuredOutputMessage(
-            $assistantMessage,
-            $toolResults,
-        );
+        $structuredMessage = $pendingInvocation->structuredOutputRequest === null
+            ? null
+            : $this->structuredOutputMessage($assistantMessage, $toolResults);
         if ($this->deferredCancel || $this->isCancelled()) {
             $structuredOutput = $pendingInvocation->structuredOutput;
             if ($structuredMessage instanceof Message) {
@@ -1487,6 +1537,7 @@ final class Agent implements AgentBase
             invocationState: $invocationState,
             lastMessage: $toolResultMessage,
             structuredOutput: $pendingInvocation->structuredOutput,
+            structuredOutputRetry: $pendingInvocation->structuredOutputRetry,
         );
     }
 
@@ -1498,6 +1549,8 @@ final class Agent implements AgentBase
         StateStore $invocationState,
         Message $lastMessage,
         mixed $structuredOutput,
+        bool $resumingTurn = false,
+        bool $structuredOutputRetry = false,
     ): Generator {
         $useNativeStructuredOutput = $this->useNativeStructuredOutput(
             $options,
@@ -1512,16 +1565,17 @@ final class Agent implements AgentBase
         $this->applyCheckpointResume();
 
         for ($iteration = $startIteration; $iteration <= $this->config->maxIterations; $iteration++) {
-            $limitReason = $options?->limits?->reached($this->eventLoopMetrics->latestAgentInvocation());
-            if ($limitReason !== null) {
-                $stopReason = $limitReason;
-                break;
-            }
-
             if ($this->isCancelled()) {
                 $lastMessage = Message::assistant($this->cancelMessage ?? 'Cancelled by user');
                 yield $this->appendMessageEvent($lastMessage, $invocationState);
                 $stopReason = StopReason::Cancelled;
+                break;
+            }
+
+            $limitReason = $resumingTurn ? null : $this->activeInvocationContext?->takeTurn();
+            $resumingTurn = false;
+            if ($limitReason !== null) {
+                $stopReason = $limitReason;
                 break;
             }
 
@@ -1539,6 +1593,7 @@ final class Agent implements AgentBase
                 && $lastMessage->toolUses() !== [];
             $result = new StreamResult($lastMessage, StopReason::ToolUse);
             $modelAttempt = 1;
+            $emptyToolUseAttempts = 0;
             while (!$replayToolUse) {
                 if ($this->isCancelled()) {
                     $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
@@ -1554,7 +1609,9 @@ final class Agent implements AgentBase
                     sessionId: $this->sessionId(),
                     cancellationSignal: $this->currentCancellationSignal(),
                     toolSpecs: $registry->specs(),
-                    toolChoice: $options?->toolChoice,
+                    toolChoice: $structuredOutputRetry && !$useNativeStructuredOutput
+                        ? ToolChoice::tool(StructuredOutputTool::NAME)
+                        : $options?->toolChoice,
                     modelState: $this->modelState,
                     structuredOutput: $useNativeStructuredOutput ? $structuredOutputRequest : null,
                     invocationId: $this->modelInvocationId,
@@ -1642,6 +1699,8 @@ final class Agent implements AgentBase
                             structuredOutputRequest: $structuredOutputRequest,
                             lastMessage: $lastMessage,
                             structuredOutput: $structuredOutput,
+                            invocationContext: $this->activeInvocationContext,
+                            structuredOutputRetry: $structuredOutputRetry,
                         ),
                     );
                     $this->eventLoopMetrics->endCycle(
@@ -1705,6 +1764,7 @@ final class Agent implements AgentBase
                                 projectedInputTokens: $beforeModelCall->projectedInputTokens,
                                 dynamicTrailingBlocks: $dynamicTrailingBlocks,
                                 structuredOutputRequest: $streamOptions->structuredOutput,
+                                invocationContext: $this->activeInvocationContext,
                             ),
                             // With middleware registered, provider preparation and option
                             // materialization move into the terminal so a context transformed by
@@ -1737,13 +1797,15 @@ final class Agent implements AgentBase
                                 );
                                 $context->model->prepareModelCall($context->messages, $resolved);
 
-                                return yield from (new CancellationAwareModelStream($context->model))->streamAggregated(
+                                return yield from $this->streamModelCall(
+                                    $context->model,
                                     $context->messages,
                                     $resolved,
                                 );
                             },
                         )
-                        : (new CancellationAwareModelStream($this->model))->streamAggregated(
+                        : $this->streamModelCall(
+                            $this->model,
                             $beforeModelCall->messages,
                             $streamOptions,
                         );
@@ -1822,6 +1884,15 @@ final class Agent implements AgentBase
                     );
                 }
 
+                if ($result->stopReason === StopReason::ToolUse && $result->message->toolUses() === []) {
+                    if (++$emptyToolUseAttempts === 1) {
+                        $modelAttempt++;
+                        continue;
+                    }
+                    $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+                    throw new ModelException('Model stopped for tool use twice without returning a tool use block.');
+                }
+
                 break;
             }
 
@@ -1840,26 +1911,7 @@ final class Agent implements AgentBase
             $stopReason = $result->stopReason;
 
             if ($result->redaction !== null) {
-                $messages = $this->messages;
-                $originalMessage = $messages[count($messages) - 1];
-                $messages[count($messages) - 1] = new Message(
-                    Role::User,
-                    [new TextBlock($result->redaction['userMessage'])],
-                    $originalMessage->metadata,
-                    $originalMessage->trackingId,
-                );
-                $this->messages = array_map($this->withMessageId(...), array_values($messages));
-                if ($this->config->sessionManager instanceof LifecycleSessionManager) {
-                    $this->config->sessionManager->onRedaction($this, $this->messages[count($this->messages) - 1]);
-                }
-                $this->autoSyncSession();
-            }
-
-            if ($result->metadata?->usage !== null) {
-                $this->eventLoopMetrics->updateUsage($result->metadata->usage);
-            }
-            if ($result->metadata?->metrics !== null) {
-                $this->eventLoopMetrics->updateMetrics($result->metadata->metrics);
+                $this->redactLastUserMessage($result->redaction['userMessage']);
             }
 
             if (
@@ -1877,24 +1929,35 @@ final class Agent implements AgentBase
                 );
                 if ($parseResult->valid) {
                     $structuredOutput = $parseResult->value;
-                } elseif ($this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration)) {
+                } else {
+                    if ($structuredOutputRetry || $useNativeStructuredOutput) {
+                        $this->activeInvocationContext?->recordStructuredOutputFailure();
+                    }
+                    $limitReason = $this->activeInvocationContext?->reachedLimit();
+                    if ($limitReason !== null) {
+                        $stopReason = $limitReason;
+                        $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+                        break;
+                    }
+                    if (!$this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration)) {
+                        $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+                        throw new StructuredOutputError(
+                            $parseResult->error ?? 'Structured output did not match the schema.',
+                        );
+                    }
                     $retryMessage = $this->structuredOutputRetryMessage(
                         $structuredOutputRequest,
                         $parseResult,
                     );
                     yield $this->appendMessageEvent($retryMessage, $invocationState);
                     $lastMessage = $retryMessage;
+                    $structuredOutputRetry = true;
                     $this->eventLoopMetrics->endCycle(
                         $cycleStartTime,
                         $cycleTrace,
                         $cycleAttributes,
                     );
                     continue;
-                }
-                if (!$parseResult->valid) {
-                    throw new StructuredOutputError(
-                        $parseResult->error ?? "Structured output did not match the schema.",
-                    );
                 }
                 $lastMessage = $assistantMessage;
                 $this->eventLoopMetrics->endCycle(
@@ -1906,6 +1969,9 @@ final class Agent implements AgentBase
             }
 
             if (!$replayToolUse) {
+                if ($structuredOutputRetry && !$useNativeStructuredOutput && $this->structuredOutputToolIds($assistantMessage) === []) {
+                    $this->activeInvocationContext?->recordStructuredOutputFailure();
+                }
                 yield $this->appendMessageEvent($assistantMessage, $invocationState);
                 $assistantMessage = $this->messages[count($this->messages) - 1];
                 $lastMessage = $assistantMessage;
@@ -1938,6 +2004,7 @@ final class Agent implements AgentBase
                 iteration: $iteration,
                 lastMessage: $lastMessage,
                 structuredOutput: $structuredOutput,
+                structuredOutputRetry: $structuredOutputRetry,
             );
 
             if ($toolResults instanceof AgentResult) {
@@ -1954,10 +2021,9 @@ final class Agent implements AgentBase
             yield $this->appendMessageEvent($toolResultMessage, $invocationState);
             $lastMessage = $toolResultMessage;
 
-            $structuredMessage = $this->structuredOutputMessage(
-                $assistantMessage,
-                $toolResults,
-            );
+            $structuredMessage = $structuredOutputRequest === null
+                ? null
+                : $this->structuredOutputMessage($assistantMessage, $toolResults);
             if ($this->deferredCancel || $this->isCancelled()) {
                 if ($structuredMessage instanceof Message) {
                     $parseResult = $this->extractStructuredOutput($structuredMessage, $structuredOutputRequest);
@@ -2045,6 +2111,7 @@ final class Agent implements AgentBase
         Message $lastMessage,
         mixed $structuredOutput,
         array $toolResults = [],
+        bool $structuredOutputRetry = false,
     ): Generator {
         unset($lastMessage);
         $this->toolBatchSkipped = false;
@@ -2063,6 +2130,8 @@ final class Agent implements AgentBase
                 structuredOutput: $structuredOutput,
                 toolResults: $toolResults,
                 remainingToolUses: $toolUses,
+                invocationContext: $this->activeInvocationContext,
+                structuredOutputRetry: $structuredOutputRetry,
             ));
             yield $this->interruptEvent();
 
@@ -2083,6 +2152,7 @@ final class Agent implements AgentBase
             $structuredOutputRequest,
             $iteration,
             $structuredOutput,
+            $structuredOutputRetry,
             &$completedResults,
         ): Generator {
             while (true) {
@@ -2116,6 +2186,8 @@ final class Agent implements AgentBase
                             structuredOutput: $structuredOutput,
                             toolResults: array_values($completedToolResults),
                             remainingToolUses: array_values(array_slice($toolUses, $index)),
+                            invocationContext: $this->activeInvocationContext,
+                            structuredOutputRetry: $structuredOutputRetry,
                         ),
                     );
                     $this->closeInterruptedToolAttempt(
@@ -2135,6 +2207,7 @@ final class Agent implements AgentBase
                         structuredOutput: $structuredOutput,
                         interrupts: $this->interruptState->all(),
                         metrics: $this->eventLoopMetrics,
+                        invocationContext: $this->activeInvocationContext,
                     );
                 }
 
@@ -2149,6 +2222,9 @@ final class Agent implements AgentBase
                 $cancel = $beforeToolCall->cancel !== false
                     ? $beforeToolCall->cancel
                     : $beforeToolCall->cancelTool;
+                if ($this->isCancelled()) {
+                    $cancel = 'Tool execution cancelled';
+                }
                 $cancelMessage = null;
                 $toolStartedAt = $this->eventLoopMetrics->now();
                 $toolTrace = new Trace(
@@ -2179,6 +2255,7 @@ final class Agent implements AgentBase
                                     invocationState: $invocationState,
                                     cancelSignal: $this->currentCancellationSignal(),
                                     interruptState: $this->interruptState,
+                                    invocationContext: $this->activeInvocationContext,
                                 ),
                                 // Execution follows the (possibly replaced) tool use and tool
                                 // from the context, so middleware can rewrite inputs or mock a
@@ -2218,6 +2295,8 @@ final class Agent implements AgentBase
                             structuredOutput: $structuredOutput,
                             toolResults: array_values($completedToolResults),
                             remainingToolUses: array_values(array_slice($toolUses, $index)),
+                            invocationContext: $this->activeInvocationContext,
+                            structuredOutputRetry: $structuredOutputRetry,
                         ),
                     );
                     $this->closeInterruptedToolAttempt(
@@ -2238,6 +2317,7 @@ final class Agent implements AgentBase
                         structuredOutput: $structuredOutput,
                         interrupts: $this->interruptState->all(),
                         metrics: $this->eventLoopMetrics,
+                        invocationContext: $this->activeInvocationContext,
                     );
                 }
 
@@ -2300,6 +2380,14 @@ final class Agent implements AgentBase
 
         if ($results instanceof AgentResult) {
             return $this->finalizeResult($assistantMessage, StopReason::Interrupt, $invocationState, $structuredOutput);
+        }
+
+        if (
+            $structuredOutputRequest !== null && !$this->isCancelled()
+            && $this->structuredOutputToolIds($assistantMessage) !== []
+            && $this->structuredOutputMessage($assistantMessage, $results) === null
+        ) {
+            $this->activeInvocationContext?->recordStructuredOutputFailure();
         }
 
         if ($afterTools->endTurn !== false && $afterTools->endTurn !== []) {
@@ -2368,6 +2456,7 @@ final class Agent implements AgentBase
                 $invocationState,
                 $this->currentCancellationSignal(),
                 $this->interruptState,
+                $this->activeInvocationContext,
             ),
         );
         foreach ($generator as $toolEvent) {
@@ -2606,6 +2695,7 @@ final class Agent implements AgentBase
             state: $state,
             checkpoint: $checkpoint,
             cancelSignalSet: $this->isCancelled(),
+            invocationContext: $this->activeInvocationContext,
         );
         $this->preservePendingOnCompletion = $preservePending;
 
@@ -2645,7 +2735,10 @@ final class Agent implements AgentBase
         $this->autoSyncSession();
 
         $result = $afterInvocation->result ?? $agentResult;
-        if ($result->cancelSignalSet === $this->isCancelled()) {
+        if (
+            $result->cancelSignalSet === $this->isCancelled()
+            && $result->invocationContext === $this->activeInvocationContext
+        ) {
             return $result;
         }
 
@@ -2662,6 +2755,7 @@ final class Agent implements AgentBase
             projectedContextSize: $result->projectedContextSize,
             checkpoint: $result->checkpoint,
             cancelSignalSet: $this->isCancelled(),
+            invocationContext: $this->activeInvocationContext,
         );
     }
 
@@ -2801,16 +2895,28 @@ final class Agent implements AgentBase
         Message $assistantMessage,
         array $toolResults,
     ): ?Message {
-        $toolUses = $assistantMessage->toolUses();
-        if (count($toolUses) !== 1 || count($toolResults) !== 1) {
-            return null;
+        $ids = $this->structuredOutputToolIds($assistantMessage);
+
+        foreach ($toolResults as $result) {
+            if (isset($ids[$result->toolUseId]) && $result->status === 'success') {
+                return new Message(Role::Assistant, $result->content);
+            }
         }
 
-        if ($toolUses[0]->name !== StructuredOutputTool::NAME || $toolResults[0]->status !== 'success') {
-            return null;
+        return null;
+    }
+
+    /** @return array<string, true> */
+    private function structuredOutputToolIds(Message $message): array
+    {
+        $ids = [];
+        foreach ($message->toolUses() as $toolUse) {
+            if ($toolUse->name === StructuredOutputTool::NAME) {
+                $ids[$toolUse->toolUseId] = true;
+            }
         }
 
-        return new Message(Role::Assistant, $toolResults[0]->content);
+        return $ids;
     }
 
     private function extractStructuredOutput(
@@ -2943,7 +3049,7 @@ final class Agent implements AgentBase
         return $inflight->result;
     }
 
-    /** @return array{cancelled: bool, deferredCancel: bool, cancelMessage: ?string, cancellation: ?CancellationToken, cleanup: bool, preservePending: bool, state: ?StateStore} */
+    /** @return array{cancelled: bool, deferredCancel: bool, cancelMessage: ?string, cancellation: ?CancellationToken, cleanup: bool, preservePending: bool, state: ?StateStore, context: ?InvocationContext} */
     private function enterInvocation(): array
     {
         $frame = [
@@ -2954,6 +3060,7 @@ final class Agent implements AgentBase
             'cleanup' => $this->invocationCleanupDispatched,
             'preservePending' => $this->preservePendingOnCompletion,
             'state' => $this->activeInvocationState,
+            'context' => $this->activeInvocationContext,
         ];
         // Unsafe reentry gets its own cancellation frame; the outer invocation is
         // restored on exit. Idle immediate cancellation still applies to the next call.
@@ -2970,7 +3077,7 @@ final class Agent implements AgentBase
         return $frame;
     }
 
-    /** @param array{cancelled: bool, deferredCancel: bool, cancelMessage: ?string, cancellation: ?CancellationToken, cleanup: bool, preservePending: bool, state: ?StateStore} $frame */
+    /** @param array{cancelled: bool, deferredCancel: bool, cancelMessage: ?string, cancellation: ?CancellationToken, cleanup: bool, preservePending: bool, state: ?StateStore, context: ?InvocationContext} $frame */
     private function leaveInvocation(array $frame): void
     {
         if ($this->concurrency->mode() === ConcurrentInvocationMode::Throw) {
@@ -2985,6 +3092,7 @@ final class Agent implements AgentBase
             $this->invocationCleanupDispatched = $frame['cleanup'];
             $this->preservePendingOnCompletion = $frame['preservePending'];
             $this->activeInvocationState = $frame['state'];
+            $this->activeInvocationContext = $frame['context'];
 
             return;
         }
@@ -2994,6 +3102,7 @@ final class Agent implements AgentBase
         $this->cancelMessage = null;
         $this->invocationCancellation = null;
         $this->activeInvocationState = null;
+        $this->activeInvocationContext = null;
     }
 
     private function unwrapToolResult(ToolResultBlock $result): mixed
@@ -3019,11 +3128,46 @@ final class Agent implements AgentBase
      */
     private function passMessages(string|ContentBlock|array $input): array
     {
-        if (is_array($input) && !array_is_list($input)) {
+        if ($input === [] || (is_array($input) && !array_is_list($input))) {
             return [];
         }
 
-        return Continuation::normalize($input);
+        $messages = Continuation::normalize($input);
+        foreach ($messages as $message) {
+            if (
+                $message->role === Role::User
+                && array_all(
+                    $message->content,
+                    static fn(ContentBlock $block): bool => $block instanceof TextBlock
+                        && preg_match('/^\s*$/uD', $block->text) === 1,
+                )
+            ) {
+                throw new \InvalidArgumentException(
+                    'Input prompt is blank. Provide non-blank text or at least one non-text content block.',
+                );
+            }
+        }
+
+        return $messages;
+    }
+
+    private function redactLastUserMessage(string $text): void
+    {
+        for ($index = count($this->messages) - 1; $index >= 0; $index--) {
+            $message = $this->messages[$index];
+            if ($message->role !== Role::User) {
+                continue;
+            }
+
+            $redacted = new Message(Role::User, [new TextBlock($text)], $message->metadata, $message->trackingId);
+            array_splice($this->messages, $index, 1, [$redacted]);
+            if ($this->config->sessionManager instanceof LifecycleSessionManager) {
+                $this->config->sessionManager->onRedaction($this, $redacted);
+            }
+            $this->autoSyncSession();
+
+            return;
+        }
     }
 
     private static function resolveModel(Model|string $model): Model

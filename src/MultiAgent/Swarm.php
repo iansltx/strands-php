@@ -6,6 +6,7 @@ namespace Strands\MultiAgent;
 
 use Generator;
 use Strands\Agent\Agent;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
@@ -277,6 +278,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
+        $options = ExecutionSupport::sharedRequestOptions($options);
         // Lifecycle hooks run before the run consumes restored state, mirroring upstream
         // `5d5ffd2b`: the before-invocation event is dispatched before the orchestrator reads
         // its in-memory state, so a snapshot session manager restores the persisted state
@@ -350,6 +352,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $shared,
                     $accounting,
                     $startedAt,
+                    $options->invocationContext,
                     $this->event("multiAgentRepetitiveHandoff", [
                         "reason" => $reason,
                     ]),
@@ -371,6 +374,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $shared,
                     $accounting,
                     $startedAt,
+                    $options->invocationContext,
                     $this->event("multiAgentTimeout", [
                         "scope" => "overall",
                         "reason" => $reason,
@@ -478,6 +482,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $shared,
                     $accounting,
                     $startedAt,
+                    $options->invocationContext,
                 ),
             );
 
@@ -505,6 +510,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $shared,
                     $accounting,
                     $startedAt,
+                    $options->invocationContext,
                     $this->event("multiAgentNodeTimeout", [
                         "memberId" => $currentMemberId,
                         "nodeId" => $currentMemberId,
@@ -534,6 +540,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $shared,
                     $accounting,
                     $startedAt,
+                    $options->invocationContext,
                     $interrupted,
                 );
             }
@@ -550,6 +557,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $shared,
                     $accounting,
                     $startedAt,
+                    $options->invocationContext,
                     $this->event("multiAgentTimeout", [
                         "scope" => "overall",
                         "reason" => $reason,
@@ -581,6 +589,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $shared,
                     $accounting,
                     $startedAt,
+                    $options->invocationContext,
                 );
             }
 
@@ -620,6 +629,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
             $shared,
             $accounting,
             $startedAt,
+            $options->invocationContext,
             $this->event("multiAgentMaxSteps", [
                 "maxSteps" => $this->maxSteps,
                 "reason" => $reason,
@@ -648,6 +658,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         SharedContext $shared,
         AccountingSnapshot $accounting,
         float $startedAt,
+        ?InvocationContext $invocationContext,
         ?MultiAgentEvent $detail = null,
     ): Generator {
         $result = $this->result(
@@ -659,6 +670,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
             $shared,
             $accounting,
             $startedAt,
+            $invocationContext,
         );
 
         // Commit the final result before the after-invocation hooks run, so snapshot
@@ -1467,6 +1479,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         SharedContext $shared,
         AccountingSnapshot $accounting,
         float $startedAt,
+        ?InvocationContext $invocationContext,
     ): SwarmResult {
         return new SwarmResult(
             results: $history,
@@ -1475,6 +1488,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
             status: $status,
             reason: $reason,
             shared: $shared,
+            invocationContext: $invocationContext,
             accumulatedUsage: $accounting->usage,
             accumulatedMetrics: $accounting->metrics,
             executionCount: $accounting->executionCount,

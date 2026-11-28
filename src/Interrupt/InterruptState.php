@@ -58,13 +58,21 @@ final class InterruptState implements \JsonSerializable
             throw new \LogicException('Agent is not waiting for interrupt responses.');
         }
 
-        foreach ($this->normalizeResponses($responses) as $interruptId => $response) {
+        $normalized = $this->normalizeResponses($responses);
+        foreach ($normalized as $interruptId => $response) {
             if (!isset($this->interrupts[$interruptId])) {
                 throw new \InvalidArgumentException(
                     sprintf('Unknown interrupt "%s".', $interruptId),
                 );
             }
+            if ($response === null) {
+                throw new \InvalidArgumentException(
+                    sprintf('Interrupt "%s" requires a non-null response.', $interruptId),
+                );
+            }
+        }
 
+        foreach ($normalized as $interruptId => $response) {
             $this->interrupts[$interruptId]->response = $response;
         }
     }

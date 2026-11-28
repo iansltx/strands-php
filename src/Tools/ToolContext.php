@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Tools;
 
 use Strands\Agent\Agent;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
 use Strands\Agent\CancellationSignal;
 use Strands\Interrupt\Interrupt;
@@ -21,6 +22,7 @@ final readonly class ToolContext
         public StateStore $invocationState,
         public ?CancellationSignal $cancellationSignal = null,
         public ?InterruptState $interruptState = null,
+        public ?InvocationContext $invocationContext = null,
     ) {
     }
 

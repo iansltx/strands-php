@@ -24,6 +24,7 @@ final readonly class InvokeOptions
         public ?Limits $limits = null,
         public ?CancellationSignal $cancellationSignal = null,
         public mixed $idempotencyToken = null,
+        public ?InvocationContext $invocationContext = null,
     ) {
     }
 }

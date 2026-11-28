@@ -7,6 +7,7 @@ namespace Strands\MultiAgent;
 use Generator;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentResult;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
@@ -411,6 +412,26 @@ final class ExecutionSupport
             useNativeStructuredOutput: $options === null
                 ? true
                 : $options->useNativeStructuredOutput,
+            limits: $options?->limits,
+            cancellationSignal: $options?->cancellationSignal,
+            idempotencyToken: $options?->idempotencyToken,
+            invocationContext: $options?->invocationContext,
+        );
+    }
+
+    /** Open one request for the graph or swarm and forward it to all members. */
+    public static function sharedRequestOptions(?InvokeOptions $options): InvokeOptions
+    {
+        return new InvokeOptions(
+            tools: $options?->tools,
+            toolChoice: $options?->toolChoice,
+            structuredOutputSchema: $options?->structuredOutputSchema,
+            invocationState: $options->invocationState ?? [],
+            structuredOutputPrompt: $options?->structuredOutputPrompt,
+            useNativeStructuredOutput: $options->useNativeStructuredOutput ?? true,
+            cancellationSignal: $options?->cancellationSignal,
+            idempotencyToken: $options?->idempotencyToken,
+            invocationContext: InvocationContext::resolve($options?->limits, $options?->invocationContext),
         );
     }
 

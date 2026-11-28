@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Hooks;
 
 use Strands\Agent\Agent;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
 use Strands\Messages\Message;
 use Strands\Models\Model;
@@ -12,6 +13,8 @@ use Strands\Models\Model;
 final class BeforeModelCallEvent extends HookEvent implements ContinuationHost
 {
     use AcceptsContinuation;
+
+    public readonly ?InvocationContext $invocationContext;
 
     /** @param list<Message> $messages */
     public function __construct(
@@ -23,5 +26,6 @@ final class BeforeModelCallEvent extends HookEvent implements ContinuationHost
         public bool|string $cancel = false,
         public int $dynamicTrailingBlocks = 0,
     ) {
+        $this->invocationContext = $agent->currentInvocationContext();
     }
 }

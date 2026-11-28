@@ -182,6 +182,24 @@ abstract class Model
         return is_string($modelId) ? $modelId : null;
     }
 
+    public function providerName(): ?string
+    {
+        return match (static::class) {
+            AnthropicModel::class => 'anthropic',
+            BedrockModel::class => 'bedrock',
+            GeminiModel::class => 'google',
+            LiteLLMModel::class => 'litellm',
+            LlamaApiModel::class => 'llamaapi',
+            LlamaCppModel::class => 'llamacpp',
+            MistralModel::class => 'mistral',
+            OllamaModel::class => 'ollama',
+            OpenAIModel::class, OpenAIResponsesModel::class => 'openai',
+            SageMakerModel::class => 'sagemaker',
+            WriterModel::class => 'writer',
+            default => null,
+        };
+    }
+
     public function contextWindowLimit(): ?int
     {
         $limit = $this->configValue("contextWindowLimit", "context_window_limit");

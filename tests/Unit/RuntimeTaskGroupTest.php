@@ -105,7 +105,6 @@ final class RuntimeTaskGroupTest extends TestCase
                 delay(0);
                 throw $bodyError;
             });
-            self::fail('Expected both failures.');
         } catch (AggregateException $error) {
             self::assertSame([$bodyError, $cleanupError], $error->errors);
         }

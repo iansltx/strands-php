@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Middleware;
 
 use Strands\Agent\Agent;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
@@ -45,6 +46,7 @@ final class InvokeModelContext
         public ?int $projectedInputTokens = null,
         public int $dynamicTrailingBlocks = 0,
         public ?StructuredOutputRequest $structuredOutputRequest = null,
+        public readonly ?InvocationContext $invocationContext = null,
     ) {
     }
 
@@ -77,6 +79,7 @@ final class InvokeModelContext
             projectedInputTokens: $projectedInputTokens === ContextField::Unchanged ? $this->projectedInputTokens : $projectedInputTokens,
             dynamicTrailingBlocks: $dynamicTrailingBlocks === ContextField::Unchanged ? $this->dynamicTrailingBlocks : $dynamicTrailingBlocks,
             structuredOutputRequest: $structuredOutputRequest === ContextField::Unchanged ? $this->structuredOutputRequest : $structuredOutputRequest,
+            invocationContext: $this->invocationContext,
         );
     }
 

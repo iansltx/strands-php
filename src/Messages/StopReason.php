@@ -16,6 +16,7 @@ enum StopReason: string
     case LimitTurns = 'limit_turns';
     case LimitTotalTokens = 'limit_total_tokens';
     case LimitOutputTokens = 'limit_output_tokens';
+    case LimitStructuredOutputAttempts = 'limit_structured_output_attempts';
     case MaxTokens = 'maxTokens';
     case StopSequence = 'stopSequence';
     case ToolUse = 'toolUse';
@@ -35,6 +36,7 @@ enum StopReason: string
             'limit_turns', 'limitTurns' => self::LimitTurns,
             'limit_total_tokens', 'limitTotalTokens' => self::LimitTotalTokens,
             'limit_output_tokens', 'limitOutputTokens' => self::LimitOutputTokens,
+            'limit_structured_output_attempts', 'limitStructuredOutputAttempts' => self::LimitStructuredOutputAttempts,
             default => self::EndTurn,
         };
     }

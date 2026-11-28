@@ -194,6 +194,11 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
         return $this->activeModel()->modelId();
     }
 
+    public function providerName(): ?string
+    {
+        return $this->activeModel()->providerName();
+    }
+
     /** @return array<string, mixed> */
     public function getConfig(): array
     {

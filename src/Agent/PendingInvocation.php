@@ -36,6 +36,8 @@ final readonly class PendingInvocation
         public array $toolResults = [],
         public array $remainingToolUses = [],
         public ?PendingInvocation $resumedFrom = null,
+        public ?InvocationContext $invocationContext = null,
+        public bool $structuredOutputRetry = false,
     ) {
     }
 }

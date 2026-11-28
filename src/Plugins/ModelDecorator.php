@@ -38,6 +38,16 @@ abstract class ModelDecorator extends Model
         return $this->inner->modelId();
     }
 
+    public function providerName(): ?string
+    {
+        return $this->inner->providerName();
+    }
+
+    public function supportsStructuredOutput(): bool
+    {
+        return $this->inner->supportsStructuredOutput();
+    }
+
     public function contextWindowLimit(): ?int
     {
         return $this->inner->contextWindowLimit();

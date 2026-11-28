@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Middleware;
 
 use Strands\Agent\Agent;
+use Strands\Agent\InvocationContext;
 use Strands\Agent\CancellationSignal;
 use Strands\Agent\StateStore;
 use Strands\Interrupt\Interrupt;
@@ -48,6 +49,7 @@ final class ExecuteToolContext
          * call instead of taking a snapshot.
          */
         private readonly InterruptState $interruptState,
+        public readonly ?InvocationContext $invocationContext = null,
     ) {
     }
 
@@ -64,6 +66,7 @@ final class ExecuteToolContext
             invocationState: $invocationState === ContextField::Unchanged ? $this->invocationState : $invocationState,
             cancelSignal: $this->cancelSignal,
             interruptState: $this->interruptState,
+            invocationContext: $this->invocationContext,
         );
     }
 

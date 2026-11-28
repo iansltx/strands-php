@@ -38,6 +38,7 @@ final readonly class AgentResult implements \JsonSerializable
         public ?Checkpoint $checkpoint = null,
         // Snapshot of the actual signal, not a cooperative stop; invocation cleanup clears the live signal.
         public bool $cancelSignalSet = false,
+        public ?InvocationContext $invocationContext = null,
     ) {
         $this->message = $lastMessage;
         $this->metrics = $metrics ?? new EventLoopMetrics();

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\MultiAgent;
 
 use Strands\Agent\AgentResult;
+use Strands\Agent\InvocationContext;
 use Strands\Models\Metrics;
 use Strands\Models\Usage;
 
@@ -37,6 +38,7 @@ final readonly class SwarmResult implements MultiAgentRunResult, MultiAgentAccou
         public int $executionTime = 0,
         private Usage $accumulatedUsage = new Usage(),
         private Metrics $accumulatedMetrics = new Metrics(0.0),
+        public ?InvocationContext $invocationContext = null,
     ) {
         if ($results === []) {
             throw new \InvalidArgumentException(

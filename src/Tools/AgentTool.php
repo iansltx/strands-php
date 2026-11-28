@@ -82,7 +82,11 @@ final class AgentTool implements Tool
         try {
             $result = $this->agent->invoke(
                 $prompt,
-                new InvokeOptions(invocationState: $context->invocationState->all()),
+                new InvokeOptions(
+                    invocationState: $context->invocationState->all(),
+                    cancellationSignal: $context->cancellationSignal,
+                    invocationContext: $context->invocationContext,
+                ),
             );
             $context->invocationState->replace($result->invocationState);
             if ($result->stopReason === StopReason::Cancelled && $result->cancelSignalSet) {

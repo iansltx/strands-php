@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\MultiAgent;
 
 use Strands\Agent\AgentResult;
+use Strands\Agent\InvocationContext;
 use Strands\Models\Metrics;
 use Strands\Models\Usage;
 
@@ -33,6 +34,7 @@ final readonly class GraphRunResult implements MultiAgentRunResult, MultiAgentAc
         public int $executionTime = 0,
         ?Usage $accumulatedUsage = null,
         ?Metrics $accumulatedMetrics = null,
+        public ?InvocationContext $invocationContext = null,
     ) {
         if ($steps === []) {
             throw new \InvalidArgumentException(
