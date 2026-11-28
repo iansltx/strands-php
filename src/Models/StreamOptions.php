@@ -26,4 +26,19 @@ final readonly class StreamOptions
         public ?string $invocationId = null,
     ) {
     }
+
+    public function withDynamicTrailingBlocks(int $dynamicTrailingBlocks): self
+    {
+        return new self(
+            systemPrompt: $this->systemPrompt,
+            toolSpecs: $this->toolSpecs,
+            toolChoice: $this->toolChoice,
+            modelState: $this->modelState,
+            structuredOutput: $this->structuredOutput,
+            sessionId: $this->sessionId,
+            dynamicTrailingBlocks: $dynamicTrailingBlocks,
+            cancellationSignal: $this->cancellationSignal,
+            invocationId: $this->invocationId,
+        );
+    }
 }

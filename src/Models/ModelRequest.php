@@ -8,8 +8,10 @@ use Strands\Messages\AudioBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
+use Strands\Messages\InjectedBlock;
 use Strands\Messages\Message;
 use Strands\Messages\ReasoningBlock;
+use Strands\Messages\Role;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\VideoBlock;
@@ -22,13 +24,29 @@ final class ModelRequest
      * @param list<Message> $messages
      * @return list<Message>
      */
-    public static function prepare(Model $model, array $messages): array
+    public static function prepare(Model $model, array $messages, int &$dynamicTrailingBlocks = 0): array
     {
         $capabilities = null;
+        $latestUser = null;
+        for ($index = count($messages) - 1; $index >= 0; $index--) {
+            if ($messages[$index]->role === Role::User) {
+                $latestUser = $index;
+                break;
+            }
+        }
         foreach ($messages as $index => $message) {
             $content = [];
-            foreach ($message->content as $block) {
-                if ($block instanceof ReasoningBlock && $block->providerData !== null) {
+            foreach ($message->content as $position => $block) {
+                if ($block instanceof InjectedBlock) {
+                    $capabilities ??= $model->modelInfo()->capabilities;
+                    if ($capabilities->temporaryMessages === true) {
+                        $content[] = $block;
+                    } elseif ($index === $latestUser) {
+                        $dynamicTrailingBlocks = max($dynamicTrailingBlocks, count($message->content) - $position);
+                        $separator = $content !== [] && !str_starts_with($block->text, "\n") ? "\n\n" : '';
+                        $content[] = new TextBlock($separator . $block->text);
+                    }
+                } elseif ($block instanceof ReasoningBlock && $block->providerData !== null) {
                     $capabilities ??= $model->modelInfo()->capabilities;
                     $candidate = $block->forProvider($capabilities->reasoningProvider);
                     if ($candidate !== null) {

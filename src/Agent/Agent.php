@@ -765,8 +765,13 @@ final class Agent implements AgentBase
      */
     private function streamModelCall(Model $model, array $messages, StreamOptions $options): Generator
     {
+        $dynamicTrailingBlocks = $options->dynamicTrailingBlocks;
+        $messages = ModelRequest::prepare($model, $messages, $dynamicTrailingBlocks);
+        if ($dynamicTrailingBlocks > $options->dynamicTrailingBlocks) {
+            $options = $options->withDynamicTrailingBlocks($dynamicTrailingBlocks);
+        }
         $result = yield from (new CancellationAwareModelStream($model))->streamAggregated(
-            ModelRequest::prepare($model, $messages),
+            $messages,
             $options,
         );
         if ($result->metadata?->usage !== null) {

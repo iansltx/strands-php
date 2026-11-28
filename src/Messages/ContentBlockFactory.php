@@ -17,6 +17,15 @@ final class ContentBlockFactory
             return new JsonBlock($data["json"]);
         }
 
+        if (array_key_exists("injected", $data)) {
+            $block = $data["injected"];
+            if (!is_array($block) || !is_string($block['text'] ?? null) || !is_string($block['source'] ?? null)) {
+                throw new \InvalidArgumentException('Injected content requires string text and source.');
+            }
+
+            return new InjectedBlock($block['text'], $block['source']);
+        }
+
         if (array_key_exists("toolUse", $data)) {
             /** @var array{toolUse: array<string, mixed>} $data */
             return ToolUseBlock::fromArray($data);

@@ -15,6 +15,7 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
+use Strands\Messages\InjectedBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
@@ -79,7 +80,11 @@ final class AnthropicModel extends Model
 
     protected function providerCapabilities(ModelInfo $known): ModelCapabilities
     {
-        return new ModelCapabilities(reasoningProvider: 'anthropic', temporaryMessages: false, serverSideSummary: false);
+        return new ModelCapabilities(
+            reasoningProvider: 'anthropic',
+            temporaryMessages: $known->capabilities->temporaryMessages ?? false,
+            serverSideSummary: false,
+        );
     }
 
     /** @param list<Message> $messages */
@@ -343,10 +348,19 @@ final class AnthropicModel extends Model
             }
         }
         $formatted = [];
+        $scopedSystems = [];
+        $temporary = $this->modelInfo()->capabilities->temporaryMessages === true;
         foreach ($messages as $index => $message) {
             $content = [];
             $marked = false;
+            $scoped = [];
             foreach ($message->content as $block) {
+                if ($block instanceof InjectedBlock) {
+                    if ($temporary && $message->role === Role::User) {
+                        $scoped[] = ['type' => 'text', 'text' => $block->text];
+                    }
+                    continue;
+                }
                 if ($block instanceof CachePointBlock) {
                     if ($cache === null || ($index === $lastUser && !$marked)) {
                         $marked = $this->attachCacheControl($content, $block->ttl ?? $cache?->ttlForMessages());
@@ -365,11 +379,25 @@ final class AnthropicModel extends Model
                 $this->attachCacheControl($content, $cache->ttlForMessages(), $dynamicTrailingBlocks);
             }
             if ($content !== []) {
+                if ($scoped !== []) {
+                    $scopedSystems[count($formatted)] = ['role' => 'system', 'content' => $scoped, 'clear_at' => 'next_user_message'];
+                }
                 $formatted[] = ["role" => $message->role->value, "content" => $content];
             }
         }
 
-        return $formatted;
+        if ($scopedSystems === []) {
+            return $formatted;
+        }
+        $request = [];
+        foreach ($formatted as $index => $message) {
+            $request[] = $message;
+            if (isset($scopedSystems[$index]) && ($formatted[$index + 1]['role'] ?? null) !== 'user') {
+                $request[] = $scopedSystems[$index];
+            }
+        }
+
+        return $request;
     }
 
     /** @param list<array<string, mixed>> $blocks */

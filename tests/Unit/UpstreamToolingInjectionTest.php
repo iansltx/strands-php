@@ -9,6 +9,8 @@ use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Injection\InjectionContext;
 use Strands\Injection\InjectionTrigger;
+use Strands\Hooks\AfterModelCallEvent;
+use Strands\Messages\InjectedBlock;
 use Strands\Messages\Message;
 use Strands\Tests\Fixtures\UpstreamInjectionRecordingModel;
 use Strands\Tools\FunctionTool;
@@ -16,7 +18,7 @@ use Strands\VendedPlugins\ContextInjector;
 
 final class UpstreamToolingInjectionTest extends TestCase
 {
-    public function testInjectedContentReachesModelWithoutChangingDurableHistory(): void
+    public function testInjectedContentStaysInDurableHistoryWithItsSource(): void
     {
         $model = $this->recordingModel();
         $agent = new Agent(new AgentConfig($model, plugins: [
@@ -27,7 +29,9 @@ final class UpstreamToolingInjectionTest extends TestCase
 
         self::assertSame("question\n\ncontext for Strands Agent", $model->inputs[0][0]->text());
         self::assertSame('question', $agent->messages()[0]->text());
-        self::assertCount(1, $agent->messages()[0]->content);
+        self::assertCount(2, $agent->messages()[0]->content);
+        self::assertEquals(new InjectedBlock('context for Strands Agent', 'strands:context-injector'), $agent->messages()[0]->content[1]);
+        self::assertEquals($agent->messages(), $agent->takeSnapshot()->messages);
     }
 
     public function testUserTurnSkipsToolResultsWhileEveryTurnInjectsThem(): void
@@ -43,7 +47,8 @@ final class UpstreamToolingInjectionTest extends TestCase
             $last = $model->inputs[1][count($model->inputs[1]) - 1];
 
             self::assertCount($trigger === InjectionTrigger::EveryTurn ? 2 : 1, $last->content);
-            self::assertCount(1, $agent->messages()[2]->content);
+            self::assertCount($trigger === InjectionTrigger::EveryTurn ? 2 : 1, $agent->messages()[2]->content);
+            self::assertSame('question', $model->inputs[1][0]->text());
         }
     }
 
@@ -70,6 +75,27 @@ final class UpstreamToolingInjectionTest extends TestCase
 
         self::assertSame('done', $agent->invoke('question')->text());
         self::assertSame('question', $model->inputs[0][0]->text());
+    }
+
+    public function testModelRetryReusesTheStoredInjection(): void
+    {
+        $model = $this->recordingModel();
+        $renders = 0;
+        $agent = new Agent(new AgentConfig($model, plugins: [
+            new ContextInjector(static function () use (&$renders): string {
+                return 'render ' . ++$renders;
+            }),
+        ]));
+        $agent->addHook(AfterModelCallEvent::class, static function (object $event): void {
+            if ($event instanceof AfterModelCallEvent) {
+                $event->retry = $event->attemptCount === 1;
+            }
+        });
+        $agent->invoke('question');
+
+        self::assertSame(1, $renders);
+        self::assertEquals($model->inputs[0], $model->inputs[1]);
+        self::assertSame(1, $model->options[1]?->dynamicTrailingBlocks);
     }
 
     private function recordingModel(bool $tools = false): UpstreamInjectionRecordingModel
