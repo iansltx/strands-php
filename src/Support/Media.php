@@ -22,6 +22,7 @@ final class Media
         "mpg" => "video/mpeg",
         "wmv" => "video/x-ms-wmv",
         "3gp" => "video/3gpp",
+        "three_gp" => "video/3gpp",
         "pdf" => "application/pdf",
         "csv" => "text/csv",
         "doc" => "application/msword",

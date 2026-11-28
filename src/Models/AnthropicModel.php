@@ -58,7 +58,6 @@ final class AnthropicModel extends Model
         parent::__construct(
             [
                 "modelId" => $modelId,
-                "maxTokens" => $additionalConfig["maxTokens"] ?? 1024,
                 "useNativeTokenCount" =>
                     $additionalConfig["useNativeTokenCount"] ??
                     ($additionalConfig["use_native_token_count"] ?? true),
@@ -94,7 +93,7 @@ final class AnthropicModel extends Model
         }
 
         try {
-            $body = $this->anthropicRequest($messages, $options, false);
+            $body = $this->anthropicRequest($messages, $options, false, countOnly: true);
             unset($body["max_tokens"], $body["stream"]);
             $response = $this->sendRequest("/v1/messages/count_tokens", $body);
             $data = Json::decodeObject((string) $response->getBody());
@@ -238,15 +237,13 @@ final class AnthropicModel extends Model
         array $messages,
         ?StreamOptions $options,
         bool $streaming,
+        bool $countOnly = false,
     ): array {
         $options ??= new StreamOptions();
+        $maxTokens = $countOnly ? null : $this->resolvedMaxTokens();
         $body = Json::omitNull([
             "model" => $this->modelId(),
-            "max_tokens" => (int) $this->configValue(
-                "maxTokens",
-                "max_tokens",
-                1024,
-            ),
+            "max_tokens" => $maxTokens,
             "messages" => $this->formatMessages($messages, $options->dynamicTrailingBlocks),
             "tools" => $this->formatTools($options),
             "tool_choice" => $this->formatToolChoice($options),
@@ -296,6 +293,9 @@ final class AnthropicModel extends Model
         }
 
         $merged = $this->mergeProviderRequestFields($body);
+        if ($maxTokens !== null) {
+            $merged["max_tokens"] = $maxTokens;
+        }
         // Native server tools from params are combined by formatTools rather than replacing function tools.
         if (isset($body["tools"])) {
             $merged["tools"] = $body["tools"];
@@ -308,6 +308,20 @@ final class AnthropicModel extends Model
         }
 
         return $merged;
+    }
+
+    private function resolvedMaxTokens(): int
+    {
+        $native = $this->additionalRequestFields()['max_tokens'] ?? $this->params()['max_tokens'] ?? null;
+        $maxTokens = $native ?? $this->configuredMaxTokens();
+        if (!is_int($maxTokens) || $maxTokens < 1) {
+            throw new ConfigurationException(sprintf(
+                'Anthropic requires a positive max_tokens for %s. Configure maxTokens when the model has no known output limit.',
+                $this->modelId() ?? 'the configured model',
+            ));
+        }
+
+        return $maxTokens;
     }
 
     /**

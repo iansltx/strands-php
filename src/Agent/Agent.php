@@ -55,6 +55,7 @@ use Strands\Middleware\MiddlewareStages;
 use Strands\Middleware\MiddlewareWrapPhase;
 use Strands\Models\BedrockModel;
 use Strands\Models\Model;
+use Strands\Models\ModelRequest;
 use Strands\Models\Routing\ModelRouter;
 use Strands\Models\StreamOptions;
 use Strands\Models\StreamResult;
@@ -738,7 +739,7 @@ final class Agent implements AgentBase
     private function projectedInputTokens(array $messages, StreamOptions $options): ?int
     {
         try {
-            return $this->model->countTokens($messages, $options);
+            return $this->model->countTokens(ModelRequest::prepare($this->model, $messages), $options);
         } catch (\Throwable) {
             return null;
         }
@@ -764,7 +765,10 @@ final class Agent implements AgentBase
      */
     private function streamModelCall(Model $model, array $messages, StreamOptions $options): Generator
     {
-        $result = yield from (new CancellationAwareModelStream($model))->streamAggregated($messages, $options);
+        $result = yield from (new CancellationAwareModelStream($model))->streamAggregated(
+            ModelRequest::prepare($model, $messages),
+            $options,
+        );
         if ($result->metadata?->usage !== null) {
             $usage = $result->metadata->usage;
             $this->activeInvocationContext?->recordUsage($usage, $model->providerName(), $model->modelId());

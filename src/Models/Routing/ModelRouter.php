@@ -11,6 +11,7 @@ use Strands\Messages\Message;
 use Strands\Middleware\InvokeModelContext;
 use Strands\Middleware\MiddlewareStages;
 use Strands\Models\Model;
+use Strands\Models\ModelInfo;
 use Strands\Models\StreamOptions;
 use Strands\Plugins\ModelDecorator;
 use Strands\Plugins\Plugin;
@@ -197,6 +198,11 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
     public function providerName(): ?string
     {
         return $this->activeModel()->providerName();
+    }
+
+    public function modelInfo(): ModelInfo
+    {
+        return $this->activeModel()->modelInfo();
     }
 
     /** @return array<string, mixed> */

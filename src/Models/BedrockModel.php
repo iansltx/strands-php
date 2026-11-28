@@ -514,10 +514,10 @@ final class BedrockModel extends Model
     /** @return array<string, mixed> */
     private function inferenceConfig(): array
     {
-        $config = [];
+        $maxTokens = $this->configuredMaxTokens();
+        $config = $maxTokens === null ? [] : ["maxTokens" => $maxTokens];
         foreach (
             [
-                "maxTokens" => "maxTokens",
                 "temperature" => "temperature",
                 "topP" => "topP",
                 "stopSequences" => "stopSequences",

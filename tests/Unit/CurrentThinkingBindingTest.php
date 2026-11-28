@@ -236,7 +236,7 @@ final class CurrentThinkingBindingTest extends TestCase
         ]));
         $originalModel = $model->modelId();
         $this->consume($model);
-        $model->updateConfig(['modelId' => 'another-model']);
+        $model->updateConfig(['modelId' => 'another-model', 'maxTokens' => 1024]);
         $this->consume($model);
         self::assertSame(['type' => 'adaptive'], $this->thinking($provider, $requests[2]));
         $model->updateConfig(['modelId' => $originalModel]);

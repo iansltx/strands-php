@@ -37,9 +37,11 @@ final class UpstreamProviderMetadataTest extends TestCase
         self::assertSame(400, $snake->contextWindowLimit());
     }
 
-    public function testDeploymentDependentProvidersHaveNoAssumedContextLimit(): void
+    public function testUnknownDeploymentsHaveNoAssumedContextLimit(): void
     {
         $model = new LiteLLMModel('gpt-4o');
+        self::assertSame(128_000, $model->contextWindowLimit());
+        $model->updateConfig(['modelId' => 'private-deployment']);
         self::assertNull($model->contextWindowLimit());
         self::assertSame(1.0, $model->estimateUtilization(200_000));
         $bedrock = new BedrockModel('us.eu.anthropic.claude-sonnet-5-5', accessKeyId: 'key', secretAccessKey: 'secret');

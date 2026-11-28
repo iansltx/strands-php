@@ -6,6 +6,7 @@ namespace Strands\Plugins;
 
 use Strands\Messages\Message;
 use Strands\Models\Model;
+use Strands\Models\ModelInfo;
 use Strands\Models\StreamOptions;
 
 abstract class ModelDecorator extends Model
@@ -51,6 +52,11 @@ abstract class ModelDecorator extends Model
     public function contextWindowLimit(): ?int
     {
         return $this->inner->contextWindowLimit();
+    }
+
+    public function modelInfo(): ModelInfo
+    {
+        return $this->inner->modelInfo();
     }
 
     /** @param list<Message> $messages */

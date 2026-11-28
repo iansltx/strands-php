@@ -12,15 +12,26 @@ use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
+use Strands\Agent\Agent;
+use Strands\Agent\AgentConfig;
+use Strands\Exceptions\ConfigurationException;
+use Strands\Messages\DocumentBlock;
+use Strands\Messages\ImageBlock;
 use Strands\Messages\Message;
+use Strands\Messages\ToolResultBlock;
 use Strands\Models\AnthropicModel;
 use Strands\Models\BedrockMantle;
 use Strands\Models\BedrockMantleConfig;
 use Strands\Models\BedrockModel;
+use Strands\Models\ModelCapabilities;
+use Strands\Models\ModelInfo;
+use Strands\Models\ModelLimits;
 use Strands\Models\ModelMetadata;
 use Strands\Models\OpenAIModel;
 use Strands\Models\OpenAIResponsesModel;
 use Strands\Support\Json;
+use Strands\Tests\Fixtures\AgenticScriptedModel;
+use Strands\Tests\Fixtures\Events;
 
 final class CurrentProviderMetadataTest extends TestCase
 {
@@ -39,7 +50,8 @@ final class CurrentProviderMetadataTest extends TestCase
         }
         foreach (['gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-sol'] as $modelId) {
             foreach (['', 'openai.', 'us.openai.', 'global.openai.'] as $prefix) {
-                yield $prefix . $modelId => [$prefix . $modelId, 1_050_000];
+                $limit = $modelId === 'gpt-6.1-sol' && $prefix !== '' ? 1_000_000 : 1_050_000;
+                yield $prefix . $modelId => [$prefix . $modelId, $limit];
             }
         }
     }
@@ -67,6 +79,91 @@ final class CurrentProviderMetadataTest extends TestCase
         }
         self::assertNull(ModelMetadata::contextWindowLimit('gpt-6oss-20b'));
         self::assertNull(ModelMetadata::contextWindowLimit('unknown-model'));
+    }
+
+    public function testPublishedAliasesAndUserOverrides(): void
+    {
+        $known = ModelMetadata::lookup('gpt-6.2-astra-2026-11-04');
+        self::assertInstanceOf(ModelInfo::class, $known);
+        self::assertSame(1_050_000, $known->limits->contextWindow);
+        self::assertSame(128_000, $known->limits->maxOutputTokens);
+        self::assertSame('low', $known->capabilities->defaultEffort);
+        self::assertSame('message', $known->capabilities->systemPromptPlacement);
+        self::assertSame(1_000_000, ModelMetadata::contextWindowLimit('global.anthropic.claude-fable-5-2@20261104-v2:0'));
+        self::assertSame(1_048_576, ModelMetadata::contextWindowLimit('mistral-large-latest'));
+
+        $override = new ModelInfo(
+            new ModelCapabilities(nativeStructuredOutput: false, acceptedMimeTypes: []),
+            new ModelLimits(maxOutputTokens: 10),
+        );
+        $model = new OpenAIResponsesModel('test-key', 'gpt-6.2-astra', additionalConfig: ['modelInfo' => $override]);
+        self::assertSame(1_050_000, $model->contextWindowLimit());
+        self::assertSame(10, $model->modelInfo()->limits->maxOutputTokens);
+        self::assertFalse($model->modelInfo()->capabilities->nativeStructuredOutput);
+        self::assertFalse($model->modelInfo()->capabilities->acceptsMimeType('image/png'));
+        self::assertTrue($known->capabilities->acceptsMimeType('Application/PDF; charset=utf-8'));
+    }
+
+    public function testProviderOutputLimitsRespectCatalogAndExplicitConfig(): void
+    {
+        $requests = [];
+        $reply = Json::encode(['content' => [['type' => 'text', 'text' => 'ok']], 'stop_reason' => 'end_turn']);
+        $anthropic = new AnthropicModel('key', client: $this->mockClient($requests, $reply));
+        iterator_to_array($anthropic->stream([Message::user('hello')]));
+        self::assertSame(8192, Json::decodeObject((string) $requests[0]->getBody())['max_tokens']);
+
+        $anthropic = new AnthropicModel(
+            'key',
+            'private-model',
+            $this->mockClient($requests, $reply),
+            ['params' => ['max_tokens' => 321]],
+        );
+        iterator_to_array($anthropic->stream([Message::user('hello')]));
+        self::assertSame(321, Json::decodeObject((string) $requests[1]->getBody())['max_tokens']);
+
+        $bedrock = new BedrockModel('anthropic.claude-3-5-sonnet-20241022-v2:0', apiKey: 'key');
+        self::assertSame(8192, $bedrock->formatRequest([Message::user('hello')])['inferenceConfig']['maxTokens']);
+        $bedrock->updateConfig(['max_tokens' => null]);
+        self::assertArrayNotHasKey('inferenceConfig', $bedrock->formatRequest([Message::user('hello')]));
+    }
+
+    public function testAnthropicRequiresAConfiguredLimitForUnknownModels(): void
+    {
+        $client = new Client(['handler' => new MockHandler()]);
+        $model = new AnthropicModel('key', 'private-model', $client);
+        $this->expectException(ConfigurationException::class);
+        iterator_to_array($model->stream([Message::user('hello')]));
+    }
+
+    public function testMediaCompatibilityAppliesToModelInputOnly(): void
+    {
+        $model = new AgenticScriptedModel([
+            Events::toolUse('diagram', 'one', '{}'),
+            Events::text('done'),
+        ]);
+        $model->updateConfig(['modelInfo' => new ModelInfo(new ModelCapabilities(acceptedMimeTypes: ['image/*']))]);
+        $document = new DocumentBlock('proposal', 'pdf', ['bytes' => 'mock pdf bytes']);
+        $image = new ImageBlock('png', ['bytes' => 'mock image bytes']);
+        $agent = new Agent(new AgentConfig($model, tools: [
+            new \Strands\Tools\FunctionTool(
+                'diagram',
+                'Return sample media.',
+                ['type' => 'object'],
+                static fn(): array => [$document, $image],
+            ),
+        ]));
+
+        $result = $agent->invoke([$document, $image]);
+        self::assertSame([$document, $image], $result->messages[0]->content);
+        $sent = $model->inputs[1];
+        $placeholder = '[document "proposal" omitted: this model can\'t read application/pdf]';
+        self::assertSame($placeholder, $sent[0]->content[0]->toArray()['text']);
+        self::assertSame($image, $sent[0]->content[1]);
+        self::assertInstanceOf(ToolResultBlock::class, $sent[2]->content[0]);
+        self::assertSame($placeholder, $sent[2]->content[0]->content[0]->toArray()['text']);
+        self::assertSame($image, $sent[2]->content[0]->content[1]);
+        self::assertInstanceOf(ToolResultBlock::class, $result->messages[2]->content[0]);
+        self::assertSame([$document, $image], $result->messages[2]->content[0]->content);
     }
 
     /** @return iterable<string, array{string, string}> */

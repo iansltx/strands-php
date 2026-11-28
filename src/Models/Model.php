@@ -202,18 +202,49 @@ abstract class Model
 
     public function contextWindowLimit(): ?int
     {
-        $limit = $this->configValue("contextWindowLimit", "context_window_limit");
-        if (array_key_exists("contextWindowLimit", $this->config) || array_key_exists("context_window_limit", $this->config)) {
-            return is_int($limit) && $limit > 0 ? $limit : null;
-        }
-        if (
-            $this instanceof BedrockModel || $this instanceof AnthropicModel || $this instanceof OpenAIModel
-            || $this instanceof OpenAIResponsesModel || $this instanceof GeminiModel || $this instanceof MistralModel
-        ) {
-            return ModelMetadata::contextWindowLimit($this->modelId() ?? "");
-        }
+        return $this->modelInfo()->limits->contextWindow;
+    }
 
-        return null;
+    public function modelInfo(): ModelInfo
+    {
+        $catalog = ModelMetadata::lookup($this->modelId() ?? '');
+        $override = $this->configValue('modelInfo', 'model_info');
+        if (is_array($override)) {
+            $override = ModelInfo::fromArray($override);
+        }
+        $contextWindow = $catalog?->limits->contextWindow;
+        if (array_key_exists('contextWindowLimit', $this->config) || array_key_exists('context_window_limit', $this->config)) {
+            $configured = $this->configValue('contextWindowLimit', 'context_window_limit');
+            $contextWindow = is_int($configured) && $configured > 0 ? $configured : null;
+        }
+        $base = new ModelInfo(
+            $catalog->capabilities ?? new ModelCapabilities(),
+            new ModelLimits($contextWindow, $catalog?->limits->maxOutputTokens),
+        );
+
+        return ModelInfo::merge(
+            $base,
+            new ModelInfo($this->providerCapabilities($base)),
+            $override instanceof ModelInfo ? $override : null,
+        );
+    }
+
+    protected function providerCapabilities(ModelInfo $known): ModelCapabilities
+    {
+        return new ModelCapabilities(
+            stateful: $this->isStateful(),
+            nativeStructuredOutput: $this->supportsStructuredOutput() ? true : null,
+            serverSideSummary: false,
+            temporaryMessages: false,
+        );
+    }
+
+    /** Resolve a model-level cap. An explicitly configured null leaves the cap to the provider. */
+    protected function configuredMaxTokens(): ?int
+    {
+        $maxTokens = $this->configValue('maxTokens', 'max_tokens', $this->modelInfo()->limits->maxOutputTokens);
+
+        return is_int($maxTokens) && $maxTokens > 0 ? $maxTokens : null;
     }
 
     public function estimateUtilization(int $inputTokens): float
