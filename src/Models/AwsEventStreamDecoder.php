@@ -6,6 +6,7 @@ namespace Strands\Models;
 
 use Strands\Exceptions\ContextWindowOverflowException;
 use Strands\Exceptions\ModelException;
+use Strands\Exceptions\ModelThrottledError;
 use Strands\Support\Json;
 
 /**
@@ -46,17 +47,20 @@ final class AwsEventStreamDecoder
      */
     public static function bedrockEvents(string $body): array
     {
-        $events = [];
+        return iterator_to_array(self::streamEvents($body), false);
+    }
+
+    /** @return \Generator<int, string> */
+    public static function streamEvents(string $body): \Generator
+    {
         $offset = 0;
         $length = strlen($body);
         while ($offset < $length) {
             $encoded = self::eventAt($body, $offset);
             if ($encoded !== null) {
-                $events[] = $encoded;
+                yield $encoded;
             }
         }
-
-        return $events;
     }
 
     private static function looksLike(string $body): bool
@@ -236,6 +240,9 @@ final class AwsEventStreamDecoder
 
         $type = $headers[":exception-type"] ?? ($headers[":error-code"] ?? "error");
         $type = is_string($type) ? $type : "error";
+        if (in_array(strtolower($type), ['throttlingexception', 'serviceunavailableexception'], true)) {
+            throw new ModelThrottledError($type . ': ' . $message);
+        }
 
         throw new ModelException($type . ": " . $message);
     }

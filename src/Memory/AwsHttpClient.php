@@ -48,6 +48,7 @@ final readonly class AwsHttpClient
         return $this->region;
     }
 
+    /** @param array<string, string> $additionalHeaders */
     public function request(
         string $service,
         string $endpoint,
@@ -55,6 +56,8 @@ final readonly class AwsHttpClient
         string $path,
         string $body,
         string $contentType,
+        array $additionalHeaders = [],
+        bool $stream = false,
     ): ResponseInterface {
         if ($this->accessKeyId === '' || $this->secretAccessKey === '') {
             throw new \InvalidArgumentException('AWS credentials must be passed or set in the environment.');
@@ -67,6 +70,7 @@ final readonly class AwsHttpClient
         $date = substr($timestamp, 0, 8);
         $headers = ['content-type' => $contentType, 'host' => $host, 'x-amz-date' => $timestamp,
             'x-amz-content-sha256' => hash('sha256', $body)];
+        $headers += array_change_key_case($additionalHeaders);
         if ($this->sessionToken !== null) {
             $headers['x-amz-security-token'] = $this->sessionToken;
         }
@@ -86,6 +90,10 @@ final readonly class AwsHttpClient
         $headers['authorization'] = 'AWS4-HMAC-SHA256 Credential=' . $this->accessKeyId . '/' . $scope .
             ', SignedHeaders=' . $signedHeaders . ', Signature=' . hash_hmac('sha256', $toSign, $key);
 
-        return $this->client->request($method, rtrim($endpoint, '/') . $path, ['headers' => $headers, 'body' => $body]);
+        return $this->client->request(
+            $method,
+            rtrim($endpoint, '/') . $path,
+            ['headers' => $headers, 'body' => $body, 'stream' => $stream],
+        );
     }
 }

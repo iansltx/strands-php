@@ -9,6 +9,8 @@ use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\RequestException;
 use Psr\Http\Message\ResponseInterface;
 use Strands\Exceptions\ConfigurationException;
+use Strands\Exceptions\ModelException;
+use Strands\Memory\AwsHttpClient;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
@@ -48,6 +50,9 @@ final class AnthropicModel extends Model
     private ClientInterface $client;
     private string $apiKey;
     private ?string $dropStaleThinkingModelId = null;
+    private ?AwsHttpClient $bedrockClient = null;
+    private ?string $bedrockEndpoint = null;
+    private ?string $bedrockBearerToken = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -55,6 +60,7 @@ final class AnthropicModel extends Model
         string $modelId = "claude-3-5-sonnet-20241022",
         ?ClientInterface $client = null,
         array $additionalConfig = [],
+        ?BedrockInvokeModelConfig $bedrock = null,
     ) {
         parent::__construct(
             [
@@ -64,6 +70,29 @@ final class AnthropicModel extends Model
                     ($additionalConfig["use_native_token_count"] ?? true),
             ] + $additionalConfig,
         );
+        if ($bedrock !== null) {
+            if ($apiKey !== null) {
+                throw new ConfigurationException('Bedrock InvokeModel cannot use an Anthropic API key.');
+            }
+            $this->apiKey = '';
+            $this->client = $client ?? new Client();
+            $this->bedrockClient = new AwsHttpClient(
+                $this->client,
+                $bedrock->region,
+                $bedrock->accessKeyId,
+                $bedrock->secretAccessKey,
+                $bedrock->sessionToken,
+            );
+            $this->bedrockEndpoint = $bedrock->endpoint
+                ?? (getenv('ANTHROPIC_BEDROCK_BASE_URL') ?: getenv('AWS_ENDPOINT_URL_BEDROCK_RUNTIME') ?: getenv('AWS_ENDPOINT_URL')
+                    ?: sprintf('https://bedrock-runtime.%s.amazonaws.com', $this->bedrockClient->region()));
+            $this->bedrockBearerToken = $bedrock->bearerToken;
+            if ($this->bedrockBearerToken === null && $bedrock->accessKeyId === null && $bedrock->secretAccessKey === null) {
+                $this->bedrockBearerToken = getenv('AWS_BEARER_TOKEN_BEDROCK') ?: null;
+            }
+
+            return;
+        }
         $apiKey ??=
             getenv("ANTHROPIC_API_KEY") !== false
                 ? (string) getenv("ANTHROPIC_API_KEY")
@@ -93,7 +122,7 @@ final class AnthropicModel extends Model
         ?StreamOptions $options = null,
     ): int {
         if (
-            !$this->configBool(
+            $this->bedrockClient !== null || !$this->configBool(
                 "useNativeTokenCount",
                 "use_native_token_count",
                 true,
@@ -131,8 +160,13 @@ final class AnthropicModel extends Model
         try {
             $response = $this->requestMessages($body);
             $rawBody = (string) $response->getBody();
+            if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($rawBody, $response->getHeaderLine('Content-Type'))) {
+                yield from $this->streamAnthropicEvents($this->bedrockEvents($rawBody), $started);
+
+                return;
+            }
             if (ProviderStreamDecoder::isSse($rawBody)) {
-                yield from $this->streamAnthropicSse($rawBody, $started);
+                yield from $this->streamAnthropicEvents(ProviderStreamDecoder::sseEvents($rawBody), $started);
 
                 return;
             }
@@ -179,12 +213,75 @@ final class AnthropicModel extends Model
     {
         $headers = $this->headers($body);
         unset($body["extra_headers"]);
+        if ($this->bedrockClient !== null && $this->bedrockEndpoint !== null) {
+            return $this->sendBedrockRequest($body, $headers, $this->bedrockClient, $this->bedrockEndpoint);
+        }
         $options = ["headers" => $headers, "json" => $body];
         if (($body["stream"] ?? false) === true) {
             $options["stream"] = true;
         }
 
         return $this->client->request("POST", $path, $options);
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @param array<string, mixed> $anthropicHeaders
+     */
+    private function sendBedrockRequest(
+        array $body,
+        array $anthropicHeaders,
+        AwsHttpClient $client,
+        string $endpoint,
+    ): ResponseInterface {
+        $stream = ($body['stream'] ?? false) === true;
+        $modelId = $this->modelId();
+        if ($modelId === null || $modelId === '') {
+            throw new ConfigurationException('Bedrock InvokeModel requires a model ID.');
+        }
+        $path = '/model/' . rawurlencode($modelId) . '/' . ($stream ? 'invoke-with-response-stream' : 'invoke');
+        unset($body['model'], $body['stream']);
+        $body['anthropic_version'] ??= 'bedrock-2023-05-31';
+        $header = $anthropicHeaders['anthropic-beta'] ?? null;
+        if (is_string($header) && $header !== '') {
+            $existing = is_array($body['anthropic_beta'] ?? null) ? $body['anthropic_beta'] : [];
+            $body['anthropic_beta'] = array_values(array_unique([...array_filter($existing, is_string(...)), ...explode(',', $header)]));
+        }
+        $serialized = Json::encode($body);
+        $headers = [
+            'accept' => $stream ? 'application/vnd.amazon.eventstream' : 'application/json',
+        ];
+        if ($stream) {
+            $headers['x-amzn-bedrock-accept'] = 'application/json';
+        }
+        if ($this->bedrockBearerToken !== null && $this->bedrockBearerToken !== '') {
+            return $this->client->request('POST', rtrim($endpoint, '/') . $path, [
+                'headers' => $headers + [
+                    'authorization' => 'Bearer ' . $this->bedrockBearerToken,
+                    'content-type' => 'application/json',
+                ],
+                'body' => $serialized,
+                'stream' => $stream,
+            ]);
+        }
+
+        return $client->request('bedrock', $endpoint, 'POST', $path, $serialized, 'application/json', $headers, $stream);
+    }
+
+    /** @return iterable<array{event: null, data: string}> */
+    private function bedrockEvents(string $body): iterable
+    {
+        foreach (AwsEventStreamDecoder::streamEvents($body) as $encoded) {
+            $event = Json::decodeObject($encoded);
+            $bytes = $event['chunk']['bytes'] ?? null;
+            if (is_string($bytes)) {
+                $decoded = base64_decode($bytes, true);
+                if ($decoded === false) {
+                    throw new ModelException('Bedrock returned a malformed Anthropic event chunk.');
+                }
+                yield ['event' => null, 'data' => $decoded];
+            }
+        }
     }
 
     /** @param array<string, mixed> $body */
@@ -861,9 +958,12 @@ final class AnthropicModel extends Model
         );
     }
 
-    /** @return iterable<ModelStreamEvent> */
-    private function streamAnthropicSse(
-        string $body,
+    /**
+     * @param iterable<array{event: string|null, data: string}> $events
+     * @return iterable<ModelStreamEvent>
+     */
+    private function streamAnthropicEvents(
+        iterable $events,
         int|float $started,
     ): iterable {
         $messageStarted = false;
@@ -873,7 +973,7 @@ final class AnthropicModel extends Model
         $lastPayload = [];
         $ignoredBlock = false;
 
-        foreach (ProviderStreamDecoder::sseEvents($body) as $event) {
+        foreach ($events as $event) {
             if ($event["data"] === "[DONE]") {
                 break;
             }
