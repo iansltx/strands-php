@@ -21,6 +21,9 @@ use Strands\Models\BedrockMantle;
 use Strands\Models\BedrockMantleConfig;
 use Strands\Models\BedrockModel;
 use Strands\Models\SageMakerModel;
+use Strands\Session\S3SessionManager;
+use Strands\Storage\S3Storage;
+use Strands\VendedPlugins\S3OffloadedContentStore;
 
 #[RunTestsInSeparateProcesses]
 #[PreserveGlobalState(false)]
@@ -121,5 +124,35 @@ final class CurrentAwsCredentialChainTest extends TestCase
         self::assertStringContainsString('Credential=constructor-key/', $request->getHeaderLine('authorization'));
         self::assertStringContainsString('/us-east-2/bedrock/aws4_request', $request->getHeaderLine('authorization'));
         self::assertSame('constructor-session', $request->getHeaderLine('x-amz-security-token'));
+    }
+
+    public function testProfileCredentialsSignScopedS3SessionOffloadAndDerivedAwsRequests(): void
+    {
+        $history = [];
+        $stack = HandlerStack::create(new MockHandler([
+            new Response(201), new Response(200, [], 'saved entry'), new Response(200, [], '{}'), new Response(404), new Response(200),
+        ]));
+        $stack->push(Middleware::history($history));
+        $endpoint = 'https://aws.example.test';
+        $client = new Client(['handler' => $stack, 'base_uri' => $endpoint]);
+
+        $storage = new S3Storage('storage', client: $client, endpoint: $endpoint);
+        self::assertSame('eu-west-2', $storage->region());
+        $scoped = $storage->namespace('group');
+        $scoped->write('entry', 'saved entry');
+        self::assertSame('saved entry', $scoped->read('entry'));
+        self::assertSame([], $storage->awsClient()->json($endpoint, 'GET', '/data'));
+        $sessions = new S3SessionManager('sessions', client: $client, endpoint: $endpoint);
+        self::assertNull($sessions->readSession('absent'));
+        $archive = new S3OffloadedContentStore('offload', client: $client, endpoint: $endpoint, referenceGenerator: static fn (): string => 'record');
+        self::assertSame('s3://offload/record.json', $archive->put('success', [['text' => 'content']]));
+
+        foreach (['s3', 's3', 'bedrock', 's3', 's3'] as $index => $service) {
+            $request = $history[$index]['request'];
+            self::assertInstanceOf(RequestInterface::class, $request);
+            self::assertStringContainsString('Credential=profile-key/', $request->getHeaderLine('authorization'));
+            self::assertStringContainsString('/eu-west-2/' . $service . '/aws4_request', $request->getHeaderLine('authorization'));
+            self::assertSame('profile-session', $request->getHeaderLine('x-amz-security-token'));
+        }
     }
 }

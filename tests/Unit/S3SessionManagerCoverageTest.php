@@ -466,11 +466,12 @@ final class S3SessionManagerCoverageTest extends TestCase
             ],
             static function (): void {
                 try {
-                    new S3SessionManager(bucket: "snapshot-bucket");
-                    self::fail("Expected missing AWS credentials to throw.");
+                    $manager = new S3SessionManager(bucket: "snapshot-bucket", accessKeyId: 'incomplete', client: new Client(['handler' => new MockHandler()]));
+                    $manager->readSession('snapshot');
+                    self::fail("Expected an incomplete AWS credential pair to throw.");
                 } catch (ConfigurationException $exception) {
                     self::assertSame(
-                        "AWS credentials must be provided or set in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
+                        'AWS access key ID and secret access key must be configured together.',
                         $exception->getMessage(),
                     );
                 }

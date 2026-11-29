@@ -9,7 +9,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Psr\Http\Message\ResponseInterface;
 use Strands\Agent\Snapshot;
-use Strands\Exceptions\ConfigurationException;
+use Strands\Support\AwsCredentialProvider;
 use Strands\Support\Json;
 
 final readonly class S3SessionManager implements
@@ -19,9 +19,7 @@ final readonly class S3SessionManager implements
     private RepositorySessionManager $manager;
     private ClientInterface $client;
     private string $region;
-    private string $accessKeyId;
-    private string $secretAccessKey;
-    private ?string $sessionToken;
+    private AwsCredentialProvider $credentials;
     private string $endpoint;
 
     /** @var Closure(): \DateTimeInterface */
@@ -31,25 +29,16 @@ final readonly class S3SessionManager implements
         private string $bucket,
         private string $prefix = "",
         ?string $region = null,
-        ?string $accessKeyId = null,
-        ?string $secretAccessKey = null,
-        ?string $sessionToken = null,
+        #[\SensitiveParameter] ?string $accessKeyId = null,
+        #[\SensitiveParameter] ?string $secretAccessKey = null,
+        #[\SensitiveParameter] ?string $sessionToken = null,
         ?ClientInterface $client = null,
         ?string $endpoint = null,
         ?callable $snapshotIdGenerator = null,
         ?callable $clock = null,
     ) {
-        $this->region = $region ?? ($this->env("AWS_REGION") ?? "us-east-1");
-        $this->accessKeyId =
-            $accessKeyId ?? ($this->env("AWS_ACCESS_KEY_ID") ?? "");
-        $this->secretAccessKey =
-            $secretAccessKey ?? ($this->env("AWS_SECRET_ACCESS_KEY") ?? "");
-        $this->sessionToken = $sessionToken ?? $this->env("AWS_SESSION_TOKEN");
-        if ($this->accessKeyId === "" || $this->secretAccessKey === "") {
-            throw new ConfigurationException(
-                "AWS credentials must be provided or set in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
-            );
-        }
+        $this->region = AwsCredentialProvider::region($region, 'us-east-1');
+        $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
 
         $this->endpoint = rtrim(
             $endpoint ?? "https://s3." . $this->region . ".amazonaws.com",
@@ -631,6 +620,8 @@ final readonly class S3SessionManager implements
         string $payload,
         array $headers,
     ): array {
+        $credentials = $this->credentials->credentials();
+        $sessionToken = $credentials->getSecurityToken();
         $timestamp = $this->currentTimestamp();
         $date = substr($timestamp, 0, 8);
         $payloadHash = hash("sha256", $payload);
@@ -639,8 +630,8 @@ final readonly class S3SessionManager implements
             "x-amz-content-sha256" => $payloadHash,
             "x-amz-date" => $timestamp,
         ];
-        if ($this->sessionToken !== null && $this->sessionToken !== "") {
-            $canonicalHeaders["x-amz-security-token"] = $this->sessionToken;
+        if ($sessionToken !== null && $sessionToken !== "") {
+            $canonicalHeaders["x-amz-security-token"] = $sessionToken;
         }
 
         ksort($canonicalHeaders);
@@ -667,10 +658,10 @@ final readonly class S3SessionManager implements
         ]);
         $canonicalHeaders["authorization"] = sprintf(
             "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-            $this->accessKeyId,
+            $credentials->getAccessKeyId(),
             $credentialScope,
             $signedHeaders,
-            hash_hmac("sha256", $stringToSign, $this->signingKey($date)),
+            hash_hmac("sha256", $stringToSign, $this->signingKey($date, $credentials->getSecretKey())),
         );
 
         return $canonicalHeaders;
@@ -692,12 +683,12 @@ final readonly class S3SessionManager implements
         return implode("&", $pairs);
     }
 
-    private function signingKey(string $date): string
+    private function signingKey(string $date, #[\SensitiveParameter] string $secret): string
     {
         $dateKey = hash_hmac(
             "sha256",
             $date,
-            "AWS4" . $this->secretAccessKey,
+            "AWS4" . $secret,
             true,
         );
         $dateRegionKey = hash_hmac("sha256", $this->region, $dateKey, true);
@@ -990,15 +981,5 @@ final readonly class S3SessionManager implements
         throw new \RuntimeException(
             sprintf("%s Received HTTP %d.", $message, $statusCode),
         );
-    }
-
-    private function env(string $name): ?string
-    {
-        $value = getenv($name);
-        if ($value === false || $value === "") {
-            return null;
-        }
-
-        return (string) $value;
     }
 }

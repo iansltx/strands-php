@@ -8,18 +8,18 @@ use Closure;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Psr\Http\Message\ResponseInterface;
+use Strands\Exceptions\ConfigurationException;
 use Strands\Memory\AwsHttpClient;
 use Strands\Storage\Search\KeywordSearchStrategy;
 use Strands\Storage\Search\RemovableSearchStrategy;
 use Strands\Storage\Search\SearchStrategy;
+use Strands\Support\AwsCredentialProvider;
 
 final class S3Storage extends AbstractStorage implements ScopedStorage
 {
     private readonly ClientInterface $client;
     private readonly string $region;
-    private readonly string $accessKeyId;
-    private readonly string $secretAccessKey;
-    private readonly ?string $sessionToken;
+    private readonly AwsCredentialProvider $credentials;
     private readonly string $endpoint;
     private string $prefix;
     /** @var Closure(): \DateTimeInterface */
@@ -30,25 +30,20 @@ final class S3Storage extends AbstractStorage implements ScopedStorage
         private readonly string $bucket,
         string $prefix = '',
         ?string $region = null,
-        ?string $accessKeyId = null,
-        ?string $secretAccessKey = null,
-        ?string $sessionToken = null,
+        #[\SensitiveParameter] ?string $accessKeyId = null,
+        #[\SensitiveParameter] ?string $secretAccessKey = null,
+        #[\SensitiveParameter] ?string $sessionToken = null,
         ?ClientInterface $client = null,
         ?string $endpoint = null,
         SearchStrategy $searchStrategy = new KeywordSearchStrategy(),
         ?callable $clock = null,
     ) {
         parent::__construct($searchStrategy);
-        $this->region = $region ?? (getenv('AWS_REGION') ?: 'us-east-1');
+        $this->region = AwsCredentialProvider::region($region, 'us-east-1');
         if ($bucket === '' || preg_match('/^[a-z0-9-]+$/D', $this->region) !== 1) {
             throw new StorageError('S3 requires a bucket and a valid AWS region.');
         }
-        $this->accessKeyId = $accessKeyId ?? (getenv('AWS_ACCESS_KEY_ID') ?: '');
-        $this->secretAccessKey = $secretAccessKey ?? (getenv('AWS_SECRET_ACCESS_KEY') ?: '');
-        $this->sessionToken = $sessionToken ?? (getenv('AWS_SESSION_TOKEN') ?: null);
-        if ($this->accessKeyId === '' || $this->secretAccessKey === '') {
-            throw new StorageError('S3 requires AWS credentials in constructor arguments or environment variables.');
-        }
+        $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
         $this->endpoint = rtrim($endpoint ?? 'https://s3.' . $this->region . '.amazonaws.com', '/');
         if (!is_string(parse_url($this->endpoint, PHP_URL_HOST))) {
             throw new StorageError('Invalid S3 endpoint.');
@@ -94,7 +89,7 @@ final class S3Storage extends AbstractStorage implements ScopedStorage
     /** @internal Share the regional AWS credentials and transport with derived indexes. */
     public function awsClient(): AwsHttpClient
     {
-        return new AwsHttpClient($this->client, $this->region, $this->accessKeyId, $this->secretAccessKey, $this->sessionToken);
+        return new AwsHttpClient($this->client, $this->region, credentials: $this->credentials);
     }
 
     /** @return list<string> */
@@ -155,6 +150,12 @@ final class S3Storage extends AbstractStorage implements ScopedStorage
         string $body = '',
         bool $allowMissing = false,
     ): ResponseInterface {
+        try {
+            $credentials = $this->credentials->credentials();
+        } catch (ConfigurationException $error) {
+            throw new StorageError('Unable to resolve AWS credentials for S3 storage.', 0, $error);
+        }
+        $token = $credentials->getSecurityToken();
         $path = (string) parse_url($this->endpoint, PHP_URL_PATH) . $path;
         $host = (string) parse_url($this->endpoint, PHP_URL_HOST);
         $port = parse_url($this->endpoint, PHP_URL_PORT);
@@ -163,8 +164,8 @@ final class S3Storage extends AbstractStorage implements ScopedStorage
             ->setTimezone(new \DateTimeZone('UTC'))->format('Ymd\THis\Z');
         $date = substr($timestamp, 0, 8);
         $headers = ['host' => $host, 'x-amz-content-sha256' => hash('sha256', $body), 'x-amz-date' => $timestamp];
-        if ($this->sessionToken !== null) {
-            $headers['x-amz-security-token'] = $this->sessionToken;
+        if ($token !== null) {
+            $headers['x-amz-security-token'] = $token;
         }
         ksort($headers);
         $lines = '';
@@ -176,12 +177,12 @@ final class S3Storage extends AbstractStorage implements ScopedStorage
         $signedHeaders = implode(';', array_keys($headers));
         $canonical = implode("\n", [$method, $path, $canonicalQuery, $lines, $signedHeaders, hash('sha256', $body)]);
         $scope = $date . '/' . $this->region . '/s3/aws4_request';
-        $signingKey = hash_hmac('sha256', $date, 'AWS4' . $this->secretAccessKey, true);
+        $signingKey = hash_hmac('sha256', $date, 'AWS4' . $credentials->getSecretKey(), true);
         foreach ([$this->region, 's3', 'aws4_request'] as $value) {
             $signingKey = hash_hmac('sha256', $value, $signingKey, true);
         }
         $toSign = implode("\n", ['AWS4-HMAC-SHA256', $timestamp, $scope, hash('sha256', $canonical)]);
-        $headers['authorization'] = 'AWS4-HMAC-SHA256 Credential=' . $this->accessKeyId . '/' . $scope
+        $headers['authorization'] = 'AWS4-HMAC-SHA256 Credential=' . $credentials->getAccessKeyId() . '/' . $scope
             . ', SignedHeaders=' . $signedHeaders . ', Signature=' . hash_hmac('sha256', $toSign, $signingKey);
         try {
             $response = $this->client->request($method, $this->endpoint . substr($path, strlen((string) parse_url($this->endpoint, PHP_URL_PATH))), [
