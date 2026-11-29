@@ -8,14 +8,15 @@ use Closure;
 use Strands\Agent\Agent;
 use Strands\Decisions\DecisionModel;
 use Strands\Hooks\BeforeToolCallEvent;
+use Strands\Interventions\Confirm;
+use Strands\Interventions\InterventionHandler;
+use Strands\Interventions\Proceed;
 use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
 use Strands\Messages\ToolUseBlock;
-use Strands\Models\Model;
-use Strands\Plugins\InterventionPlugin;
 use Strands\Support\Json;
 
-final class HumanInTheLoop implements InterventionPlugin
+final class HumanInTheLoop extends InterventionHandler
 {
     private const DEFAULT_PLUGIN_NAME = "strands:human-in-the-loop";
     private const DEFAULT_TRUST_STATE_KEY = "hitl:trustedTools";
@@ -89,20 +90,11 @@ final class HumanInTheLoop implements InterventionPlugin
         return $this->pluginName;
     }
 
-    public function decorateModel(Model $model): Model
+    public function beforeToolCall(BeforeToolCallEvent $event): Proceed
     {
-        return $model;
-    }
+        $this->handle($event);
 
-    public function initialize(Agent $agent): void
-    {
-        $agent->addHook(BeforeToolCallEvent::class, function (
-            object $event,
-        ): void {
-            if ($event instanceof BeforeToolCallEvent) {
-                $this->handle($event);
-            }
-        });
+        return new Proceed();
     }
 
     public function handle(BeforeToolCallEvent $event): void
@@ -228,15 +220,7 @@ final class HumanInTheLoop implements InterventionPlugin
             return (bool) ($this->evaluate)($response);
         }
 
-        if (is_bool($response)) {
-            return $response;
-        }
-
-        if (is_string($response)) {
-            return in_array(strtolower(trim($response)), ["y", "yes"], true);
-        }
-
-        return false;
+        return Confirm::defaultEvaluate($response);
     }
 
     public function trusts(mixed $response): bool

@@ -15,6 +15,7 @@ use Strands\Harness\Tools\MontyRuntime;
 use Strands\Harness\Tools\ProgrammaticRuntime;
 use Strands\Harness\Tools\ProgrammaticToolCaller;
 use Strands\Harness\Tools\WebFetch;
+use Strands\Harness\Internal\Paths;
 use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
@@ -32,6 +33,7 @@ use Strands\Session\SnapshotSessionManager;
 use Strands\Storage\LocalFileStorage;
 use Strands\Storage\Storage;
 use Strands\Tools\Tool;
+use Strands\VendedInterventions\Cedar\CedarAuthorization;
 use Strands\VendedMemoryStores\FileMemoryStore;
 use Strands\VendedPlugins\AgentSkills;
 use Strands\VendedPlugins\HumanInTheLoop;
@@ -344,7 +346,7 @@ final class Harness
         }
         $interventions = $values['interventions'] ?? [];
         foreach (is_array($interventions) ? $interventions : [$interventions] as $value) {
-            $plugin = self::intervention($value, $interventionAsk);
+            $plugin = self::intervention($value, $interventionAsk, $options->baseDir);
             if ($plugin !== null) {
                 $plugins[] = $plugin;
             }
@@ -354,7 +356,7 @@ final class Harness
     }
 
     /** @param null|'stdio'|callable(string): mixed $ask */
-    private static function intervention(mixed $value, string|callable|null $ask): ?InterventionPlugin
+    private static function intervention(mixed $value, string|callable|null $ask, string $baseDir): ?InterventionPlugin
     {
         if ($value instanceof InterventionPlugin) {
             return $value;
@@ -364,7 +366,7 @@ final class Harness
         }
         $preset = trim($value);
         if (str_ends_with($preset, '.cedar')) {
-            throw new \InvalidArgumentException('Configure Cedar policies with an SDK intervention plugin.');
+            return new CedarAuthorization((new Paths($baseDir))->resolve($preset));
         }
 
         return match ($preset) {

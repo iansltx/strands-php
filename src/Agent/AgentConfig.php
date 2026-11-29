@@ -15,6 +15,7 @@ use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
 use Strands\Models\Model;
+use Strands\Plugins\InterventionPlugin;
 use Strands\Plugins\Plugin;
 use Strands\Retry\DefaultModelRetryStrategy;
 use Strands\Retry\ModelRetryStrategy;
@@ -36,6 +37,7 @@ final readonly class AgentConfig
      * @param array<string, mixed> $appState
      * @param array<string, mixed> $modelState
      * @param list<Plugin> $plugins
+     * @param list<InterventionPlugin> $interventions
      * @param string|ContextManagerConfig|ContextManager|bool|null $contextManager Context
      *   reduction: a preset name ('auto', 'agentic'), a config, an existing instance, or
      *   false to disable. When set it owns context reduction and replaces the conversation
@@ -73,6 +75,7 @@ final readonly class AgentConfig
         public Model|string|null $auxModel = null,
         public ?Sandbox $sandbox = null,
         public bool|BackgroundTasksConfig $backgroundTasks = false,
+        public array $interventions = [],
     ) {
     }
 }

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\Plugins;
 
 use Strands\Agent\Agent;
+use Strands\Interventions\InterventionHandler;
+use Strands\Interventions\InterventionRegistry;
 use Strands\Models\Model;
 
 final class PluginRegistry
@@ -70,10 +72,16 @@ final class PluginRegistry
 
     public function initialize(Agent $agent): void
     {
+        $interventions = [];
         foreach ($this->plugins as $plugin) {
-            if ($plugin instanceof RuntimePlugin) {
+            if ($plugin instanceof InterventionHandler) {
+                $interventions[] = $plugin;
+            } elseif ($plugin instanceof RuntimePlugin) {
                 $plugin->initialize($agent);
             }
+        }
+        if ($interventions !== []) {
+            (new InterventionRegistry($interventions))->register($agent);
         }
     }
 }

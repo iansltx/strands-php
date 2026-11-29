@@ -181,7 +181,7 @@ final class Agent implements AgentBase, LocalAgent
     public function __construct(private readonly AgentConfig $config)
     {
         $this->concurrency = new InvocationConcurrency($config->concurrentInvocationMode);
-        $this->pluginRegistry = new PluginRegistry($config->plugins);
+        $this->pluginRegistry = new PluginRegistry([...$config->plugins, ...$config->interventions]);
         $this->memoryManager = $config->memoryManager;
         $this->checkpointing = $config->checkpointing;
         if ($this->memoryManager !== null) {

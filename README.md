@@ -46,6 +46,10 @@ echo $result->text();
 
 `Strands\Harness\Harness::create()` includes `programmatic_tool_caller`. To use it, install `pydantic-monty==0.0.23` in a Python environment and set `STRANDS_MONTY_PYTHON` to that environment’s interpreter. The tool otherwise uses `python3` from `PATH`. The interpreter runs the program in Monty and sends tool calls back through the PHP agent’s hooks and middleware.
 
+## Cedar authorization
+
+Pass a `.cedar` policy path to the harness `interventions` option, or create `Strands\VendedInterventions\Cedar\CedarAuthorization` and add it to `AgentConfig::interventions`. Install `cedarpy==4.12.2` in a Python environment. Install `cedar-policy-mcp-schema-generator==0.7.0` there too if you want Cedar to generate schemas from tool specs. Set `STRANDS_CEDAR_PYTHON` to the interpreter path when it differs from `python3`.
+
 ## Quality gates
 
 ```sh

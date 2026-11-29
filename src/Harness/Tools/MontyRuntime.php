@@ -14,6 +14,7 @@ use Amp\Sync\LocalMutex;
 use Revolt\EventLoop;
 use Strands\Exceptions\ToolException;
 use Strands\Runtime\AggregateException;
+use Strands\Runtime\JsonProcess;
 use Strands\Runtime\StopAll;
 use Strands\Runtime\TaskPool;
 use Strands\Support\Json;
@@ -32,7 +33,7 @@ final readonly class MontyRuntime implements ProgrammaticRuntime
     {
         $input = self::encode(['type' => 'run', 'code' => $code, 'tools' => $externalTools]);
         $python = $this->python ?? (getenv('STRANDS_MONTY_PYTHON') ?: 'python3');
-        $process = Process::start([$python, '-I', '-u', __DIR__ . '/monty_worker.py'], environment: self::environment(), cancellation: $cancellation);
+        $process = Process::start([$python, '-I', '-u', __DIR__ . '/monty_worker.py'], environment: JsonProcess::environment(), cancellation: $cancellation);
         $stdin = $process->getStdin();
         $stdout = $process->getStdout();
         $writeLock = new LocalMutex();
@@ -147,20 +148,6 @@ final readonly class MontyRuntime implements ProgrammaticRuntime
         }
 
         return $json . "\n";
-    }
-
-    /** @return array<string, string> */
-    private static function environment(): array
-    {
-        $environment = ['PYTHONIOENCODING' => 'utf-8'];
-        foreach (['PATH', 'SystemRoot', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL'] as $name) {
-            $value = getenv($name);
-            if (is_string($value)) {
-                $environment[$name] = $value;
-            }
-        }
-
-        return $environment;
     }
 
     private static function reap(Process $process): void
