@@ -15,6 +15,8 @@ use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Agent\InvokeOptions;
 use Strands\Exceptions\StructuredOutputError;
+use Strands\Hooks\AfterInvocationEvent;
+use Strands\Hooks\BeforeInvocationEvent;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
@@ -30,6 +32,7 @@ use Strands\Models\OllamaModel;
 use Strands\Models\OpenAIResponsesModel;
 use Strands\Models\StreamOptions;
 use Strands\Models\StructuredOutputRequest;
+use Strands\Tests\Fixtures\AgenticScriptedModel;
 use Strands\Tests\Fixtures\CatalogReport;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
@@ -110,6 +113,73 @@ final class StructuredOutputAndStatefulModelTest extends TestCase
         $this->expectException(StructuredOutputError::class);
         $this->expectExceptionMessage(StopReason::ContentFiltered->value);
         iterator_to_array($model->structuredOutput($request, [Message::user('prompt')]), false);
+    }
+
+    public function testLegacyStructuredOutputWarnsAboutDroppedBlocksAndKeepsHistory(): void
+    {
+        $history = [Message::user('Catalog French movies.'), Message::assistant('Amélie is a choice.')];
+        $model = new AgenticScriptedModel([Events::toolUse('structured_output', 'out', '{"label":"Amélie"}')]);
+        $hooks = [];
+        $agent = new Agent(new AgentConfig(
+            model: $model,
+            messages: $history,
+            systemPrompt: [new TextBlock('Catalog films.'), new CachePointBlock(), new TextBlock('Use original titles.')],
+            hooks: [
+                BeforeInvocationEvent::class => static function (BeforeInvocationEvent $event) use (&$hooks): void {
+                    $hooks[] = $event;
+                },
+                AfterInvocationEvent::class => static function (AfterInvocationEvent $event) use (&$hooks): void {
+                    $hooks[] = $event;
+                },
+            ],
+        ));
+        $saved = $agent->messages();
+        $warnings = [];
+        set_error_handler(static function (int $level, string $message) use (&$warnings): bool {
+            $warnings[$level][] = $message;
+
+            return true;
+        }, E_USER_DEPRECATED | E_USER_WARNING);
+        try {
+            $temporary = Message::user('Return the title.');
+            $answer = $agent->structuredOutput(CatalogReport::class, [$temporary]);
+        } finally {
+            restore_error_handler();
+        }
+
+        self::assertInstanceOf(CatalogReport::class, $answer);
+        self::assertSame('Amélie', $answer->label);
+        self::assertSame([...$saved, $temporary], $model->inputs[0]);
+        self::assertSame($saved, $agent->messages());
+        self::assertSame("Catalog films.\n\nUse original titles.", $model->options[0]?->systemPrompt);
+        self::assertInstanceOf(BeforeInvocationEvent::class, $hooks[0]);
+        self::assertSame([$temporary], $hooks[0]->messages);
+        self::assertInstanceOf(AfterInvocationEvent::class, $hooks[1]);
+        self::assertNull($hooks[1]->error);
+        self::assertCount(1, $warnings[E_USER_DEPRECATED]);
+        self::assertCount(1, $warnings[E_USER_WARNING]);
+        self::assertStringContainsString('cachePoint', $warnings[E_USER_WARNING][0]);
+    }
+
+    public function testLegacyStructuredOutputRequiresHistoryOrInputAndReleasesInvocationOnFailure(): void
+    {
+        $model = new AgenticScriptedModel([Events::text('ordinary reply')]);
+        $agent = new Agent(new AgentConfig($model));
+        set_error_handler(static fn (): bool => true, E_USER_DEPRECATED);
+        try {
+            try {
+                $agent->structuredOutput(CatalogReport::class);
+                self::fail('Structured output without a prompt or history was accepted.');
+            } catch (\InvalidArgumentException $error) {
+                self::assertStringContainsString('No conversation history or prompt', $error->getMessage());
+            }
+        } finally {
+            restore_error_handler();
+        }
+
+        self::assertSame(0, $model->calls);
+        self::assertFalse($agent->isInvoking());
+        self::assertSame('ordinary reply', $agent->invoke('prompt')->text());
     }
 
     public function testInvocationSchemaOverridesTheAgentDefault(): void

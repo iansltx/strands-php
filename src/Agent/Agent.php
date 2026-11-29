@@ -82,6 +82,7 @@ use Strands\Storage\LocalFileStorage;
 use Strands\Storage\NamespacedStorage;
 use Strands\Telemetry\CurrentContext;
 use Strands\Telemetry\EventLoopMetrics;
+use Strands\Telemetry\Telemetry;
 use Strands\Telemetry\Trace;
 use Strands\Hooks\AfterEventLoopCycleEvent;
 use Strands\Hooks\BeforeEventLoopCycleEvent;
@@ -602,6 +603,115 @@ final class Agent implements AgentBase, LocalAgent
 
             return $stream->getReturn();
         });
+    }
+
+    /**
+     * Generate structured data from the current history and an optional temporary prompt.
+     *
+     * @deprecated Use InvokeOptions::structuredOutput for an agent turn.
+     * @param string|array<string, mixed>|StructuredOutputRequest $schema
+     * @param string|ContentBlock|Message|array<mixed>|null $prompt
+     */
+    #[\Deprecated(message: 'Use InvokeOptions::structuredOutput for an agent turn.')]
+    public function structuredOutput(array|string|StructuredOutputRequest $schema, string|ContentBlock|Message|array|null $prompt = null): mixed
+    {
+        if ($this->interruptState->isActivated()) {
+            throw new ConfigurationException('Structured output is unavailable while the agent is waiting for interrupt responses.');
+        }
+
+        $system = $this->legacyStructuredOutputPrompt();
+        $this->openInvocation(null);
+        $frame = $this->enterInvocation();
+        $state = new StateStore();
+        $error = null;
+        $this->activeInvocationState = $state;
+        $this->activeInvocationContext = null;
+        $this->initializeCancellation(null);
+
+        try {
+            $input = $prompt === null || $prompt === '' || $prompt === [] ? [] : Continuation::normalize($prompt);
+            $before = new BeforeInvocationEvent($this, $state, $input);
+            $this->assertNoUnexpectedInterrupts($this->hooks->dispatch($before), 'structured output');
+            if ($before->cancel !== false) {
+                throw new StructuredOutputError(is_string($before->cancel) ? $before->cancel : 'Structured output was cancelled by a hook.');
+            }
+            $messages = [...$this->messages, ...($before->messages ?? [])];
+            if ($messages === []) {
+                throw new \InvalidArgumentException('No conversation history or prompt provided.');
+            }
+            $request = $schema instanceof StructuredOutputRequest ? $schema : StructuredOutputSchema::from($schema);
+            return $this->runStructuredOutput($request ?? throw new \InvalidArgumentException('A schema is required.'), $messages, $system);
+        } catch (\Throwable $exception) {
+            $error = $exception;
+            throw $exception;
+        } finally {
+            try {
+                $last = $this->messages[count($this->messages) - 1] ?? $this->emptyAssistantMessage();
+                $after = new AfterInvocationEvent($this, $last, invocationState: $state, error: $error);
+                try {
+                    $this->assertNoUnexpectedInterrupts($this->hooks->dispatch($after), 'structured output cleanup');
+                } finally {
+                    Continuation::abandon($after, $error ?? new \LogicException('Direct structured output does not continue the conversation.'));
+                }
+            } finally {
+                $this->leaveInvocation($frame);
+            }
+        }
+    }
+
+    private function legacyStructuredOutputPrompt(): ?string
+    {
+        if (!is_array($this->systemPrompt)) {
+            return $this->systemPrompt;
+        }
+        $text = [];
+        $dropped = [];
+        foreach ($this->systemPrompt as $block) {
+            if ($block instanceof TextBlock) {
+                $text[] = $block->text;
+            } else {
+                $dropped[$block->type()] = true;
+            }
+        }
+        if ($dropped !== []) {
+            $types = array_keys($dropped);
+            sort($types);
+            trigger_error('Agent::structuredOutput drops system prompt blocks ' . implode(', ', $types) . '. Use InvokeOptions::structuredOutput to retain them.', E_USER_WARNING);
+        }
+
+        return $text === [] ? null : implode("\n\n", $text);
+    }
+
+    /** @param list<Message> $messages */
+    private function runStructuredOutput(StructuredOutputRequest $request, array $messages, ?string $system): mixed
+    {
+        $telemetry = Telemetry::current();
+        $span = $telemetry->config->enabled ? $telemetry->startSpan('execute_structured_output', [
+            'gen_ai.system' => 'strands-agents',
+            'gen_ai.agent.name' => $this->name(),
+            'gen_ai.agent.id' => $this->id(),
+            'gen_ai.operation.name' => 'execute_structured_output',
+            'gen_ai.input.messages' => $telemetry->config->redact('gen_ai.input.messages', Json::encode($messages)),
+            'gen_ai.system_instructions' => $system === null ? null : $telemetry->config->redact('gen_ai.system_instructions', $system),
+        ]) : null;
+        $scope = $span?->activate();
+        try {
+            $stream = $this->model->structuredOutput($request, $messages, new StreamOptions(
+                systemPrompt: $system,
+                cancellationSignal: $this->currentCancellationSignal(),
+            ));
+            foreach ($stream as $event) {
+                $this->emit($event);
+            }
+
+            return $stream->getReturn();
+        } catch (\Throwable $error) {
+            $span?->recordException($error);
+            throw $error;
+        } finally {
+            $scope?->detach();
+            $span?->end();
+        }
     }
 
     /**
