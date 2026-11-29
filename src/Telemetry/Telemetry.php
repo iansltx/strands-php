@@ -4,19 +4,52 @@ declare(strict_types=1);
 
 namespace Strands\Telemetry;
 
+use Strands\Models\Model;
+use Strands\Plugins\ModelDecorator;
+
 final readonly class Telemetry
 {
+    /** @var \WeakMap<TelemetryContext, Model> */
+    private \WeakMap $modelSpans;
+
     public function __construct(
         public TelemetryConfig $config,
         public Tracer $tracer,
         public Meter $meter,
     ) {
+        $this->modelSpans = new \WeakMap();
     }
 
     /** @param array<string, bool|int|float|string|null> $attributes */
     public function startSpan(string $name, array $attributes = []): ContextualSpan
     {
         return (new ContextualTracer($this->tracer, $this->config))->startSpan($name, $attributes);
+    }
+
+    /**
+     * @internal
+     * @param array<string, bool|int|float|string|null> $attributes
+     */
+    public function startChatSpan(Model $model, array $attributes): ContextualSpan
+    {
+        $span = $this->startSpan('chat', $attributes);
+        if ($this->config->usageOnModelSpansOnly) {
+            $this->modelSpans[$span->context] = $model;
+        }
+
+        return $span;
+    }
+
+    /** @internal */
+    public function hasActiveChatSpan(Model $model): bool
+    {
+        $context = CurrentContext::current();
+        $owner = $context === null ? null : ($this->modelSpans[$context] ?? null);
+        while ($owner instanceof ModelDecorator && $owner !== $model) {
+            $owner = $owner->innerModel();
+        }
+
+        return $owner === $model;
     }
 
     public static function create(

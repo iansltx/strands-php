@@ -40,10 +40,12 @@ final class TelemetryModel extends ModelDecorator
             return;
         }
 
+        $config = $this->telemetry->config;
+        $recordsUsage = !$config->usageOnModelSpansOnly || !$this->telemetry->hasActiveChatSpan($this);
         $attributes = $this->streamAttributes();
         $attributes['gen_ai.input.messages'] = $this->telemetry->config->redact(
             'gen_ai.input.messages',
-            Json::encode($messages),
+            $config->latestGenAiConventions ? ContentParts::serializeMessages($messages) : Json::encode($messages),
         );
         $systemInstructions = ContentParts::systemInstructions($options?->systemPrompt);
         if ($systemInstructions !== null) {
@@ -63,8 +65,8 @@ final class TelemetryModel extends ModelDecorator
         try {
             foreach ($this->inner->stream($messages, $options) as $event) {
                 $eventCount++;
-                if ($event instanceof ModelMetadataEvent && $event->usage !== null) {
-                    TelemetryUsage::record($span, $event->usage);
+                if ($recordsUsage && $event instanceof ModelMetadataEvent && $event->usage !== null) {
+                    TelemetryUsage::record($span, $event->usage, $config->latestGenAiConventions);
                 }
                 yield $event;
             }
@@ -132,6 +134,7 @@ final class TelemetryModel extends ModelDecorator
     {
         $attributes = $this->telemetry->config->attributes;
         $attributes['service.name'] = $this->telemetry->config->serviceName;
+        $attributes['gen_ai.operation.name'] = 'chat';
 
         $modelId = $this->modelId();
         if ($modelId !== null) {

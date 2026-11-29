@@ -12,6 +12,11 @@ final readonly class TelemetryConfig
     /** @var bool|\Closure(string): bool|list<callable(string): bool> */
     public bool|\Closure|array $baggageProcessor;
 
+    public bool $usageOnModelSpansOnly;
+    public bool $useLatestInvocationTokens;
+    public bool $latestGenAiConventions;
+    public bool $includeToolDefinitions;
+
     /**
      * @param bool|callable(string): bool|list<callable(string): bool> $baggageProcessor
      * @param array<string, bool|int|float|string|null> $attributes
@@ -26,10 +31,13 @@ final readonly class TelemetryConfig
     ) {
         $this->baggageProcessor = is_callable($baggageProcessor)
             ? \Closure::fromCallable($baggageProcessor) : $baggageProcessor;
+        $flags = self::conventionFlags();
+        $this->usageOnModelSpansOnly = in_array('gen_ai_usage_on_model_spans_only', $flags, true);
+        $this->useLatestInvocationTokens = in_array('gen_ai_use_latest_invocation_tokens', $flags, true);
+        $this->latestGenAiConventions = in_array('gen_ai_latest_experimental', $flags, true);
+        $this->includeToolDefinitions = in_array('gen_ai_tool_definitions', $flags, true);
         if ($unredactedAttributes === null) {
-            $optIn = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
-            foreach (explode(',', $optIn === false ? '' : $optIn) as $token) {
-                $token = trim($token);
+            foreach ($flags as $token) {
                 if (str_starts_with($token, 'gen_ai_unredacted_attributes=')) {
                     $value = substr($token, strlen('gen_ai_unredacted_attributes='));
                     $unredactedAttributes = array_values(array_filter(
@@ -48,6 +56,17 @@ final readonly class TelemetryConfig
         if ($this->serviceName === "") {
             throw new \InvalidArgumentException("serviceName cannot be empty.");
         }
+    }
+
+    /**
+     * @internal
+     * @return list<string>
+     */
+    public static function conventionFlags(): array
+    {
+        $optIn = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
+
+        return array_map(trim(...), explode(',', $optIn === false ? '' : $optIn));
     }
 
     public function redact(string $attribute, string $value): string

@@ -44,6 +44,11 @@ abstract class ModelDecorator extends Model
         return $this->inner->providerName();
     }
 
+    public function usesBedrock(): bool
+    {
+        return $this->inner->usesBedrock();
+    }
+
     public function supportsStructuredOutput(): bool
     {
         return $this->inner->supportsStructuredOutput();

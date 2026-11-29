@@ -15,7 +15,11 @@ use Strands\Hooks\BeforeModelCallEvent;
 use Strands\Hooks\BeforeToolCallEvent;
 use Strands\Hooks\HookProvider;
 use Strands\Hooks\HookRegistry;
+use Strands\Messages\Message;
+use Strands\Messages\StopReason;
+use Strands\Models\Usage;
 use Strands\Support\Json;
+use Strands\Tools\ToolSpec;
 
 final class TelemetryHooks implements HookProvider
 {
@@ -36,7 +40,7 @@ final class TelemetryHooks implements HookProvider
             $state = $this->states[$event->agent] ??= new TelemetryHookState();
             $attributes = $this->attributes('execute_event_loop_cycle');
             $attributes['event_loop.cycle_id'] = $event->cycleId;
-            $attributes['gen_ai.input.messages'] = $this->content('gen_ai.input.messages', $event->messages);
+            $attributes['gen_ai.input.messages'] = $this->messages('gen_ai.input.messages', $event->messages);
             $state->start('cycle', $this->telemetry->startSpan('execute_event_loop_cycle', $attributes));
         }, HookOrder::SDK_FIRST);
         $registry->add(AfterEventLoopCycleEvent::class, function (object $event): void {
@@ -50,10 +54,10 @@ final class TelemetryHooks implements HookProvider
             }
             try {
                 if ($event->message !== null) {
-                    $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
+                    $span->setAttribute('gen_ai.output.messages', $this->messages('gen_ai.output.messages', $event->message));
                 }
                 if ($event->toolResult !== null) {
-                    $span->setAttribute('tool.result', $this->content('gen_ai.input.messages', $event->toolResult));
+                    $span->setAttribute('tool.result', $this->messages('gen_ai.input.messages', $event->toolResult));
                 }
                 if ($event->error !== null) {
                     $span->recordException($event->error);
@@ -70,6 +74,15 @@ final class TelemetryHooks implements HookProvider
             $this->states[$event->agent] = $state;
             $attributes = $this->attributes('invoke_agent');
             $attributes['gen_ai.agent.name'] = $event->agent->name();
+            $attributes['gen_ai.agent.id'] = $event->agent->id();
+            $attributes['gen_ai.request.model'] = $event->agent->model()->modelId();
+            $toolNames = $event->agent->toolNames();
+            if ($toolNames !== []) {
+                $attributes['gen_ai.agent.tools'] = Json::encode($toolNames);
+            }
+            if ($this->telemetry->config->includeToolDefinitions && $toolNames !== []) {
+                $attributes['gen_ai.tool.definitions'] = $this->toolDefinitions($event->agent->toolRegistry()->specs());
+            }
             $systemInstructions = ContentParts::systemInstructions($event->agent->systemPrompt());
             if ($systemInstructions !== null) {
                 $attributes['gen_ai.system_instructions'] =
@@ -88,8 +101,18 @@ final class TelemetryHooks implements HookProvider
             try {
                 $span = $state->spans['agent'] ?? null;
                 if ($span !== null && $event->result !== null) {
-                    $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
-                    TelemetryUsage::record($span, $event->result->metrics->accumulatedUsage);
+                    $span->setAttribute('gen_ai.output.messages', $this->messages('gen_ai.output.messages', $event->message, $event->result->stopReason));
+                    $endpoint = getenv('OTEL_EXPORTER_OTLP_ENDPOINT');
+                    if (is_string($endpoint) && str_contains(strtolower($endpoint), 'langfuse')) {
+                        $span->setAttribute('langfuse.observation.type', 'span');
+                    }
+                    $config = $this->telemetry->config;
+                    if (!$config->usageOnModelSpansOnly) {
+                        $metrics = $event->result->metrics;
+                        $usage = $config->useLatestInvocationTokens
+                            ? ($metrics->latestAgentInvocation()->usage ?? new Usage()) : $metrics->accumulatedUsage;
+                        TelemetryUsage::record($span, $usage, $config->latestGenAiConventions);
+                    }
                 }
                 $cancellationType = $this->cancellationType($event);
                 foreach (array_reverse($state->spans, true) as $key => $active) {
@@ -119,9 +142,10 @@ final class TelemetryHooks implements HookProvider
             }
             $state = $this->states[$event->agent] ??= new TelemetryHookState();
             $attributes = $this->attributes('chat');
-            $attributes['gen_ai.request.model'] = ($event->model ?? $event->agent->model())->modelId();
-            $attributes['gen_ai.input.messages'] = $this->content('gen_ai.input.messages', $event->messages);
-            $state->start('chat', $this->telemetry->startSpan('chat', $attributes));
+            $model = $event->model ?? $event->agent->model();
+            $attributes['gen_ai.request.model'] = $model->modelId();
+            $attributes['gen_ai.input.messages'] = $this->messages('gen_ai.input.messages', $event->messages);
+            $state->start('chat', $this->telemetry->startChatSpan($model, $attributes));
         });
         $registry->add(AfterModelCallEvent::class, function (object $event): void {
             if (!$event instanceof AfterModelCallEvent) {
@@ -134,10 +158,10 @@ final class TelemetryHooks implements HookProvider
             }
             try {
                 if ($event->message !== null) {
-                    $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
+                    $span->setAttribute('gen_ai.output.messages', $this->messages('gen_ai.output.messages', $event->message, $event->stopReason));
                 }
                 if ($event->result?->metadata?->usage !== null) {
-                    TelemetryUsage::record($span, $event->result->metadata->usage);
+                    TelemetryUsage::record($span, $event->result->metadata->usage, $this->telemetry->config->latestGenAiConventions);
                 }
                 if ($event->error !== null) {
                     $span->recordException($event->error);
@@ -212,5 +236,26 @@ final class TelemetryHooks implements HookProvider
     private function content(string $attribute, mixed $value): string
     {
         return $this->telemetry->config->redact($attribute, Json::encode($value));
+    }
+
+    /** @param Message|list<Message>|null $messages */
+    private function messages(string $attribute, Message|array|null $messages, ?StopReason $finishReason = null): string
+    {
+        $config = $this->telemetry->config;
+        $value = $config->latestGenAiConventions
+            ? ContentParts::serializeMessages($messages, $finishReason) : Json::encode($messages);
+
+        return $config->redact($attribute, $value);
+    }
+
+    /** @param list<ToolSpec> $specs */
+    private function toolDefinitions(array $specs): string
+    {
+        return $this->content('gen_ai.tool.definitions', array_map(static fn (ToolSpec $spec): array => [
+            'name' => $spec->name,
+            'description' => $spec->description,
+            'inputSchema' => $spec->inputSchema,
+            'outputSchema' => $spec->outputSchema,
+        ], $specs));
     }
 }

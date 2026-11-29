@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\Telemetry;
 
 use Strands\Messages\ContentBlock;
+use Strands\Messages\Message;
+use Strands\Messages\StopReason;
 use Strands\Support\Json;
 
 /**
@@ -34,6 +36,22 @@ final class ContentParts
         return Json::encode(self::mapBlocks($blocks));
     }
 
+    /** @param Message|list<Message>|null $messages */
+    public static function serializeMessages(Message|array|null $messages, ?StopReason $finishReason = null): string
+    {
+        $messages = $messages instanceof Message ? [$messages] : ($messages ?? []);
+        $output = [];
+        foreach ($messages as $message) {
+            $item = ['role' => $message->role->value, 'parts' => self::mapBlocks(self::blocksFrom($message->content))];
+            if ($finishReason !== null) {
+                $item['finish_reason'] = $finishReason->value;
+            }
+            $output[] = $item;
+        }
+
+        return Json::encode($output);
+    }
+
     /**
      * Map content-block dictionaries to OpenTelemetry parts entries.
      *
@@ -60,6 +78,19 @@ final class ContentParts
 
             if (isset($block['text'])) {
                 $parts[] = ['type' => 'text', 'content' => $block['text']];
+                continue;
+            }
+
+            $injected = $block['injected'] ?? null;
+            if (is_array($injected) && is_string($injected['text'] ?? null)) {
+                $parts[] = ['type' => 'text', 'content' => $injected['text']];
+                continue;
+            }
+
+            if (array_key_exists('reasoningContent', $block)) {
+                $reasoning = $block['reasoningContent'];
+                $text = is_array($reasoning) ? ($reasoning['reasoningText']['text'] ?? null) : null;
+                $parts[] = is_string($text) && $text !== '' ? ['type' => 'reasoning', 'content' => $text] : ['type' => 'reasoningContent'];
                 continue;
             }
 

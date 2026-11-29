@@ -8,14 +8,15 @@ use Strands\Models\Usage;
 
 final class TelemetryUsage
 {
-    public static function record(Span $span, Usage $usage): void
+    public static function record(Span $span, Usage $usage, ?bool $latestConventions = null): void
     {
-        $span->setAttribute(
-            'gen_ai.usage.input_tokens',
-            self::totalPromptTokens($usage, $usage->providerTotalTokens),
-        );
+        $prompt = self::totalPromptTokens($usage, $usage->providerTotalTokens);
+        $span->setAttribute('gen_ai.usage.input_tokens', $prompt);
         $span->setAttribute('gen_ai.usage.output_tokens', $usage->outputTokens);
-        $latest = self::usesLatestConventions();
+        $span->setAttribute('gen_ai.usage.prompt_tokens', $prompt);
+        $span->setAttribute('gen_ai.usage.completion_tokens', $usage->outputTokens);
+        $span->setAttribute('gen_ai.usage.total_tokens', $usage->totalTokens());
+        $latest = $latestConventions ?? self::usesLatestConventions();
         if ($usage->cacheReadInputTokens !== null) {
             $span->setAttribute('gen_ai.usage.cache_read.input_tokens', $usage->cacheReadInputTokens);
             if (!$latest) {
@@ -33,12 +34,7 @@ final class TelemetryUsage
     /** @internal */
     public static function usesLatestConventions(): bool
     {
-        $optIn = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
-        return in_array(
-            'gen_ai_latest_experimental',
-            array_map(trim(...), explode(',', $optIn === false ? '' : $optIn)),
-            true,
-        );
+        return in_array('gen_ai_latest_experimental', TelemetryConfig::conventionFlags(), true);
     }
 
     /**
