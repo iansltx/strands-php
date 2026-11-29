@@ -21,6 +21,8 @@ use Strands\Harness\Internal\Paths;
 use Strands\Harness\Internal\RecallOnlyMemoryStore;
 use Strands\Harness\Internal\TelemetrySetup;
 use Strands\Mcp\McpClient;
+use Strands\Memory\Extraction\ExtractionConfig;
+use Strands\Memory\Extraction\ModelExtractor;
 use Strands\Memory\MemoryManager;
 use Strands\Memory\MemoryStore;
 use Strands\Messages\ContentBlock;
@@ -92,11 +94,11 @@ final class Harness
         if ($configuredAnalyst !== null && !is_string($configuredAnalyst) && !$configuredAnalyst instanceof Model) {
             throw new ConfigValidationException(['A web_fetch model module must export a Model or a model identifier.']);
         }
-        $webFetchModel = $webFetch === false ? null : ModelResolver::resolveWebFetch(
-            $main,
-            $configuredAnalyst,
-            $cooperativeHttp,
-        );
+        $memory = $options->memory();
+        $defaultMemory = $memory !== false && !$memory instanceof MemoryManager && ($values['memoryStores'] ?? []) === [];
+        $analyst = $webFetch !== false || $defaultMemory
+            ? ModelResolver::resolveWebFetch($main, $configuredAnalyst, $cooperativeHttp)
+            : $model;
         $servers = $values['mcpServers'] ?? null;
         $mcp = is_string($servers) || $servers instanceof \stdClass ? McpServers::load($servers) : [];
         $configuredSandbox = $values['sandbox'] ?? null;
@@ -111,9 +113,9 @@ final class Harness
             [...self::configuredTools($values['tools'] ?? []), ...$tools, ...$mcp],
             [...self::configuredPlugins($values['plugins'] ?? []), ...$plugins],
             $sandbox ?? $configuredSandbox ?? new NotASandboxLocalEnvironment(),
+            $analyst,
             $storage,
             webSearch: $webSearch,
-            webFetchModel: $webFetchModel,
             programmaticRuntime: $programmaticRuntime,
             interventionAsk: $interventionAsk,
         );
@@ -134,32 +136,32 @@ final class Harness
         array $tools,
         array $consumerPlugins,
         Sandbox $sandbox,
+        Model $analyst,
         ?Storage $storage = null,
         ?AgentSpec $child = null,
         ?string $webSearch = null,
-        ?Model $webFetchModel = null,
         ?ProgrammaticRuntime $programmaticRuntime = null,
         string|callable|null $interventionAsk = null,
     ): Agent {
         $values = $options->toArray();
         $plugins = self::plugins($values, $options, $consumerPlugins, $interventionAsk);
-        $builtins = self::builtinTools($selection, $webFetchModel ?? $model, $programmaticRuntime ?? new MontyRuntime(), $webSearch);
+        $builtins = self::builtinTools($selection, $analyst, $programmaticRuntime ?? new MontyRuntime(), $webSearch);
         $subagent = $selection['subagent'];
         if ($subagent !== false) {
             $depth = $subagent instanceof \stdClass ? ($subagent->maxDepth ?? null) : null;
-            $builtinNames = [...array_keys($builtins), 'subagent'];
+            $builtinNames = [...array_keys(array_diff_key($builtins, ['web_search' => true])), 'subagent'];
             $namedConsumerTools = array_map(static fn (Tool $tool): string => $tool->name(), array_filter(
                 $tools,
                 static fn (mixed $tool): bool => $tool instanceof Tool,
             ));
             $choices = array_values(array_unique([...$builtinNames, ...$namedConsumerTools]));
             $builtins['subagent'] = Subagent::create(
-                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webSearch, $webFetchModel, $programmaticRuntime, $interventionAsk): Agent {
+                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webSearch, $analyst, $programmaticRuntime, $interventionAsk): Agent {
                     $childTools = $tools;
                     $childSelection = $selection;
                     if ($spec->tools !== null) {
-                        foreach ($childSelection as $name => $enabled) {
-                            if (!in_array($name, $spec->tools, true)) {
+                        foreach (array_keys($childSelection) as $name) {
+                            if ($name !== 'web_search' && !in_array($name, $spec->tools, true)) {
                                 $childSelection[$name] = false;
                             }
                         }
@@ -174,9 +176,9 @@ final class Harness
                         $childTools,
                         $consumerPlugins,
                         $sandbox,
+                        $analyst,
                         child: $spec,
                         webSearch: $webSearch,
-                        webFetchModel: $webFetchModel,
                         programmaticRuntime: $programmaticRuntime,
                         interventionAsk: $interventionAsk,
                     );
@@ -205,7 +207,7 @@ final class Harness
             'appState' => $child === null ? self::state($values['appState'] ?? null) : [],
             'modelState' => $child === null ? self::state($values['modelState'] ?? null) : [],
             'contextManager' => self::context($values['contextManager'] ?? null),
-            'displayOutput' => ($values['displayOutput'] ?? false) === true,
+            'displayOutput' => $child === null && ($values['displayOutput'] ?? false) === true,
             'name' => $child->name ?? (string) $values['name'],
             'id' => $child->name ?? (is_string($id) ? $id : 'agent'),
             'description' => $child === null && is_string($description) ? $description : null,
@@ -215,14 +217,20 @@ final class Harness
             'autoLoadSession' => ($values['autoLoadSession'] ?? true) === true,
             'autoSaveSession' => ($values['autoSaveSession'] ?? true) === true,
             'storage' => $storage ?? $sessionStorage,
-            'memoryManager' => self::memory($options->memory(), $values['memoryStores'] ?? [], readOnly: $child !== null),
+            'memoryManager' => self::memory($options->memory(), $values['memoryStores'] ?? [], $analyst, $child !== null),
             'checkpointing' => $child === null && ($values['checkpointing'] ?? false) === true,
             'sandbox' => $sandbox,
             'backgroundTasks' => self::backgroundTasks($values['backgroundTasks'] ?? true, $builtins['subagent'] ?? null),
             'interventions' => [],
         ];
 
-        return new Agent(self::agentConfig($configuration, $child === null ? $values : []));
+        $overrides = $child === null ? $values : array_intersect_key($values, ['hooks' => true]);
+        $agent = new Agent(self::agentConfig($configuration, $overrides));
+        foreach ($sandbox->getTools() as $tool) {
+            $agent->toolRegistry()->remove($tool->name());
+        }
+
+        return $agent;
     }
 
     /**
@@ -506,8 +514,12 @@ final class Harness
         return [new SnapshotSessionManager($id, $storage, SaveLatestStrategy::Message), $storage];
     }
 
-    private static function memory(bool|\stdClass|MemoryManager $option, mixed $configuredStores = [], bool $readOnly = false): ?MemoryManager
-    {
+    private static function memory(
+        bool|\stdClass|MemoryManager $option,
+        mixed $configuredStores,
+        Model $analyst,
+        bool $readOnly,
+    ): ?MemoryManager {
         if ($option instanceof MemoryManager) {
             return $readOnly ? null : $option;
         }
@@ -527,9 +539,14 @@ final class Harness
         if ($stores !== []) {
             return new MemoryManager($stores);
         }
-        $storage = new LocalFileStorage((string) ($option->dir ?? Defaults::DEFAULT_MEMORY_DIR));
+        $storage = (new LocalFileStorage((string) ($option->dir ?? Defaults::DEFAULT_MEMORY_DIR)))->namespace('');
 
-        return new MemoryManager([new FileMemoryStore('memory', $storage, writable: !$readOnly, extraction: !$readOnly)]);
+        return new MemoryManager([new FileMemoryStore(
+            'memory',
+            $storage,
+            writable: !$readOnly,
+            extraction: $readOnly ? false : new ExtractionConfig(extractor: new ModelExtractor($analyst)),
+        )]);
     }
 
     private static function context(mixed $value): ContextManagerConfig|string|false

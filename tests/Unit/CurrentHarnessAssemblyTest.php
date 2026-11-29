@@ -10,16 +10,19 @@ use PHPUnit\Framework\TestCase;
 use Strands\Harness\Config;
 use Strands\Harness\Harness;
 use Strands\Harness\ModelResolver;
+use Strands\Hooks\BeforeInvocationEvent;
 use Strands\Messages\StopReason;
 use Strands\Models\AnthropicModel;
 use Strands\Models\CacheConfig;
 use Strands\Models\OpenAIResponsesModel;
 use Strands\Sandbox\Sandbox;
 use Strands\Storage\InMemoryStorage;
+use Strands\Storage\LocalFileStorage;
 use Strands\Support\Json;
 use Strands\Tests\Fixtures\AgenticScriptedModel;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
+use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
 
 final class CurrentHarnessAssemblyTest extends TestCase
@@ -27,7 +30,9 @@ final class CurrentHarnessAssemblyTest extends TestCase
     public function testHarnessAssemblesSelectedToolsAndAnExecutableAgent(): void
     {
         $sandbox = $this->createMock(Sandbox::class);
-        $sandbox->method('getTools')->willReturn([]);
+        $sandbox->method('getTools')->willReturn([
+            new FunctionTool('sandbox_shell', 'Run a sandbox command.', [], static fn (): string => ''),
+        ]);
         $sandbox->expects(self::once())->method('readText')->with('/workspace/readme.txt')->willReturn('Hello');
         $model = new AgenticScriptedModel([
             Events::toolUse('read', 'readme', '{"path":"/workspace/readme.txt"}'),
@@ -126,6 +131,87 @@ final class CurrentHarnessAssemblyTest extends TestCase
         self::assertStringContainsString('Background task dispatched', Json::encode($agent->messages()));
         self::assertStringContainsString('manage_work', Json::encode($agent->messages()));
         self::assertStringContainsString('child answer', Json::encode($agent->messages()));
+    }
+
+    public function testHarnessMemoryUsesTheFetchAnalystAndPersistsAtTheConfiguredDirectory(): void
+    {
+        $directory = sys_get_temp_dir() . '/strands-harness-memory-' . bin2hex(random_bytes(8));
+        $disk = new LocalFileStorage($directory);
+        $analyst = new AgenticScriptedModel([Events::text('[{"content":"# Office lamp\nBlue glass is preferred."}]')]);
+        $options = Config::define([
+            'builtinTools' => ['*' => false, 'web_fetch' => ['model' => ['module' => './analyst.php']]],
+            'builtinPlugins' => [], 'session' => false, 'skills' => false, 'contextManager' => false,
+            'memory' => ['dir' => $directory],
+        ])->toRuntimeOptions(moduleResolver: static fn () => $analyst);
+
+        try {
+            $model = new AgenticScriptedModel([Events::text('I will remember that.')]);
+            $agent = Harness::create($options, $model);
+            $agent->invoke('My office lamp should use blue glass.');
+            $agent->shutdown();
+
+            self::assertSame(1, $model->calls);
+            self::assertSame(1, $analyst->calls);
+            self::assertStringContainsString('My office lamp', $analyst->inputs[0][0]->text() ?? '');
+            self::assertSame(['office-lamp.md'], $disk->list());
+            self::assertSame("# Office lamp\nBlue glass is preferred.", $disk->read('office-lamp.md'));
+
+            $recallModel = new AgenticScriptedModel([Events::text('Blue glass.')]);
+            Harness::create($options, $recallModel)->invoke('What did I say about the office lamp?');
+            self::assertStringContainsString('Blue glass is preferred.', Json::encode($recallModel->inputs[0]));
+        } finally {
+            $disk->delete('office-lamp.md');
+            rmdir($directory);
+        }
+    }
+
+    public function testDelegatesRetainSearchHooksAndReadOnlyRecallWhenToolsAreFiltered(): void
+    {
+        $directory = sys_get_temp_dir() . '/strands-harness-delegate-' . bin2hex(random_bytes(8));
+        $disk = new LocalFileStorage($directory);
+        $disk->write('project-lamp.md', '# Project lamp is amber.');
+        $invocations = [];
+        $hooks = [BeforeInvocationEvent::class => static function (BeforeInvocationEvent $event) use (&$invocations): void {
+            $invocations[] = $event->agent;
+        }];
+        $options = Config::define([
+            'builtinTools' => ['*' => false, 'web_search' => 'exa', 'subagent' => true],
+            'builtinPlugins' => [], 'session' => false, 'skills' => false, 'contextManager' => false,
+            'memory' => ['dir' => $directory],
+            'agentConfig' => ['backgroundTasks' => false],
+            'agentConfigModules' => ['hooks' => ['module' => './hooks.php']],
+        ])->toRuntimeOptions(moduleResolver: static fn () => $hooks);
+        $model = new AgenticScriptedModel([
+            Events::toolUse('subagent', 'delegate', '{"task":"What color is the project lamp?","tools":[]}'),
+            Events::text('The lamp is amber.'),
+            Events::text('The delegate confirmed the color.'),
+        ]);
+
+        $log = $directory . '.log';
+        $originalLog = ini_set('error_log', $log);
+        try {
+            $agent = Harness::create($options, $model);
+            self::assertStringNotContainsString('web_search', Json::encode($agent->toolRegistry()->get('subagent')?->spec()->inputSchema));
+            self::assertSame('The delegate confirmed the color.', $agent->invoke('Ask the delegate about the lamp.')->text());
+            self::assertCount(2, $invocations);
+            self::assertSame($agent, $invocations[0]);
+            $child = $invocations[1];
+            self::assertNotSame($agent, $child);
+            self::assertSame(['web_search', 'search_memory'], $child->toolNames());
+            self::assertStringContainsString('# Project lamp is amber.', Json::encode($model->inputs[1]));
+            self::assertCount(4, $model->inputs);
+            self::assertStringContainsString('Extract facts', $model->inputs[3][0]->text() ?? '');
+            $child->shutdown();
+            self::assertSame(4, $model->calls);
+            self::assertSame(['project-lamp.md'], $disk->list());
+        } finally {
+            ini_set('error_log', $originalLog === false ? '' : $originalLog);
+            if (is_file($log)) {
+                unlink($log);
+            }
+            $disk->delete('project-lamp.md');
+            rmdir($directory);
+        }
     }
 
     public function testHarnessResolvesAnExplicitContextPipeline(): void
