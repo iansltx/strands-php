@@ -10,6 +10,7 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
 use Strands\Messages\StopReason;
 use Strands\Models\Model;
+use Strands\Models\ModelInfo;
 use Strands\Models\ModelMessageStopEvent;
 use Strands\Models\ModelMetadataEvent;
 use Strands\Models\ModelStreamEvent;
@@ -26,6 +27,11 @@ final class CancellationAwareModelStream extends Model
     public function __construct(private readonly Model $inner)
     {
         parent::__construct();
+    }
+
+    public function modelInfo(): ModelInfo
+    {
+        return $this->inner->modelInfo();
     }
 
     /**

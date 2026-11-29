@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\ContextManager;
 
+use Strands\ContextManager\Strategies\DeferredToolLoadingStrategy;
 use Strands\ContextManager\Strategies\DropStrategy;
 use Strands\ContextManager\Strategies\SummarizeStrategy;
 use Strands\ContextManager\Strategies\TruncateStrategy;
@@ -42,5 +43,11 @@ final class Offload
         ?SummarizeConfig $config = null,
     ): SummarizeStrategy {
         return new SummarizeStrategy($target, $config);
+    }
+
+    /** @param 'toolSpecs'|list<string> $target */
+    public static function defer(string|array $target = 'toolSpecs'): DeferredToolLoadingStrategy
+    {
+        return new DeferredToolLoadingStrategy($target);
     }
 }

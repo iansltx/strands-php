@@ -21,6 +21,17 @@ use Strands\Support\Media;
 /** @internal */
 final class ModelRequest
 {
+    /** @param list<Message> $messages */
+    public static function countTokens(Model $model, array $messages, StreamOptions $options): int
+    {
+        $messages = ToolReferences::render($messages, $options->toolSpecs, forCounting: true);
+        if ($options->deferredTools !== []) {
+            $options = ToolReferences::unopenedSpecs($options, $model->modelInfo()->capabilities->deferredToolLoading === 'stubs');
+        }
+
+        return $model->countTokens(self::prepare($model, $messages), $options);
+    }
+
     /**
      * @param list<Message> $messages
      * @return list<Message>

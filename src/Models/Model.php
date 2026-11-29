@@ -335,6 +335,10 @@ abstract class Model
         $total = 0;
         if (is_string($options?->systemPrompt)) {
             $total += (int) ceil(strlen($options->systemPrompt) / 4);
+        } elseif (is_array($options?->systemPrompt)) {
+            foreach ($options->systemPrompt as $block) {
+                $total += $this->estimateBlockTokens($block);
+            }
         }
 
         foreach ($messages as $message) {

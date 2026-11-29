@@ -9,7 +9,7 @@ use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
 use Strands\Messages\Message;
 use Strands\Models\Model;
-use Strands\Tools\ToolSpec;
+use Strands\Models\StreamOptions;
 
 final class BeforeModelCallEvent extends HookEvent implements ContinuationHost
 {
@@ -19,7 +19,6 @@ final class BeforeModelCallEvent extends HookEvent implements ContinuationHost
 
     /**
      * @param list<Message> $messages
-     * @param list<ToolSpec>|null $toolSpecs
      */
     public function __construct(
         public Agent $agent,
@@ -29,7 +28,7 @@ final class BeforeModelCallEvent extends HookEvent implements ContinuationHost
         public ?int $projectedInputTokens = null,
         public bool|string $cancel = false,
         public int $dynamicTrailingBlocks = 0,
-        public readonly ?array $toolSpecs = null,
+        public readonly ?StreamOptions $request = null,
     ) {
         $this->invocationContext = $agent->currentInvocationContext();
     }

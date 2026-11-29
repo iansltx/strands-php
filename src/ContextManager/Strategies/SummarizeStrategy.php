@@ -20,6 +20,7 @@ use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Models\Model;
+use Strands\Models\StreamOptions;
 use Strands\Models\SummarizeOptions;
 
 /** Summarize strategy — replaces oversized content with LLM-generated summaries. */
@@ -165,12 +166,18 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         $agent = $context->agent;
         $agentHistory = $agent->messages();
         $signal = $agent->currentCancellationSignal();
+        $lastOptions = $context->modelOptions ?? $agent->lastModelCallOptions();
+        if ($lastOptions === null) {
+            $options = new StreamOptions(toolSpecs: $agent->toolRegistry()->specs());
+            $lastOptions = $agent->contextManager()?->callTools($agent, $model, $options) ?? $options;
+        }
         try {
             $result = $model->summarize($covered, new SummarizeOptions(
                 systemPrompt: $agent->systemPrompt(),
-                toolSpecs: $context->toolSpecs ?? $agent->lastModelCallToolSpecs() ?? $agent->toolRegistry()->specs(),
+                toolSpecs: $lastOptions->toolSpecs,
                 instructions: $this->config->systemPrompt,
                 cancellationSignal: $signal,
+                deferredTools: $lastOptions->deferredTools,
             ));
         } catch (\Throwable) {
             return false;

@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use Strands\Agent\Agent;
 use Strands\ContextManager\Agentic\AgenticContextTools;
 use Strands\ContextManager\Agentic\ContextStatusInjection;
+use Strands\ContextManager\Strategies\DeferredToolLoadingStrategy;
 use Strands\Conversation\ConversationManager;
 use Strands\Conversation\NullConversationManager;
 use Strands\Conversation\SlidingWindowConversationManager;
@@ -18,11 +19,12 @@ use Strands\Hooks\BeforeModelCallEvent;
 use Strands\Hooks\MessageAddedEvent;
 use Strands\Middleware\MiddlewareStages;
 use Strands\Models\Model;
+use Strands\Models\ModelRequest;
+use Strands\Models\StreamOptions;
 use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
 use Strands\Storage\Storage;
 use Strands\Tools\Tool;
-use Strands\Tools\ToolSpec;
 
 /**
  * Manages context reduction for an agent's conversation.
@@ -53,6 +55,8 @@ final class ContextManager implements Plugin, RuntimePlugin
 
     /** @var list<ContextStrategy> */
     private readonly array $strategies;
+
+    private readonly ?DeferredToolLoadingStrategy $deferredTools;
 
     private ?Stash $stash = null;
 
@@ -98,6 +102,12 @@ final class ContextManager implements Plugin, RuntimePlugin
                     ->when(utilization: self::AUTO_SUMMARIZE_UTILIZATION, preserveRecent: 4),
             ];
         }
+        $deferred = array_values(array_filter($userStrategies, static fn (ContextStrategy $strategy): bool =>
+            $strategy instanceof DeferredToolLoadingStrategy));
+        if (count($deferred) > 1) {
+            throw new InvalidArgumentException('ContextManager accepts one deferred tool loading strategy.');
+        }
+        $this->deferredTools = $deferred[0] ?? null;
         $this->strategies = [...$userStrategies, new EmergencyTruncateStrategy()];
 
         $stashConfig = $stash instanceof StashConfig ? $stash : null;
@@ -116,6 +126,18 @@ final class ContextManager implements Plugin, RuntimePlugin
     public function decorateModel(Model $model): Model
     {
         return $model;
+    }
+
+    /** @internal */
+    public function callTools(Agent $agent, Model $model, StreamOptions $options, bool $record = false): StreamOptions
+    {
+        return $this->deferredTools?->callTools($agent, $model, $options, $record) ?? $options;
+    }
+
+    /** @internal */
+    public function isDeferredToolLoader(?Tool $tool): bool
+    {
+        return $tool !== null && $this->deferredTools?->loader() === $tool;
     }
 
     /** The resolved preset name: 'auto', 'agentic', or 'custom'. */
@@ -250,6 +272,13 @@ final class ContextManager implements Plugin, RuntimePlugin
         if ($this->stash !== null && $this->enableRetrievalTool) {
             $this->registeredTools[] = RetrievalTool::create($this->stash);
         }
+        if ($this->deferredTools !== null) {
+            $loader = $this->deferredTools->loader();
+            if ($agent->toolRegistry()->get($loader->name()) !== null) {
+                throw new InvalidArgumentException('A tool already uses the deferred tool loader name ' . $loader->name() . '.');
+            }
+            $this->registeredTools[] = $loader;
+        }
 
         if ($this->preset === 'agentic') {
             $this->registeredTools = [...$this->registeredTools, ...AgenticContextTools::all()];
@@ -275,7 +304,7 @@ final class ContextManager implements Plugin, RuntimePlugin
             if (!$event instanceof BeforeModelCallEvent) {
                 return;
             }
-            $acted = $this->runStrategies($event->agent, $event->projectedInputTokens, toolSpecs: $event->toolSpecs);
+            $acted = $this->runStrategies($event->agent, $event->projectedInputTokens, request: $event->request);
             if ($acted) {
                 // Write back so the current model call uses the reduced list.
                 $event->messages = $event->agent->messages();
@@ -342,21 +371,26 @@ final class ContextManager implements Plugin, RuntimePlugin
      * When any strategy has already acted, the emergency truncation's overflow flag is
      * cleared first so it only fires on genuinely stuck windows (recomputed utilization).
      *
-     * @param list<ToolSpec>|null $toolSpecs
      * @return bool Whether any strategy made changes that were written back to the agent.
      */
     private function runStrategies(
         Agent $agent,
         ?int $precomputedInputTokens = null,
         bool $overflow = false,
-        ?array $toolSpecs = null,
+        ?StreamOptions $request = null,
     ): bool {
         $this->backfillStash($agent);
         $messages = $agent->messages();
+        $model = $agent->model();
+        $latest = $agent->lastModelCallOptions();
+        $request ??= $latest ?? $this->callTools($agent, $model, new StreamOptions(
+            systemPrompt: $agent->systemPrompt(),
+            toolSpecs: $agent->toolRegistry()->specs(),
+        ));
         $inputTokens = $precomputedInputTokens;
         if ($inputTokens === null) {
             try {
-                $inputTokens = $agent->model()->countTokens($messages);
+                $inputTokens = ModelRequest::countTokens($model, $messages, $request);
             } catch (\Throwable) {
                 // Upstream: "token counting failed, skipping strategies".
                 return false;
@@ -366,10 +400,10 @@ final class ContextManager implements Plugin, RuntimePlugin
         $context = new ContextState(
             $messages,
             $agent,
-            $agent->model()->estimateUtilization($inputTokens),
+            $model->estimateUtilization($inputTokens),
             $overflow,
             $this->stash,
-            $agent->lastModelCallToolSpecs() ?? $toolSpecs,
+            $latest ?? $request,
         );
 
         $anyActed = false;
@@ -382,12 +416,12 @@ final class ContextManager implements Plugin, RuntimePlugin
                 if ($acted) {
                     $anyActed = true;
                     try {
-                        $recounted = $agent->model()->countTokens($context->messages);
+                        $recounted = ModelRequest::countTokens($model, $context->messages, $request);
                     } catch (\Throwable) {
                         $recounted = null;
                     }
                     if ($recounted !== null) {
-                        $context->utilization = $agent->model()->estimateUtilization($recounted);
+                        $context->utilization = $model->estimateUtilization($recounted);
                     }
                 }
             } catch (\Throwable) {

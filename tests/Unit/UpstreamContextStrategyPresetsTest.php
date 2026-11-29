@@ -26,7 +26,7 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
     public function testPresetNamesMatchUpstreamOrder(): void
     {
         self::assertSame(
-            ['proactive_summarization', 'large_tool_offloading', 'overflow_protection', 'stale_tool_cleanup'],
+            ['proactive_summarization', 'large_tool_offloading', 'overflow_protection', 'stale_tool_cleanup', 'deferred_tool_loading'],
             StrategyPresets::PRESET_NAMES,
         );
     }
@@ -88,7 +88,7 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
         } catch (\InvalidArgumentException $exception) {
             self::assertSame(
                 'Unknown strategy preset: "bogus_preset". Valid presets: '
-                . 'proactive_summarization, large_tool_offloading, overflow_protection, stale_tool_cleanup',
+                . 'proactive_summarization, large_tool_offloading, overflow_protection, stale_tool_cleanup, deferred_tool_loading',
                 $exception->getMessage(),
             );
         }

@@ -20,9 +20,11 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\Role;
+use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Models\ToolReferences;
 
 /**
  * Shared offload logic: target routing, eager hooks, preserveRecent.
@@ -279,6 +281,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             $block instanceof ToolUseBlock
             || $block instanceof ReasoningBlock
             || $block instanceof CachePointBlock
+            || $block instanceof SummaryBlock
         ) {
             return false;
         }
@@ -286,6 +289,9 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             return self::targetMatchesMessage($this->target, $message);
         }
         if ($block instanceof ToolResultBlock) {
+            if (ToolReferences::holdsReference($block)) {
+                return false;
+            }
             $toolName = $toolNameMap[$block->toolUseId] ?? null;
             if ($this->stash !== null && $toolName === RetrievalTool::NAME) {
                 return false;

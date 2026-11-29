@@ -48,7 +48,7 @@ final class BackgroundTasks
     /** @var array<string, true> */
     private array $delivering = [];
 
-    public function __construct(private readonly Agent $agent, private readonly BackgroundTasksConfig $config)
+    public function __construct(private readonly Agent $agent, public readonly BackgroundTasksConfig $config)
     {
         $this->manager = new InProcessTaskManager($config->maxConcurrency, $config->timeoutSeconds, $this->persist(...));
         $registry = $agent->toolRegistry();
@@ -122,6 +122,7 @@ final class BackgroundTasks
     {
         return $tool !== null && $this->config->mode($tool->name()) !== null && $this->config->mode($tool->name()) !== 'never'
             && $tool->name() !== $this->config->manageToolName && !in_array($tool->name(), self::UNSUPPORTED, true)
+            && $this->agent->contextManager()?->isDeferredToolLoader($tool) !== true
             && !$tool instanceof StructuredOutputTool && !($tool instanceof AgentTool && $tool->delegate);
     }
 

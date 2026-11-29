@@ -88,7 +88,6 @@ use Strands\Tools\Tool;
 use Strands\Tools\ToolChoice;
 use Strands\Tools\ToolContext;
 use Strands\Tools\ToolRegistry;
-use Strands\Tools\ToolSpec;
 use Strands\Tools\ToolStreamEvent;
 
 final class Agent implements AgentBase, LocalAgent
@@ -110,8 +109,7 @@ final class Agent implements AgentBase, LocalAgent
 
     private Model $model;
     private ?Model $lastModelCall = null;
-    /** @var list<ToolSpec>|null */
-    private ?array $lastModelCallToolSpecs = null;
+    private ?StreamOptions $lastModelCallOptions = null;
 
     private ?Model $auxModel = null;
 
@@ -283,13 +281,10 @@ final class Agent implements AgentBase, LocalAgent
         return $this->model;
     }
 
-    /**
-     * @internal
-     * @return list<ToolSpec>|null
-     */
-    public function lastModelCallToolSpecs(): ?array
+    /** @internal */
+    public function lastModelCallOptions(): ?StreamOptions
     {
-        return $this->lastModelCall === $this->model ? $this->lastModelCallToolSpecs : null;
+        return $this->lastModelCall === $this->model ? $this->lastModelCallOptions : null;
     }
 
     public function setModel(Model|string $model): void
@@ -386,6 +381,12 @@ final class Agent implements AgentBase, LocalAgent
     public function backgroundTaskManager(): ?InProcessTaskManager
     {
         return $this->backgroundTasks?->manager;
+    }
+
+    /** @internal */
+    public function backgroundTaskToolName(): ?string
+    {
+        return $this->backgroundTasks?->config->manageToolName;
     }
 
     public function storage(): Storage
@@ -853,7 +854,7 @@ final class Agent implements AgentBase, LocalAgent
     private function projectedInputTokens(array $messages, StreamOptions $options): ?int
     {
         try {
-            return $this->model->countTokens(ModelRequest::prepare($this->model, $messages), $options);
+            return ModelRequest::countTokens($this->model, $messages, $options);
         } catch (\Throwable) {
             return null;
         }
@@ -879,8 +880,13 @@ final class Agent implements AgentBase, LocalAgent
      */
     private function streamModelCall(Model $model, array $messages, StreamOptions $options): Generator
     {
+        $options = $this->contextManager?->callTools($this, $model, $options, record: true) ?? $options;
         $this->lastModelCall = $model;
-        $this->lastModelCallToolSpecs = $options->toolSpecs;
+        $this->lastModelCallOptions = new StreamOptions(
+            systemPrompt: $options->systemPrompt,
+            toolSpecs: $options->toolSpecs,
+            deferredTools: $options->deferredTools,
+        );
         $dynamicTrailingBlocks = $options->dynamicTrailingBlocks;
         $messages = ModelRequest::prepare($model, $messages, $dynamicTrailingBlocks);
         if ($dynamicTrailingBlocks > $options->dynamicTrailingBlocks) {
@@ -1752,9 +1758,10 @@ final class Agent implements AgentBase, LocalAgent
                     invocationId: $this->modelInvocationId,
                     invocationContext: $this->activeInvocationContext,
                 );
+                $projectedRequest = $this->contextManager?->callTools($this, $this->model, $streamOptions) ?? $streamOptions;
                 $hasModelMiddleware = $this->middlewareRegistry->hasHandlers(MiddlewareStages::invokeModel());
                 if (!$hasModelMiddleware) {
-                    $this->model->prepareModelCall($messagesForModel, $streamOptions);
+                    $this->model->prepareModelCall($messagesForModel, $projectedRequest);
                 }
                 $beforeModelCall = new BeforeModelCallEvent(
                     $this,
@@ -1763,9 +1770,9 @@ final class Agent implements AgentBase, LocalAgent
                     $this->model,
                     $this->projectedInputTokens(
                         $messagesForModel,
-                        $streamOptions,
+                        $projectedRequest,
                     ),
-                    toolSpecs: $streamOptions->toolSpecs,
+                    request: $projectedRequest,
                 );
                 try {
                     $interrupts = $this->hooks->dispatch($beforeModelCall);
@@ -1800,10 +1807,10 @@ final class Agent implements AgentBase, LocalAgent
                     $beforeModelCall->messages = $messagesForModel;
                     $beforeModelCall->projectedInputTokens = $this->projectedInputTokens(
                         $messagesForModel,
-                        $streamOptions,
+                        $projectedRequest,
                     );
                     if (!$hasModelMiddleware) {
-                        $this->model->prepareModelCall($messagesForModel, $streamOptions);
+                        $this->model->prepareModelCall($messagesForModel, $projectedRequest);
                     }
                     $lastMessage = $messagesForModel[count($messagesForModel) - 1] ?? $lastMessage;
                 }

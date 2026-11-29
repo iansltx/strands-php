@@ -23,6 +23,7 @@ final class StrategyPresets
         'large_tool_offloading',
         'overflow_protection',
         'stale_tool_cleanup',
+        'deferred_tool_loading',
     ];
 
     private function __construct()
@@ -49,6 +50,9 @@ final class StrategyPresets
             ],
             'stale_tool_cleanup' => [
                 Offload::drop(OffloadTarget::ToolResults)->when(preserveRecent: 5),
+            ],
+            'deferred_tool_loading', 'deferredToolLoading' => [
+                Offload::defer()->when(toolCount: 20),
             ],
             default => throw new \InvalidArgumentException(sprintf(
                 'Unknown strategy preset: "%s". Valid presets: %s',
