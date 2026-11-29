@@ -19,7 +19,9 @@ use Strands\Sandbox\ProcessRunner;
 use Strands\Sandbox\Sandbox;
 use Strands\Sandbox\SandboxAbortError;
 use Strands\Sandbox\SandboxError;
+use Strands\Sandbox\SandboxIsADirectoryError;
 use Strands\Sandbox\SandboxPathNotFoundError;
+use Strands\Sandbox\SandboxPermissionError;
 use Strands\Sandbox\SandboxTimeoutError;
 use Strands\Sandbox\SshSandbox;
 use Strands\Sandbox\SshSandboxOptions;
@@ -527,6 +529,16 @@ final class CurrentSandboxRemoteTest extends TestCase
         } catch (SandboxError $error) {
             self::assertSame('read failed', $error->getMessage());
         }
+        foreach ([77 => SandboxPathNotFoundError::class, 78 => SandboxIsADirectoryError::class, 79 => SandboxPermissionError::class] as $status => $expected) {
+            $runner->enqueue([new ExecutionResult($status, '', 'translated error')]);
+            try {
+                $sandbox->readFile('named path');
+                self::fail('Expected an identified read error.');
+            } catch (SandboxError $error) {
+                self::assertInstanceOf($expected, $error);
+                self::assertSame('named path', $error->path);
+            }
+        }
         $runner->enqueue([]);
         $this->expectExceptionMessage('executeStreaming() did not yield an ExecutionResult');
         $sandbox->execute('cmd');
@@ -547,6 +559,18 @@ final class CurrentSandboxRemoteTest extends TestCase
         $newlineParent = "parent\n/child.bin";
         $sandbox->writeFile($newlineParent, $bytes);
         self::assertSame($bytes, $sandbox->readFile($newlineParent));
+        try {
+            $sandbox->readFile("parent\n/missing.bin");
+            self::fail('Expected a missing file error.');
+        } catch (SandboxPathNotFoundError $error) {
+            self::assertSame("parent\n/missing.bin", $error->path);
+        }
+        try {
+            $sandbox->readFile("parent\n");
+            self::fail('Expected a directory error.');
+        } catch (SandboxIsADirectoryError $error) {
+            self::assertSame("parent\n", $error->path);
+        }
         $sandbox->writeText("line\n\r", '日本語 🚀');
         self::assertSame('日本語 🚀', $sandbox->readText("line\n\r"));
         $files = $sandbox->listFiles('.');

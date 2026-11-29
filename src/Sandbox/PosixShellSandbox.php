@@ -22,9 +22,20 @@ abstract class PosixShellSandbox extends AbstractSandbox
 
     public function readFile(string $path): string
     {
-        $result = $this->execute('base64 < ' . PosixShell::quotePath($path));
+        $quoted = PosixShell::quotePath($path);
+        // Classify the failure remotely so local permissions and translated stderr are irrelevant.
+        $command = '{ test -e ' . $quoted . ' || { p=' . $quoted . '; '
+            . 'while p=$(dirname -- "$p" && printf .); do p=${p%.}; p=${p%?}; test -d "$p" && break; done; '
+            . 'test -x "$p" || exit 79; exit 77; }; '
+            . 'test -r ' . $quoted . ' || exit 79; test -d ' . $quoted . ' && exit 78; base64 < ' . $quoted . '; }';
+        $result = $this->execute($command);
         if ($result->exitCode !== 0) {
-            throw new SandboxError($result->stderr !== '' ? $result->stderr : "Failed to read file: {$path}");
+            throw match ($result->exitCode) {
+                77 => new SandboxPathNotFoundError($path),
+                78 => new SandboxIsADirectoryError($path),
+                79 => new SandboxPermissionError($path),
+                default => new SandboxError($result->stderr !== '' ? $result->stderr : "Failed to read file: {$path}"),
+            };
         }
         $decoded = base64_decode(preg_replace('/\s+/', '', $result->stdout) ?? '', true);
         if ($decoded === false) {
