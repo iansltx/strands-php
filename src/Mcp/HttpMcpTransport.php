@@ -23,13 +23,15 @@ class HttpMcpTransport implements
     McpNotificationTransport,
     McpClosableTransport,
     McpServerNotificationTransport,
-    McpRequestOptionsTransport
+    McpRequestOptionsTransport,
+    McpElicitationTransport
 {
     protected readonly ClientInterface $client;
     private readonly ?McpOAuthTokenProvider $tokenProvider;
     private int $nextId = 1;
     private ?string $sessionId = null;
     private ?string $protocolVersion = null;
+    protected ?McpElicitationHandler $elicitationHandler = null;
 
     /** @var array<int, DeferredCancellation> */
     private array $requests = [];
@@ -67,6 +69,11 @@ class HttpMcpTransport implements
         $this->notifications = [];
 
         return $drained;
+    }
+
+    public function setElicitationHandler(?McpElicitationHandler $handler): void
+    {
+        $this->elicitationHandler = $handler;
     }
 
     public function request(string $method, array $params = []): array
@@ -203,7 +210,8 @@ class HttpMcpTransport implements
                 }
                 throw new \RuntimeException(sprintf('MCP HTTP request failed with status %d.', $status));
             }
-            $packet = $this->readPacket($response, $body, $payload, $requestId, $expectsBody, $options, $deadline, $cancellation);
+            $legacy = ($headerValues['mcp-protocol-version'] ?? null) !== McpClientConfig::MODERN_PROTOCOL_VERSION;
+            $packet = $this->readPacket($response, $body, $payload, $requestId, $expectsBody, $legacy, $options, $deadline, $cancellation);
             $cancellation->throwIfRequested();
             if ($options->cancellation?->isCancelled()) {
                 throw new McpRequestCancelledException('The MCP request was cancelled.');
@@ -332,6 +340,7 @@ class HttpMcpTransport implements
         array $payload,
         ?int $requestId,
         bool $expectsBody,
+        bool $legacy,
         McpRequestOptions $options,
         McpResponseDeadline $deadline,
         Cancellation $cancellation,
@@ -367,7 +376,11 @@ class HttpMcpTransport implements
             }
             $packet = Json::decodeObject($event['data']);
             $method = $packet['method'] ?? null;
-            if (is_string($method) && !array_key_exists('id', $packet)) {
+            if (is_string($method) && array_key_exists('id', $packet)) {
+                if ($legacy && $requestId !== null) {
+                    $this->respondToServer($packet, $options, $cancellation);
+                }
+            } elseif (is_string($method)) {
                 $data = $packet['params'] ?? [];
                 if (is_array($data)) {
                     /** @var array<string, mixed> $data */
@@ -385,6 +398,24 @@ class HttpMcpTransport implements
             return [];
         }
         throw new McpConnectionLostException('MCP SSE response did not contain a matching data event.');
+    }
+
+    /** @param array<string, mixed> $packet */
+    private function respondToServer(array $packet, McpRequestOptions $options, Cancellation $cancellation): void
+    {
+        $reply = McpWireMessage::legacyReply($packet, $this->elicitationHandler);
+        $response = self::sendHttp($this->client, 'POST', $this->endpoint, [
+            'headers' => $this->rpcHeaders($reply, $options),
+            'body' => Json::encode($reply),
+            'http_errors' => false,
+            'allow_redirects' => false,
+            'timeout' => $options->timeoutMilliseconds / 1_000,
+        ], $cancellation);
+        $response->getBody()->close();
+        $status = $response->getStatusCode();
+        if ($status < 200 || $status >= 300) {
+            throw new McpConnectionException('MCP server rejected a client response with status ' . $status . '.');
+        }
     }
 
     /** @return \Generator<int, string> */

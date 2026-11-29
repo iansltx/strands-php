@@ -220,17 +220,15 @@ final class SseMcpTransport extends HttpMcpTransport
             return;
         }
         if (array_key_exists('id', $message)) {
-            $response = ['jsonrpc' => '2.0', 'id' => $message['id']];
-            if ($method === 'ping') {
-                $response['result'] = (object) [];
-            } else {
-                $response['error'] = ['code' => -32601, 'message' => 'Method not found: ' . $method];
-            }
             $destination = $this->destination;
-            async(function () use ($response, $destination, $stream): void {
+            $handler = $this->elicitationHandler;
+            async(function () use ($message, $handler, $destination, $stream): void {
                 $timeout = new CompositeCancellation($stream, new TimeoutCancellation($this->timeoutSeconds));
                 if ($destination !== null) {
-                    $this->post($destination->await($timeout), $response, [], $timeout);
+                    $endpoint = $destination->await($timeout);
+                    $timeout->throwIfRequested();
+                    $response = McpWireMessage::legacyReply($message, $handler);
+                    $this->post($endpoint, $response, [], $timeout);
                 }
             })->ignore();
             return;

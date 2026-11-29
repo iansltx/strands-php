@@ -36,6 +36,24 @@ final readonly class McpElicitationRequest implements \JsonSerializable
         return new self($elicitationId, $message, $url, $data);
     }
 
+    /** @return 'form'|'url' */
+    public function mode(): string
+    {
+        return match ($this->raw['mode'] ?? null) {
+            'form' => 'form',
+            'url' => 'url',
+            default => $this->url === '' ? 'form' : 'url',
+        };
+    }
+
+    /** @return array<string, mixed>|null */
+    public function requestedSchema(): ?array
+    {
+        $schema = $this->raw['requestedSchema'] ?? null;
+
+        return is_array($schema) ? $schema : null;
+    }
+
     /** @return array<string, mixed> */
     public function toArray(): array
     {

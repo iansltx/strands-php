@@ -186,6 +186,9 @@ final class TransportMcpClient implements McpTaskClient
             $this->initializationFiber = \Fiber::getCurrent();
             $negotiated = $this->negotiateSession($generation, $deadline);
             $this->assertConnectionGeneration($generation);
+            if ($this->transport instanceof McpElicitationTransport) {
+                $this->transport->setElicitationHandler($negotiated['legacy'] ? $this->config->elicitationHandler : null);
+            }
             if ($negotiated['legacy'] && $this->transport instanceof McpNotificationTransport) {
                 $this->transport->notify('notifications/initialized');
             }

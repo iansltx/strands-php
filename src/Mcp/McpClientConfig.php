@@ -115,7 +115,7 @@ final readonly class McpClientConfig
             $this->elicitationHandler !== null &&
             !array_key_exists("elicitation", $capabilities)
         ) {
-            $capabilities["elicitation"] = ["requests" => true];
+            $capabilities["elicitation"] = ['form' => new \stdClass(), 'url' => new \stdClass()];
         }
 
         return [

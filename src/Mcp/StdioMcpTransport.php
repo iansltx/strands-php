@@ -13,7 +13,13 @@ use Strands\Support\Json;
 
 use function Amp\async;
 
-final class StdioMcpTransport implements McpTransport, McpNotificationTransport, McpClosableTransport, McpRequestOptionsTransport, McpServerNotificationTransport
+final class StdioMcpTransport implements
+    McpTransport,
+    McpNotificationTransport,
+    McpClosableTransport,
+    McpRequestOptionsTransport,
+    McpServerNotificationTransport,
+    McpElicitationTransport
 {
     private const int MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
@@ -22,6 +28,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
     private ?McpConnectionException $connectionError = null;
     private int $nextId = 1;
     private int $generation = 0;
+    private ?McpElicitationHandler $elicitationHandler = null;
     /** @var list<string> */
     private readonly array $arguments;
 
@@ -65,6 +72,11 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
     public function request(string $method, array $params = []): array
     {
         return $this->requestWithOptions($method, $params, new McpRequestOptions($this->timeoutSeconds * 1_000));
+    }
+
+    public function setElicitationHandler(?McpElicitationHandler $handler): void
+    {
+        $this->elicitationHandler = $handler;
     }
 
     public function requestWithOptions(string $method, array $params, McpRequestOptions $options): array
@@ -254,11 +266,17 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
     /** @param array<string, mixed> $message */
     private function receive(Process $process, array $message): void
     {
-        $id = $message['id'] ?? null;
         $method = $message['method'] ?? null;
         if (is_string($method)) {
             if (array_key_exists('id', $message)) {
-                $this->replyToServer($process, $id, $method);
+                $handler = $this->elicitationHandler;
+                async(function () use ($process, $message, $handler): void {
+                    if ($this->process !== $process) {
+                        return;
+                    }
+                    $timeout = new TimeoutCancellation($this->timeoutSeconds);
+                    $this->writeFrame($process, McpWireMessage::legacyReply($message, $handler), $timeout);
+                })->ignore();
                 return;
             }
             $params = $message['params'] ?? [];
@@ -281,18 +299,6 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             return;
         }
         $this->notifications[] = ['method' => $method, 'params' => $params];
-    }
-
-    private function replyToServer(Process $process, mixed $id, string $method): void
-    {
-        // Server requests use an independent ID namespace.
-        $payload = ['jsonrpc' => '2.0', 'id' => $id];
-        if ($method === 'ping') {
-            $payload['result'] = (object) [];
-        } else {
-            $payload['error'] = ['code' => -32601, 'message' => 'Method not found: ' . $method];
-        }
-        async(fn () => $this->writeFrame($process, $payload, new TimeoutCancellation($this->timeoutSeconds)))->ignore();
     }
 
     /** @param array<string, mixed> $payload */
