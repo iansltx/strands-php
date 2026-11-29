@@ -70,8 +70,11 @@ use Strands\Plugins\PluginRegistry;
 use Strands\Sandbox\NotASandboxLocalEnvironment;
 use Strands\Sandbox\Sandbox;
 use Strands\Support\Json;
+use Strands\Session\FileSessionManager;
 use Strands\Session\IdentifiedSessionManager;
 use Strands\Session\LifecycleSessionManager;
+use Strands\Session\RepositorySessionManager;
+use Strands\Session\S3SessionManager;
 use Strands\Session\SessionManager;
 use Strands\Types\SnapshotException;
 use Strands\Storage\Storage;
@@ -183,7 +186,7 @@ final class Agent implements AgentBase, LocalAgent
 
     private ?CheckpointPosition $checkpointResumePosition = null;
 
-    public function __construct(private readonly AgentConfig $config)
+    public function __construct(private readonly AgentConfig $config = new AgentConfig())
     {
         $this->concurrency = new InvocationConcurrency($config->concurrentInvocationMode);
         $this->pluginRegistry = new PluginRegistry([...$config->plugins, ...$config->interventions]);
@@ -206,6 +209,13 @@ final class Agent implements AgentBase, LocalAgent
         }
         $this->contextManager = ContextManager::fromStrategy($config->contextManager);
         if ($this->contextManager !== null) {
+            if (
+                $config->sessionManager instanceof RepositorySessionManager
+                || $config->sessionManager instanceof FileSessionManager
+                || $config->sessionManager instanceof S3SessionManager
+            ) {
+                throw new ConfigurationException('Use SnapshotSessionManager for context management with this session configuration.');
+            }
             $this->pluginRegistry->add($this->contextManager);
         }
         $this->setModel($config->model);

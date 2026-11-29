@@ -110,7 +110,7 @@ final class CurrentProviderMetadataTest extends TestCase
         $reply = Json::encode(['content' => [['type' => 'text', 'text' => 'ok']], 'stop_reason' => 'end_turn']);
         $anthropic = new AnthropicModel('key', client: $this->mockClient($requests, $reply));
         iterator_to_array($anthropic->stream([Message::user('hello')]));
-        self::assertSame(8192, Json::decodeObject((string) $requests[0]->getBody())['max_tokens']);
+        self::assertSame(128_000, Json::decodeObject((string) $requests[0]->getBody())['max_tokens']);
 
         $anthropic = new AnthropicModel(
             'key',

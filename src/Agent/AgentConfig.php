@@ -14,6 +14,7 @@ use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
+use Strands\Models\BedrockModel;
 use Strands\Models\Model;
 use Strands\Plugins\InterventionPlugin;
 use Strands\Plugins\Plugin;
@@ -46,7 +47,7 @@ final readonly class AgentConfig
      * @param string|array<string, mixed>|null $structuredOutputSchema Default JSON Schema or DTO class-string.
      */
     public function __construct(
-        public Model|string $model,
+        public Model|string $model = BedrockModel::DEFAULT_MODEL_ID,
         public array $messages = [],
         public array $tools = [],
         public string|array|null $systemPrompt = null,

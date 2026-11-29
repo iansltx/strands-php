@@ -14,7 +14,7 @@ final class OpenAIModel extends OpenAICompatibleModel
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
         ?string $apiKey = null,
-        string $modelId = "gpt-4o-mini",
+        string $modelId = 'gpt-5.4',
         ?ClientInterface $client = null,
         array $additionalConfig = [],
         ?BedrockMantleConfig $bedrockMantle = null,

@@ -31,6 +31,8 @@ use Strands\Tools\ToolSpec;
 
 final class BedrockModel extends Model
 {
+    public const string DEFAULT_MODEL_ID = 'global.anthropic.claude-sonnet-4-6';
+
     private const int MAX_CACHE_POINTS = 4;
 
     private const string TOOL_RESULT_TURN_REJECTION = 'Conversation blocks and tool result blocks cannot be provided in the same turn.';
@@ -78,7 +80,7 @@ final class BedrockModel extends Model
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
-        string $modelId = "anthropic.claude-3-5-sonnet-20241022-v2:0",
+        string $modelId = self::DEFAULT_MODEL_ID,
         ?string $region = null,
         ?string $accessKeyId = null,
         ?string $secretAccessKey = null,
@@ -95,12 +97,7 @@ final class BedrockModel extends Model
                     ($additionalConfig["use_native_token_count"] ?? true),
             ] + $additionalConfig,
         );
-        $this->region = $this->validateRegion(
-            $region ?:
-            (getenv("AWS_REGION") !== false
-                ? (string) getenv("AWS_REGION")
-                : "us-east-1"),
-        );
+        $this->region = $this->validateRegion($region ?: (getenv('AWS_REGION') ?: getenv('AWS_DEFAULT_REGION') ?: 'us-west-2'));
         if ($apiKey === null) {
             $apiKey = getenv("AWS_BEARER_TOKEN_BEDROCK") !== false
                 ? (string) getenv("AWS_BEARER_TOKEN_BEDROCK")

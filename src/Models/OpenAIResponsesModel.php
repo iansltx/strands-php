@@ -41,7 +41,7 @@ final class OpenAIResponsesModel extends Model
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
         ?string $apiKey = null,
-        string $modelId = "gpt-4.1-mini",
+        string $modelId = 'gpt-5.4',
         ?ClientInterface $client = null,
         array $additionalConfig = [],
         ?BedrockMantleConfig $bedrockMantle = null,

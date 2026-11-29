@@ -67,7 +67,7 @@ final class AnthropicModel extends Model
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
         ?string $apiKey = null,
-        string $modelId = "claude-3-5-sonnet-20241022",
+        string $modelId = 'claude-sonnet-4-6',
         ?ClientInterface $client = null,
         array $additionalConfig = [],
         ?BedrockInvokeModelConfig $bedrock = null,

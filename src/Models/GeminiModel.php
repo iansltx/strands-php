@@ -32,7 +32,7 @@ final class GeminiModel extends Model
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
         ?string $apiKey = null,
-        string $modelId = "gemini-2.0-flash",
+        string $modelId = 'gemini-2.5-flash',
         ?ClientInterface $client = null,
         array $additionalConfig = [],
     ) {
