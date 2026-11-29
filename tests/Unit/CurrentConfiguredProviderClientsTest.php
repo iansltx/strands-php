@@ -10,8 +10,11 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
+use Strands\Harness\ModelResolver;
 use Strands\Messages\Message;
 use Strands\Models\AnthropicModel;
 use Strands\Models\BedrockMantleConfig;
@@ -53,6 +56,66 @@ final class CurrentConfiguredProviderClientsTest extends TestCase
         }
         self::assertSame($value, $history[0]['request']->getHeaderLine($header));
         self::assertSame($provider === 'anthropic' ? 'explicit' : 'Bearer explicit', $history[1]['request']->getHeaderLine($header));
+    }
+
+    #[DataProvider('providers')]
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testDirectProviderEnvironmentRoutesGenerationAndCountingThroughTheGateway(
+        string $provider,
+        string $header,
+        string $value,
+    ): void {
+        $anthropic = $provider === 'anthropic';
+        $env = $anthropic ? 'ANTHROPIC' : 'OPENAI';
+        putenv($env . '_BASE_URL=https://gateway.example/tenant' . ($anthropic ? '' : '/v1') . '/?key=test');
+        $apiKey = $anthropic ? $value : substr($value, strlen('Bearer '));
+        putenv($env . '_API_KEY=' . $apiKey);
+        $config = ['streaming' => false, 'useNativeTokenCount' => true];
+        $model = match ($provider) {
+            'chat' => new OpenAIModel(additionalConfig: $config),
+            'responses' => new OpenAIResponsesModel(additionalConfig: $config),
+            default => new AnthropicModel(additionalConfig: $config),
+        };
+
+        $client = new \ReflectionProperty($model, 'client')->getValue($model);
+        self::assertInstanceOf(Client::class, $client);
+        $stack = $client->getConfig('handler');
+        self::assertInstanceOf(HandlerStack::class, $stack);
+        $mock = new MockHandler([new Response(200, [], Json::encode([
+            'choices' => [['message' => ['role' => 'assistant', 'content' => 'ready'], 'finish_reason' => 'stop']],
+            'output' => [['type' => 'message', 'content' => [['type' => 'output_text', 'text' => 'ready']]]],
+            'content' => [['type' => 'text', 'text' => 'ready']],
+            'stop_reason' => 'end_turn',
+        ])), new Response(200, [], '{"input_tokens":7}')]);
+        $stack->setHandler($mock);
+        $messages = [Message::user('hello')];
+        $stream = $model->streamAggregated($messages);
+        iterator_to_array($stream, false);
+        self::assertSame('ready', $stream->getReturn()->message->text());
+        $path = match ($provider) {
+            'chat' => '/tenant/v1/chat/completions',
+            'responses' => '/tenant/v1/responses',
+            default => '/tenant/v1/messages',
+        };
+        $request = $mock->getLastRequest();
+        self::assertInstanceOf(RequestInterface::class, $request);
+        self::assertSame('https://gateway.example' . $path . '?key=test', (string) $request->getUri());
+        self::assertSame($value, $request->getHeaderLine($header));
+        if ($provider !== 'chat') {
+            self::assertSame(7, $model->countTokens($messages));
+            $request = $mock->getLastRequest();
+            self::assertInstanceOf(RequestInterface::class, $request);
+            $action = $anthropic ? '/count_tokens' : '/input_tokens';
+            self::assertSame('https://gateway.example' . $path . $action . '?key=test', (string) $request->getUri());
+        }
+
+        $harnessProvider = $anthropic ? 'anthropic' : 'openai';
+        self::assertSame('local-model', ModelResolver::resolveWebFetch($harnessProvider . '/local-model')->modelId());
+        self::assertSame('explicit-fetch', ModelResolver::resolveWebFetch(
+            $harnessProvider . '/local-model',
+            $harnessProvider . '/explicit-fetch',
+        )->modelId());
     }
 
     /** @return iterable<string, array{bool}> */

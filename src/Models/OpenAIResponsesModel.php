@@ -7,6 +7,7 @@ namespace Strands\Models;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ClientException;
 use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\UriInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\CitationsBlock;
@@ -36,6 +37,7 @@ final class OpenAIResponsesModel extends Model
     private ?string $apiKey;
     private ?BedrockMantleConfig $bedrockMantle = null;
     private string $requestPath = '/v1/responses';
+    private ?UriInterface $customBaseUri = null;
     private ?string $rejectedReasoningModelId = null;
 
     /** @param array<string, mixed> $additionalConfig */
@@ -71,8 +73,8 @@ final class OpenAIResponsesModel extends Model
             );
         }
         $this->apiKey = $apiKey;
-        $this->client =
-            $client ?? $this->createHttpClient("https://api.openai.com");
+        $this->customBaseUri = $client === null ? ProviderBaseUri::fromEnvironment('OPENAI_BASE_URL') : null;
+        $this->client = $client ?? $this->createHttpClient((string) ($this->customBaseUri ?? 'https://api.openai.com'));
     }
 
     public function usesBedrock(): bool
@@ -121,7 +123,7 @@ final class OpenAIResponsesModel extends Model
         if ($this->configBool('useNativeTokenCount', 'use_native_token_count')) {
             try {
                 $body = array_intersect_key($this->responsesRequest($messages, $options), array_flip(['model', 'input', 'instructions', 'tools']));
-                $response = $this->client->request('POST', $this->requestPath . '/input_tokens', [
+                $response = $this->client->request('POST', $this->requestUri('/input_tokens'), [
                     'headers' => $this->requestHeaders(),
                     'json' => $body,
                 ]);
@@ -190,7 +192,7 @@ final class OpenAIResponsesModel extends Model
         if (($body['stream'] ?? false) === true) {
             $options['stream'] = true;
         }
-        $path = $this->requestPath;
+        $path = $this->requestUri();
         try {
             return $this->client->request('POST', $path, $options);
         } catch (ClientException $error) {
@@ -213,6 +215,13 @@ final class OpenAIResponsesModel extends Model
 
             return $this->client->request('POST', $path, $options);
         }
+    }
+
+    private function requestUri(string $suffix = ''): string
+    {
+        return $this->customBaseUri === null
+            ? $this->requestPath . $suffix
+            : ProviderBaseUri::appendPath($this->customBaseUri, '/responses' . $suffix);
     }
 
     /** @return array<string, string> */

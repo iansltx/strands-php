@@ -8,6 +8,7 @@ use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Exception\RequestException;
 use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\UriInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\ModelException;
 use Strands\Memory\AwsHttpClient;
@@ -64,6 +65,7 @@ final class AnthropicModel extends Model
     private ?AwsHttpClient $bedrockClient = null;
     private ?string $bedrockEndpoint = null;
     private ?string $bedrockBearerToken = null;
+    private ?UriInterface $customBaseUri = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -107,8 +109,8 @@ final class AnthropicModel extends Model
             );
         }
         $this->apiKey = $apiKey;
-        $this->client =
-            $client ?? $this->createHttpClient("https://api.anthropic.com");
+        $this->customBaseUri = $client === null ? ProviderBaseUri::fromEnvironment('ANTHROPIC_BASE_URL') : null;
+        $this->client = $client ?? $this->createHttpClient((string) ($this->customBaseUri ?? 'https://api.anthropic.com'));
     }
 
     public function usesBedrock(): bool
@@ -411,7 +413,9 @@ final class AnthropicModel extends Model
             $options["stream"] = true;
         }
 
-        return $this->client->request("POST", $path, $options);
+        $uri = $this->customBaseUri === null ? $path : ProviderBaseUri::appendPath($this->customBaseUri, $path);
+
+        return $this->client->request('POST', $uri, $options);
     }
 
     /**

@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use GuzzleHttp\ClientInterface;
+use Psr\Http\Message\UriInterface;
 use Strands\Exceptions\ConfigurationException;
 
 final class OpenAIModel extends OpenAICompatibleModel
 {
     private ?BedrockMantleConfig $bedrockMantle = null;
+    private ?UriInterface $customBaseUri = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -50,9 +52,10 @@ final class OpenAIModel extends OpenAICompatibleModel
             );
         }
 
+        $this->customBaseUri = $client === null ? ProviderBaseUri::fromEnvironment('OPENAI_BASE_URL') : null;
         parent::__construct(
             modelId: $modelId,
-            baseUri: "https://api.openai.com",
+            baseUri: (string) ($this->customBaseUri ?? 'https://api.openai.com'),
             apiKey: $apiKey,
             client: $client,
             additionalConfig: $additionalConfig,
@@ -73,6 +76,9 @@ final class OpenAIModel extends OpenAICompatibleModel
     {
         if ($this->bedrockMantle !== null) {
             return BedrockMantle::basePath($this->modelId() ?? '', $this->bedrockMantle->endpoint) . '/chat/completions';
+        }
+        if ($this->customBaseUri !== null) {
+            return ProviderBaseUri::appendPath($this->customBaseUri, 'chat/completions');
         }
 
         return parent::path();

@@ -32,6 +32,7 @@ final class ModelResolver
         'openai' => 'gpt-5.6-luna',
         'google' => 'gemini-3.5-flash',
     ];
+    private const array DIRECT_ENDPOINT_ENV = ['anthropic' => 'ANTHROPIC_BASE_URL', 'openai' => 'OPENAI_BASE_URL'];
     private const array CLAUDE_BUDGETS = ['low' => 2048, 'medium' => 8192, 'high' => 16384, 'xhigh' => 32768, 'max' => 49152];
 
     public static function resolve(
@@ -149,6 +150,10 @@ final class ModelResolver
         }
         [$provider, $id] = self::split($selected);
         $small = self::WEB_FETCH_MODELS[$provider] ?? null;
+        $endpointVariable = self::DIRECT_ENDPOINT_ENV[$provider] ?? null;
+        if ($endpointVariable !== null && trim(getenv($endpointVariable) ?: '') !== '') {
+            $small = null;
+        }
         if ($provider === 'bedrock') {
             $family = self::bedrockFamily($id);
             $small = match (true) {

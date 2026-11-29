@@ -27,7 +27,8 @@ use Strands\Support\Media;
 final class GeminiModel extends Model
 {
     private ClientInterface $client;
-    private string $apiKey;
+    private ?string $apiKey;
+    private ?GeminiVertexEndpoint $vertexEndpoint = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -35,15 +36,27 @@ final class GeminiModel extends Model
         string $modelId = 'gemini-2.5-flash',
         ?ClientInterface $client = null,
         array $additionalConfig = [],
+        ?GeminiVertexConfig $vertex = null,
     ) {
         parent::__construct(['modelId' => $modelId] + $additionalConfig);
-        $apiKey ??=
-            getenv("GOOGLE_API_KEY") !== false
-                ? (string) getenv("GOOGLE_API_KEY")
-                : null;
-        if ($apiKey === null || $apiKey === "") {
+        if ($apiKey === '') {
+            throw new ConfigurationException('An explicitly configured Google API key cannot be empty.');
+        }
+        $environmentKey = getenv('GOOGLE_API_KEY') ?: (getenv('GEMINI_API_KEY') ?: null);
+        $useVertex = getenv('GOOGLE_GENAI_USE_ENTERPRISE');
+        $useVertex = $useVertex === false ? (getenv('GOOGLE_GENAI_USE_VERTEXAI') ?: '') : $useVertex;
+        if ($vertex !== null || in_array(strtolower($useVertex), ['true', '1'], true)) {
+            $this->client = $client ?? $this->createHttpClient();
+            $this->vertexEndpoint = new GeminiVertexEndpoint($vertex ?? new GeminiVertexConfig(), $this->client, $apiKey, $environmentKey);
+            $this->apiKey = null;
+
+            return;
+        }
+
+        $apiKey ??= $environmentKey;
+        if ($apiKey === null) {
             throw new ConfigurationException(
-                "Google API key must be provided or set in GOOGLE_API_KEY.",
+                "Google API key must be provided or set in GOOGLE_API_KEY or GEMINI_API_KEY.",
             );
         }
         $this->apiKey = $apiKey;
@@ -86,7 +99,10 @@ final class GeminiModel extends Model
             $response = $this->client->request(
                 "POST",
                 $this->endpoint("countTokens"),
-                ["json" => ["contents" => $this->formatContents($messages)]],
+                [
+                    'headers' => $this->vertexEndpoint?->headers() ?? [],
+                    'json' => ['contents' => $this->formatContents($messages)],
+                ],
             );
             $data = Json::decodeObject((string) $response->getBody());
             $native = $data['totalTokens'] ?? $data['total_tokens'] ?? null;
@@ -120,7 +136,11 @@ final class GeminiModel extends Model
             $response = $this->client->request(
                 "POST",
                 $this->endpoint($action, $this->streamingEnabled()),
-                ["json" => $body, "stream" => $this->streamingEnabled()],
+                [
+                    'headers' => $this->vertexEndpoint?->headers() ?? [],
+                    'json' => $body,
+                    'stream' => $this->streamingEnabled(),
+                ],
             );
             $stream = new ProviderResponseStream($response, $signal);
             try {
@@ -147,7 +167,10 @@ final class GeminiModel extends Model
 
     private function endpoint(string $action, bool $sse = false): string
     {
-        $query = "key=" . rawurlencode($this->apiKey);
+        if ($this->vertexEndpoint !== null) {
+            return $this->vertexEndpoint->requestUri((string) $this->modelId(), $action, $sse);
+        }
+        $query = "key=" . rawurlencode((string) $this->apiKey);
         if ($sse) {
             $query .= "&alt=sse";
         }
@@ -168,10 +191,11 @@ final class GeminiModel extends Model
         array $messages,
         ?StreamOptions $options,
     ): array {
+        $toolChoice = $this->formatToolConfig($options);
         $body = Json::omitNull([
             "contents" => $this->formatContents($messages, logSkipped: true),
             "tools" => $this->formatTools($options),
-            "toolConfig" => $this->formatToolConfig($options),
+            "toolConfig" => $toolChoice,
         ]);
         $system = self::systemText($options);
         if ($system !== null && trim($system) !== '') {
@@ -186,7 +210,22 @@ final class GeminiModel extends Model
         }
 
         $body = $this->mergeProviderRequestFields($body);
-        if ($options !== null && $options->toolSpecs !== [] && $this->configArray("geminiTools", "gemini_tools") !== []) {
+        if (
+            $this->vertexEndpoint !== null && is_array($body['toolConfig'] ?? null)
+            && array_key_exists('includeServerSideToolInvocations', $body['toolConfig'])
+        ) {
+            unset($body['toolConfig']['includeServerSideToolInvocations']);
+            if ($body['toolConfig'] === []) {
+                if ($toolChoice === null) {
+                    unset($body['toolConfig']);
+                } else {
+                    $body['toolConfig'] = $toolChoice;
+                }
+            }
+        } elseif (
+            $options !== null && $options->toolSpecs !== [] && $this->vertexEndpoint === null
+            && $this->configArray('geminiTools', 'gemini_tools') !== []
+        ) {
             $toolConfig = is_array($body["toolConfig"] ?? null) ? $body["toolConfig"] : [];
             $toolConfig["includeServerSideToolInvocations"] ??= true;
             $body["toolConfig"] = $toolConfig;
@@ -547,7 +586,8 @@ final class GeminiModel extends Model
         return $tools === [] ? null : $tools;
     }
 
-    private function formatToolConfig(?StreamOptions $options): mixed
+    /** @return array<string, mixed>|null */
+    private function formatToolConfig(?StreamOptions $options): ?array
     {
         $toolChoice = $options?->toolChoice;
         if ($toolChoice === null) {
