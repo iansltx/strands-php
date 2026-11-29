@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use Strands\Exceptions\ConfigurationException;
+use Strands\Support\AwsCredentialProvider;
 
 final class BedrockMantle
 {
@@ -46,21 +47,14 @@ final class BedrockMantle
 
     public static function region(BedrockMantleConfig $config): string
     {
-        if ($config->region !== null && $config->region !== "") {
-            return self::validateRegion($config->region);
-        }
-
-        $fromEnvironment = getenv("AWS_REGION");
-        if ($fromEnvironment === false || $fromEnvironment === "") {
-            $fromEnvironment = getenv("AWS_DEFAULT_REGION");
-        }
-        if ($fromEnvironment === false || $fromEnvironment === "") {
+        $region = AwsCredentialProvider::region($config->region);
+        if ($region === '') {
             throw new ConfigurationException(
-                "Could not resolve an AWS region for Amazon Bedrock. Pass 'region' in bedrockMantle or set AWS_REGION.",
+                "Could not resolve an AWS region for Amazon Bedrock. Pass 'region' in bedrockMantle, set AWS_REGION, or configure an AWS profile.",
             );
         }
 
-        return self::validateRegion((string) $fromEnvironment);
+        return self::validateRegion($region);
     }
 
     public static function bearerToken(
@@ -71,44 +65,30 @@ final class BedrockMantle
             return $config->bearerToken;
         }
 
-        $accessKeyId = self::credential(
-            $config->accessKeyId,
-            "AWS_ACCESS_KEY_ID",
-        );
-        $secretAccessKey = self::credential(
-            $config->secretAccessKey,
-            "AWS_SECRET_ACCESS_KEY",
-        );
-        if ($accessKeyId === "" || $secretAccessKey === "") {
-            throw new ConfigurationException(
-                "Bedrock Mantle requires a bearerToken or AWS credentials.",
-            );
-        }
-
-        $sessionToken = $config->sessionToken;
-        if ($sessionToken === null || $sessionToken === "") {
-            $fromEnvironment = getenv("AWS_SESSION_TOKEN");
-            $sessionToken =
-                $fromEnvironment !== false && $fromEnvironment !== ""
-                    ? (string) $fromEnvironment
-                    : null;
+        $region = self::region($config);
+        $credentials = $config->awsCredentials();
+        $now ??= new \DateTimeImmutable();
+        $expiry = $config->expiresInSeconds ?? 43200;
+        $credentialExpiry = $credentials->getExpiration();
+        if ($expiry > 0 && $expiry <= 43200 && $credentialExpiry !== null) {
+            $expiry = min($expiry, $credentialExpiry - $now->getTimestamp());
         }
 
         return self::mint(
-            $accessKeyId,
-            $secretAccessKey,
-            self::region($config),
-            $sessionToken,
-            $config->expiresInSeconds ?? 43200,
+            $credentials->getAccessKeyId(),
+            $credentials->getSecretKey(),
+            $region,
+            $credentials->getSecurityToken(),
+            $expiry,
             $now,
         );
     }
 
     public static function mint(
-        string $accessKeyId,
-        string $secretAccessKey,
+        #[\SensitiveParameter] string $accessKeyId,
+        #[\SensitiveParameter] string $secretAccessKey,
         string $region,
-        ?string $sessionToken = null,
+        #[\SensitiveParameter] ?string $sessionToken = null,
         int $expiresInSeconds = 43200,
         ?\DateTimeImmutable $now = null,
     ): string {
@@ -189,17 +169,6 @@ final class BedrockMantle
         }
 
         return $region;
-    }
-
-    private static function credential(?string $explicit, string $environment): string
-    {
-        if ($explicit !== null && $explicit !== "") {
-            return $explicit;
-        }
-
-        $fromEnvironment = getenv($environment);
-
-        return $fromEnvironment !== false ? (string) $fromEnvironment : "";
     }
 
     /** @param array<string, string> $params */

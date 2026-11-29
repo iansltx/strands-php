@@ -8,7 +8,6 @@ use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Psr7\Request;
-use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\JsonValidationError;
 use Strands\Exceptions\ModelException;
 use Strands\Exceptions\ModelNetworkError;
@@ -19,52 +18,28 @@ use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Support\AwsCredentialProvider;
 use Strands\Support\Json;
 
 final class SageMakerModel extends Model
 {
     private ClientInterface $client;
     private string $region;
-    private string $accessKeyId;
-    private string $secretAccessKey;
-    private ?string $sessionToken;
+    private AwsCredentialProvider $credentials;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
         private readonly string $endpointName,
         ?string $region = null,
-        ?string $accessKeyId = null,
-        ?string $secretAccessKey = null,
-        ?string $sessionToken = null,
+        #[\SensitiveParameter] ?string $accessKeyId = null,
+        #[\SensitiveParameter] ?string $secretAccessKey = null,
+        #[\SensitiveParameter] ?string $sessionToken = null,
         ?ClientInterface $client = null,
         array $additionalConfig = [],
     ) {
         parent::__construct(["modelId" => $endpointName] + $additionalConfig);
-        $this->region =
-            $region ?:
-            (getenv("AWS_REGION") !== false
-                ? (string) getenv("AWS_REGION")
-                : "us-east-1");
-        $this->accessKeyId =
-            $accessKeyId ?:
-            (getenv("AWS_ACCESS_KEY_ID") !== false
-                ? (string) getenv("AWS_ACCESS_KEY_ID")
-                : "");
-        $this->secretAccessKey =
-            $secretAccessKey ?:
-            (getenv("AWS_SECRET_ACCESS_KEY") !== false
-                ? (string) getenv("AWS_SECRET_ACCESS_KEY")
-                : "");
-        $this->sessionToken =
-            $sessionToken ?:
-            (getenv("AWS_SESSION_TOKEN") !== false
-                ? (string) getenv("AWS_SESSION_TOKEN")
-                : null);
-        if ($this->accessKeyId === "" || $this->secretAccessKey === "") {
-            throw new ConfigurationException(
-                "AWS credentials must be provided or set in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
-            );
-        }
+        $this->region = AwsCredentialProvider::region($region, 'us-east-1');
+        $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
         $this->client = $client ?? $this->createHttpClient('https://runtime.sagemaker.' . $this->region . '.amazonaws.com');
     }
 
@@ -651,6 +626,8 @@ final class SageMakerModel extends Model
         array $extraHeaders = [],
     ): array {
         $host = "runtime.sagemaker." . $this->region . ".amazonaws.com";
+        $credentials = $this->credentials->credentials();
+        $sessionToken = $credentials->getSecurityToken();
         $now = gmdate("Ymd\THis\Z");
         $date = substr($now, 0, 8);
         $headers =
@@ -659,8 +636,8 @@ final class SageMakerModel extends Model
                 "host" => $host,
                 "x-amz-date" => $now,
             ] + $extraHeaders;
-        if ($this->sessionToken !== null && $this->sessionToken !== "") {
-            $headers["x-amz-security-token"] = $this->sessionToken;
+        if ($sessionToken !== null && $sessionToken !== "") {
+            $headers["x-amz-security-token"] = $sessionToken;
         }
         ksort($headers);
         $canonicalHeaders = "";
@@ -687,11 +664,11 @@ final class SageMakerModel extends Model
         $signature = hash_hmac(
             "sha256",
             $stringToSign,
-            $this->signingKey($date),
+            $this->signingKey($date, $credentials->getSecretKey()),
         );
         $headers["authorization"] = sprintf(
             "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-            $this->accessKeyId,
+            $credentials->getAccessKeyId(),
             $credentialScope,
             $signedHeaders,
             $signature,
@@ -700,12 +677,12 @@ final class SageMakerModel extends Model
         return $headers;
     }
 
-    private function signingKey(string $date): string
+    private function signingKey(string $date, #[\SensitiveParameter] string $secret): string
     {
         $dateKey = hash_hmac(
             "sha256",
             $date,
-            "AWS4" . $this->secretAccessKey,
+            "AWS4" . $secret,
             true,
         );
         $dateRegionKey = hash_hmac("sha256", $this->region, $dateKey, true);

@@ -28,6 +28,7 @@ use Strands\Messages\VideoBlock;
 use Strands\Support\Json;
 use Strands\Support\Media;
 use Strands\Tools\ToolSpec;
+use Strands\Support\AwsCredentialProvider;
 
 final class BedrockModel extends Model
 {
@@ -71,9 +72,7 @@ final class BedrockModel extends Model
 
     private ClientInterface $client;
     private string $region;
-    private string $accessKeyId;
-    private string $secretAccessKey;
-    private ?string $sessionToken;
+    private AwsCredentialProvider $credentials;
     private ?string $apiKey;
     private ?GuardrailConfig $guardrail;
     private ?string $dropStaleThinkingModelId = null;
@@ -83,12 +82,12 @@ final class BedrockModel extends Model
     public function __construct(
         string $modelId = self::DEFAULT_MODEL_ID,
         ?string $region = null,
-        ?string $accessKeyId = null,
-        ?string $secretAccessKey = null,
-        ?string $sessionToken = null,
+        #[\SensitiveParameter] ?string $accessKeyId = null,
+        #[\SensitiveParameter] ?string $secretAccessKey = null,
+        #[\SensitiveParameter] ?string $sessionToken = null,
         ?ClientInterface $client = null,
         array $additionalConfig = [],
-        ?string $apiKey = null,
+        #[\SensitiveParameter] ?string $apiKey = null,
     ) {
         parent::__construct(
             [
@@ -99,36 +98,14 @@ final class BedrockModel extends Model
             ] + $additionalConfig,
         );
         $this->guardrail = self::resolveGuardrailConfig($this->config);
-        $this->region = $this->validateRegion($region ?: (getenv('AWS_REGION') ?: getenv('AWS_DEFAULT_REGION') ?: 'us-west-2'));
-        if ($apiKey === null) {
+        $this->region = $this->validateRegion(AwsCredentialProvider::region($region, 'us-west-2'));
+        if ($apiKey === null && $accessKeyId === null && $secretAccessKey === null) {
             $apiKey = getenv("AWS_BEARER_TOKEN_BEDROCK") !== false
                 ? (string) getenv("AWS_BEARER_TOKEN_BEDROCK")
                 : null;
         }
         $this->apiKey = $apiKey === "" ? null : $apiKey;
-        $this->accessKeyId =
-            $accessKeyId ?:
-            (getenv("AWS_ACCESS_KEY_ID") !== false
-                ? (string) getenv("AWS_ACCESS_KEY_ID")
-                : "");
-        $this->secretAccessKey =
-            $secretAccessKey ?:
-            (getenv("AWS_SECRET_ACCESS_KEY") !== false
-                ? (string) getenv("AWS_SECRET_ACCESS_KEY")
-                : "");
-        $this->sessionToken =
-            $sessionToken ?:
-            (getenv("AWS_SESSION_TOKEN") !== false
-                ? (string) getenv("AWS_SESSION_TOKEN")
-                : null);
-        if (
-            $this->apiKey === null &&
-            ($this->accessKeyId === "" || $this->secretAccessKey === "")
-        ) {
-            throw new ConfigurationException(
-                "AWS credentials must be provided or set in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
-            );
-        }
+        $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
         $this->client =
             $client ??
             $this->createHttpClient("https://bedrock-runtime." . $this->region . ".amazonaws.com");
@@ -1848,6 +1825,8 @@ final class BedrockModel extends Model
                 "authorization" => "Bearer " . $this->apiKey,
             ];
         }
+        $credentials = $this->credentials->credentials();
+        $sessionToken = $credentials->getSecurityToken();
         $now = gmdate("Ymd\THis\Z");
         $date = substr($now, 0, 8);
         $payloadHash = hash("sha256", $payload);
@@ -1856,8 +1835,8 @@ final class BedrockModel extends Model
             "host" => $host,
             "x-amz-date" => $now,
         ];
-        if ($this->sessionToken !== null && $this->sessionToken !== "") {
-            $headers["x-amz-security-token"] = $this->sessionToken;
+        if ($sessionToken !== null && $sessionToken !== "") {
+            $headers["x-amz-security-token"] = $sessionToken;
         }
 
         ksort($headers);
@@ -1885,11 +1864,11 @@ final class BedrockModel extends Model
         $signature = hash_hmac(
             "sha256",
             $stringToSign,
-            $this->signingKey($date),
+            $this->signingKey($date, $credentials->getSecretKey()),
         );
         $headers["authorization"] = sprintf(
             "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-            $this->accessKeyId,
+            $credentials->getAccessKeyId(),
             $credentialScope,
             $signedHeaders,
             $signature,
@@ -1898,12 +1877,12 @@ final class BedrockModel extends Model
         return $headers;
     }
 
-    private function signingKey(string $date): string
+    private function signingKey(string $date, #[\SensitiveParameter] string $secret): string
     {
         $dateKey = hash_hmac(
             "sha256",
             $date,
-            "AWS4" . $this->secretAccessKey,
+            "AWS4" . $secret,
             true,
         );
         $dateRegionKey = hash_hmac("sha256", $this->region, $dateKey, true);

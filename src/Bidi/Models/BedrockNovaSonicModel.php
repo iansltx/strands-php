@@ -26,6 +26,7 @@ use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Support\Json;
 use Strands\Tools\ToolSpec;
+use Strands\Support\AwsCredentialProvider;
 
 /** Nova Sonic with continuous PCM input, transcripts, and native tool events. */
 final class BedrockNovaSonicModel implements RestartableBidiModel, AudioCapable
@@ -49,7 +50,7 @@ final class BedrockNovaSonicModel implements RestartableBidiModel, AudioCapable
     public function __construct(
         private readonly string $model = 'amazon.nova-sonic-v1:0',
         ?string $region = null,
-        ?string $accessKeyId = null,
+        #[\SensitiveParameter] ?string $accessKeyId = null,
         #[\SensitiveParameter] ?string $secretAccessKey = null,
         #[\SensitiveParameter] ?string $sessionToken = null,
         private readonly string $voice = 'matthew',
@@ -60,7 +61,7 @@ final class BedrockNovaSonicModel implements RestartableBidiModel, AudioCapable
         ?string $endpoint = null,
         private readonly ConnectionConfig $connectionConfig = new ConnectionConfig(restartAfterSeconds: 420),
     ) {
-        $region ??= getenv('AWS_REGION') ?: (getenv('AWS_DEFAULT_REGION') ?: 'us-east-1');
+        $region = AwsCredentialProvider::region($region, 'us-east-1');
         if ($model === '' || $voice === '' || preg_match('/\A[a-z]{2}(?:-[a-z0-9]+)+-\d+\z/', $region) !== 1) {
             throw new \InvalidArgumentException('Nova Sonic requires a model ID, a voice, and a valid AWS region.');
         }

@@ -20,10 +20,10 @@ use Amp\Pipeline\Queue;
 use Amp\TimeoutCancellation;
 use Psr\Http\Message\RequestInterface;
 use Revolt\EventLoop;
-use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\ModelException;
 use Strands\Exceptions\ModelThrottledError;
 use Strands\Models\AwsEventStreamDecoder;
+use Strands\Support\AwsCredentialProvider;
 use Strands\Support\Json;
 
 use function Amp\async;
@@ -32,6 +32,7 @@ use function Amp\async;
 final class NovaSonicHttpTransport implements JsonTransport
 {
     private readonly DelegateHttpClient $http;
+    private readonly AwsCredentialProvider $credentials;
     /** @var \Closure(): \DateTimeImmutable */
     private readonly \Closure $now;
     private ?NovaSonicSigner $signer = null;
@@ -49,13 +50,14 @@ final class NovaSonicHttpTransport implements JsonTransport
     /** @param (callable(): \DateTimeImmutable)|null $now */
     public function __construct(
         private readonly string $region,
-        private readonly ?string $accessKeyId = null,
-        #[\SensitiveParameter] private readonly ?string $secretAccessKey = null,
-        #[\SensitiveParameter] private readonly ?string $sessionToken = null,
+        #[\SensitiveParameter] ?string $accessKeyId = null,
+        #[\SensitiveParameter] ?string $secretAccessKey = null,
+        #[\SensitiveParameter] ?string $sessionToken = null,
         ?DelegateHttpClient $http = null,
         ?callable $now = null,
     ) {
         $this->http = $http ?? (new HttpClientBuilder())->followRedirects(0)->retry(0)->build();
+        $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $region);
         $this->now = $now === null ? static fn (): \DateTimeImmutable => new \DateTimeImmutable() : \Closure::fromCallable($now);
     }
 
@@ -65,12 +67,8 @@ final class NovaSonicHttpTransport implements JsonTransport
             throw new \LogicException('The Nova Sonic transport is already connected.');
         }
         $cancellation?->throwIfRequested();
-        $accessKeyId = $this->accessKeyId ?? (getenv('AWS_ACCESS_KEY_ID') ?: '');
-        $secret = $this->secretAccessKey ?? (getenv('AWS_SECRET_ACCESS_KEY') ?: '');
-        if ($accessKeyId === '' || $secret === '') {
-            throw new ConfigurationException('Nova Sonic requires an AWS access key and secret key.');
-        }
-        $signer = new NovaSonicSigner($this->region, $accessKeyId, $secret, $this->sessionToken ?? (getenv('AWS_SESSION_TOKEN') ?: null));
+        $credentials = $this->credentials->credentials($cancellation);
+        $signer = new NovaSonicSigner($this->region, $credentials->getAccessKeyId(), $credentials->getSecretKey(), $credentials->getSecurityToken());
         $signed = $signer->signRequest($request, ($this->now)());
         $outgoing = new Queue(24);
         $uploadFinished = new DeferredFuture();

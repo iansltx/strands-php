@@ -150,7 +150,7 @@ final class UpstreamBedrockPayloadTest extends TestCase
         );
     }
 
-    public function testMissingCredentialsAndApiKeyAreRejected(): void
+    public function testMissingCredentialsAreReportedWhenTheFirstRequestIsSigned(): void
     {
         $this->expectException(ConfigurationException::class);
         $this->withEnv(
@@ -159,9 +159,19 @@ final class UpstreamBedrockPayloadTest extends TestCase
                 "AWS_SECRET_ACCESS_KEY" => null,
                 "AWS_BEARER_TOKEN_BEDROCK" => null,
                 "AWS_SESSION_TOKEN" => null,
+                "AWS_PROFILE" => "strands-missing-test-profile",
+                "AWS_CONFIG_FILE" => sys_get_temp_dir() . '/strands-missing-config-' . bin2hex(random_bytes(8)),
+                "AWS_SHARED_CREDENTIALS_FILE" => sys_get_temp_dir() . '/strands-missing-credentials-' . bin2hex(random_bytes(8)),
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" => null,
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI" => null,
+                "AWS_WEB_IDENTITY_TOKEN_FILE" => null,
+                "AWS_ROLE_ARN" => null,
+                "AWS_EC2_METADATA_DISABLED" => 'true',
             ],
             static function (): void {
-                new BedrockModel(region: "us-east-1");
+                $client = new Client(['handler' => new MockHandler()]);
+                $model = new BedrockModel(region: "us-east-1", client: $client);
+                iterator_to_array($model->stream([Message::user('hello')]), false);
             },
         );
     }

@@ -22,6 +22,7 @@ use Strands\Mcp\HttpMcpTransport;
 use Strands\Mcp\McpCancellationToken;
 use Strands\Mcp\McpClientConfig;
 use Strands\Mcp\TransportMcpClient;
+use Strands\Exceptions\ConfigurationException;
 use Strands\Memory\AwsHttpClient;
 use Strands\Messages\TextBlock;
 use Strands\Models\CooperativeHttpHandler;
@@ -75,10 +76,7 @@ final class WebSearch
             if ($response === null) {
                 throw $error;
             }
-        } catch (\InvalidArgumentException $error) {
-            if ($error->getMessage() !== 'AWS credentials must be passed or set in the environment.') {
-                throw $error;
-            }
+        } catch (ConfigurationException) {
             throw $this->permanentError('AgentCore web search needs AWS credentials for SigV4. A Bedrock API key does not authorize it.');
         }
 

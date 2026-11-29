@@ -10,6 +10,7 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Request;
 use Psr\Http\Message\ResponseInterface;
 use Strands\Models\CooperativeHttpHandler;
+use Strands\Support\AwsCredentialProvider;
 use Strands\Support\AwsSignatureV4;
 use Strands\Support\Json;
 
@@ -17,9 +18,7 @@ final readonly class AwsHttpClient
 {
     private ClientInterface $client;
     private string $region;
-    private string $accessKeyId;
-    private string $secretAccessKey;
-    private ?string $sessionToken;
+    private AwsCredentialProvider $credentials;
 
     public function __construct(
         ?ClientInterface $client = null,
@@ -27,12 +26,11 @@ final readonly class AwsHttpClient
         #[\SensitiveParameter] ?string $accessKeyId = null,
         #[\SensitiveParameter] ?string $secretAccessKey = null,
         #[\SensitiveParameter] ?string $sessionToken = null,
+        ?AwsCredentialProvider $credentials = null,
     ) {
         $this->client = $client ?? new Client(['handler' => HandlerStack::create(new CooperativeHttpHandler())]);
-        $this->region = $region ?? (getenv('AWS_REGION') ?: getenv('AWS_DEFAULT_REGION') ?: 'us-east-1');
-        $this->accessKeyId = $accessKeyId ?? (getenv('AWS_ACCESS_KEY_ID') ?: '');
-        $this->secretAccessKey = $secretAccessKey ?? (getenv('AWS_SECRET_ACCESS_KEY') ?: '');
-        $this->sessionToken = $sessionToken ?? (getenv('AWS_SESSION_TOKEN') ?: null);
+        $this->region = AwsCredentialProvider::region($region, 'us-east-1');
+        $this->credentials = $credentials ?? new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
     }
 
     /**
@@ -64,7 +62,7 @@ final readonly class AwsHttpClient
         bool $stream = false,
     ): ResponseInterface {
         $request = new Request($method, rtrim($endpoint, '/') . $path, ['content-type' => $contentType] + array_change_key_case($additionalHeaders), $body);
-        $signer = new AwsSignatureV4($service, $this->region, $this->accessKeyId, $this->secretAccessKey, $this->sessionToken);
+        $signer = new AwsSignatureV4($service, $this->region, credentials: $this->credentials);
 
         return $this->client->send($signer->sign($request), ['allow_redirects' => false, 'stream' => $stream]);
     }
