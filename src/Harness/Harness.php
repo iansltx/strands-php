@@ -7,6 +7,7 @@ namespace Strands\Harness;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentBase;
 use Strands\Agent\AgentConfig;
+use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\ContextManager\ContextManagerConfig;
 use Strands\ContextManager\StashConfig;
 use Strands\Harness\Internal\McpServers;
@@ -160,7 +161,58 @@ final class Harness
             memoryManager: self::memory($options->memory(), readOnly: $child !== null),
             checkpointing: $child === null && ($values['checkpointing'] ?? false) === true,
             sandbox: $sandbox,
+            backgroundTasks: self::backgroundTasks($values['backgroundTasks'] ?? true, $builtins['subagent'] ?? null),
         ));
+    }
+
+    private static function backgroundTasks(mixed $settings, ?Tool $forced): BackgroundTasksConfig|false
+    {
+        if ($settings === false) {
+            return false;
+        }
+        if ($settings === true) {
+            $settings = new BackgroundTasksConfig('manage_background_task');
+        } elseif ($settings instanceof \stdClass) {
+            $settings = self::backgroundTasksFromConfig($settings, $forced?->name());
+        }
+        if (!$settings instanceof BackgroundTasksConfig) {
+            throw new ConfigValidationException(['agentConfig.backgroundTasks must be a boolean or an object.']);
+        }
+
+        return $forced === null ? $settings : $settings->withAlways($forced);
+    }
+
+    private static function backgroundTasksFromConfig(\stdClass $config, ?string $forced): BackgroundTasksConfig
+    {
+        $name = $config->manageToolName ?? 'manage_background_task';
+        $wait = $config->waitForCompletion ?? true;
+        $concurrency = $config->maxConcurrency ?? 4;
+        $timeout = $config->timeout ?? null;
+        if (!is_string($name) || !is_bool($wait) || !is_int($concurrency) || ($timeout !== null && !is_int($timeout) && !is_float($timeout))) {
+            throw new ConfigValidationException(['agentConfig.backgroundTasks has an invalid task name, wait flag, concurrency, or timeout.']);
+        }
+        $selectors = [];
+        foreach (['agentic', 'always', 'never'] as $mode) {
+            $tools = $config->{$mode} ?? null;
+            if ($tools === null) {
+                $selectors[$mode] = null;
+                continue;
+            }
+            if (!is_array($tools) || !array_is_list($tools) || !array_all($tools, static fn (mixed $tool): bool => is_string($tool))) {
+                throw new ConfigValidationException(['agentConfig.backgroundTasks.' . $mode . ' must list tool names.']);
+            }
+            $selectors[$mode] = array_values(array_filter($tools, static fn (string $tool): bool => $tool !== $forced));
+        }
+
+        return new BackgroundTasksConfig(
+            $name,
+            $wait,
+            $selectors['agentic'],
+            $selectors['always'] ?? [],
+            $selectors['never'] ?? [],
+            $concurrency,
+            $timeout === null ? null : $timeout / 1_000,
+        );
     }
 
     /** @return array<string, bool|\stdClass> */

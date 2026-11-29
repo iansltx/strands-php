@@ -8,6 +8,8 @@ use Generator;
 use Strands\Sandbox\Internal\Executable;
 use Strands\Sandbox\Internal\Utf8Decoder;
 
+use function Amp\delay;
+
 /**
  * Real proc_open supervision. Streams observed pipe readiness order (there is no
  * total write order across separate OS pipes), then exactly one final result.
@@ -189,7 +191,7 @@ final class StreamProcess implements ProcessRunner
                     $wait = $deadline !== null && $drainDeadline === null
                         ? min(0.01, max(0.000001, $deadline - self::now()))
                         : 0.01;
-                    usleep((int) ($wait * 1_000_000));
+                    delay($wait);
                 }
             }
             foreach ([1 => StreamType::Stdout, 2 => StreamType::Stderr] as $channel => $streamType) {
@@ -363,7 +365,7 @@ final class StreamProcess implements ProcessRunner
             if (is_resource($killer)) {
                 $deadline = self::now() + 1.0;
                 while (proc_get_status($killer)['running'] && self::now() < $deadline) {
-                    usleep(5_000);
+                    delay(0.005);
                 }
                 @proc_terminate($killer, 9);
                 proc_close($killer);

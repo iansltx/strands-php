@@ -57,4 +57,20 @@ final readonly class BackgroundTasksConfig
     {
         return isset($this->policy[$name]);
     }
+
+    public function withAlways(Tool|string $tool): self
+    {
+        $name = $tool instanceof Tool ? $tool->name() : $tool;
+        $policy = array_replace($this->policy, [$name => 'always']);
+
+        return new self(
+            $this->manageToolName,
+            $this->waitForCompletion,
+            array_keys($policy, 'agentic', true),
+            array_keys($policy, 'always', true),
+            array_keys($policy, 'never', true),
+            $this->maxConcurrency,
+            $this->timeoutSeconds,
+        );
+    }
 }

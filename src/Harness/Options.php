@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 namespace Strands\Harness;
 
+use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\Harness\Internal\Paths;
 use Strands\Memory\MemoryManager;
 use Strands\Session\SessionManager;
@@ -94,12 +95,19 @@ final readonly class Options
         string|array|null|UnsetValue $systemPrompt = UnsetValue::Value,
         SessionManager|null|UnsetValue $sessionManager = UnsetValue::Value,
         MemoryManager|null|UnsetValue $memoryManager = UnsetValue::Value,
+        BackgroundTasksConfig|bool|UnsetValue $backgroundTasks = UnsetValue::Value,
     ): self {
         if (is_array($systemPrompt) && !array_is_list($systemPrompt)) {
             throw new \InvalidArgumentException('systemPrompt must be a string, a list of content blocks, or null.');
         }
         $values = $this->toArray();
-        foreach (['systemPrompt' => $systemPrompt, 'sessionManager' => $sessionManager, 'memoryManager' => $memoryManager] as $key => $value) {
+        $overrides = [
+            'systemPrompt' => $systemPrompt,
+            'sessionManager' => $sessionManager,
+            'memoryManager' => $memoryManager,
+            'backgroundTasks' => $backgroundTasks,
+        ];
+        foreach ($overrides as $key => $value) {
             if ($value !== UnsetValue::Value) {
                 $values[$key] = self::copy($value);
             }

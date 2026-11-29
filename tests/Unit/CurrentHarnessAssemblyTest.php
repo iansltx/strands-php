@@ -16,6 +16,7 @@ use Strands\Models\CacheConfig;
 use Strands\Models\OpenAIResponsesModel;
 use Strands\Sandbox\Sandbox;
 use Strands\Storage\InMemoryStorage;
+use Strands\Support\Json;
 use Strands\Tests\Fixtures\AgenticScriptedModel;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
@@ -45,7 +46,7 @@ final class CurrentHarnessAssemblyTest extends TestCase
 
         self::assertSame('File agent', $agent->name());
         self::assertSame($model, $agent->model());
-        self::assertSame(['read', 'write', 'edit', 'todo_write'], array_map(
+        self::assertSame(['read', 'write', 'edit', 'todo_write', 'manage_background_task'], array_map(
             static fn(Tool $tool): string => $tool->name(),
             $agent->toolRegistry()->all(),
         ));
@@ -100,6 +101,31 @@ final class CurrentHarnessAssemblyTest extends TestCase
         $result = $agent->invoke('write the file');
         self::assertSame(StopReason::Interrupt, $result->stopReason);
         self::assertCount(1, $result->interrupts);
+    }
+
+    public function testSubagentsRunInTheBackgroundWhenExplicitlyExcludedFromModelSelection(): void
+    {
+        $model = new AgenticScriptedModel([
+            Events::toolUse('subagent', 'child', '{"task":"check"}'),
+            Events::text('child answer'),
+            Events::text('parent answer'),
+        ]);
+        $agent = Harness::create(Config::define([
+            'builtinTools' => ['subagent'],
+            'builtinPlugins' => [],
+            'session' => false,
+            'skills' => false,
+            'memory' => false,
+            'contextManager' => false,
+            'agentConfig' => ['backgroundTasks' => ['never' => ['*', 'subagent'], 'manageToolName' => 'manage_work']],
+        ]), $model);
+
+        self::assertSame('parent answer', $agent->invoke('delegate')->text());
+        self::assertNotNull($agent->backgroundTaskManager());
+        self::assertStringNotContainsString('_background_execution', Json::encode($model->options[0]->toolSpecs ?? []));
+        self::assertStringContainsString('Background task dispatched', Json::encode($agent->messages()));
+        self::assertStringContainsString('manage_work', Json::encode($agent->messages()));
+        self::assertStringContainsString('child answer', Json::encode($agent->messages()));
     }
 
     public function testHarnessResolvesAnExplicitContextPipeline(): void

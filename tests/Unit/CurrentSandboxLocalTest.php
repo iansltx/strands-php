@@ -31,6 +31,9 @@ use Strands\Tests\Fixtures\CurrentSandboxLocalProtocolSandbox;
 use Strands\Tests\Fixtures\CurrentSandboxLocalRecordingRunner;
 use Strands\Tests\Fixtures\CurrentSandboxLocalShell;
 
+use function Amp\async;
+use function Amp\delay;
+
 final class CurrentSandboxLocalTest extends TestCase
 {
     private string $directory;
@@ -709,6 +712,25 @@ final class CurrentSandboxLocalTest extends TestCase
         self::assertSame($prefix . $input, $result->stdout);
         self::assertSame('', $this->runPhp('echo stream_get_contents(STDIN);', new StreamProcessOptions(timeout: 2, input: ''))->stdout);
         self::assertSame(0, $this->runPhp('exit(0);', new StreamProcessOptions(timeout: 2, input: str_repeat('x', 1_000_000)))->exitCode);
+    }
+
+    public function testProcessWaitLetsAnIndependentFiberMakeProgress(): void
+    {
+        $releaseFile = $this->directory . '/release';
+        $release = async(static function () use ($releaseFile): void {
+            delay(0.01);
+            self::assertSame(5, file_put_contents($releaseFile . '.tmp', 'ready'));
+            self::assertTrue(rename($releaseFile . '.tmp', $releaseFile));
+        });
+        $result = $this->runPhp(
+            'while (!file_exists($argv[1])) { usleep(1000); } echo file_get_contents($argv[1]);',
+            new StreamProcessOptions(timeout: 3),
+            [$releaseFile],
+        );
+        $release->await();
+
+        self::assertSame(0, $result->exitCode);
+        self::assertSame('ready', $result->stdout);
     }
 
     public function testTimeoutCannotBeBlockedByUnreadInputAndKeepsStdinOpenWithoutInput(): void

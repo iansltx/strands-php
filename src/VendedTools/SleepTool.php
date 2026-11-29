@@ -13,6 +13,8 @@ use Strands\Tools\ToolContext;
 use Strands\Tools\ToolSpec;
 use Strands\Tools\ToolStreamEvent;
 
+use function Amp\delay;
+
 final readonly class SleepTool implements Tool
 {
     private FunctionTool $inner;
@@ -30,14 +32,14 @@ final readonly class SleepTool implements Tool
         $wait = \Closure::fromCallable($sleep ?? static function (float $seconds, ToolContext $context): void {
             $deadline = hrtime(true) / 1_000_000_000 + $seconds;
             while (true) {
-                if ($context->agent->isCancelled()) {
+                if ($context->cancellationSignal?->isCancelled() ?? $context->agent->isCancelled()) {
                     throw new ToolException('Sleep cancelled.');
                 }
                 $remaining = $deadline - hrtime(true) / 1_000_000_000;
                 if ($remaining <= 0) {
                     return;
                 }
-                usleep((int) (min($remaining, 0.05) * 1_000_000));
+                delay(min($remaining, 0.05));
             }
         });
         $this->inner = new FunctionTool(
