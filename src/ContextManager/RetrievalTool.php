@@ -269,7 +269,7 @@ final class RetrievalTool
         $result = [];
         $budget = $maxChars;
         foreach ($entries as $entry) {
-            $blocks = is_array($entry) ? SummarizeMethod::flattenMessagesToContent($entry) : [$entry];
+            $blocks = is_array($entry) ? ContentRendering::flattenMessages($entry, preserveAllMedia: true) : [$entry];
             foreach ($blocks as $block) {
                 if ($block instanceof CachePointBlock || $block instanceof ToolReferenceBlock) {
                     continue;
@@ -307,7 +307,7 @@ final class RetrievalTool
 
         return match (true) {
             $entry instanceof TextBlock, $entry instanceof SummaryBlock => $entry->text,
-            $entry instanceof JsonBlock => self::prettyJson($entry->json),
+            $entry instanceof JsonBlock => ContentRendering::prettyJson($entry->json),
             $entry instanceof ToolResultBlock => self::joinText(array_map(self::extractSearchableText(...), $entry->content)),
             $entry instanceof CitationsBlock => self::joinText(array_column($entry->content, 'text')),
             default => null,
@@ -336,32 +336,5 @@ final class RetrievalTool
         }
 
         throw new InvalidArgumentException(sprintf("'%s' must be an integer.", $key));
-    }
-
-    /**
-     * Render a JSON payload with two-space indentation and unescaped
-     * slashes/unicode. JSON_PRETTY_PRINT indents four spaces; collapse the
-     * leading indentation groups to match the two-space layout.
-     *
-     * @return string
-     */
-    private static function prettyJson(mixed $value): string
-    {
-        $encoded = json_encode(
-            $value,
-            JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE,
-        );
-        if ($encoded === false) {
-            // Non-UTF8 payloads stay renderable once byte-safe encoded.
-            $encoded = Json::encode(SessionCodec::encode($value));
-        }
-
-        $collapsed = preg_replace_callback(
-            '/^(?: {4})+/m',
-            static fn (array $match): string => str_repeat(' ', intdiv(strlen((string) $match[0]), 2)),
-            $encoded,
-        );
-
-        return $collapsed ?? $encoded;
     }
 }

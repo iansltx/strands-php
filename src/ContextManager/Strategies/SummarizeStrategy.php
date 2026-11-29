@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\ContextManager\Strategies;
 
 use Strands\Agent\Agent;
+use Strands\ContextManager\ContentRendering;
 use Strands\ContextManager\ContextState;
 use Strands\ContextManager\OffloadConditions;
 use Strands\ContextManager\OffloadPlaceholder;
@@ -14,7 +15,10 @@ use Strands\ContextManager\SummarizeConfig;
 use Strands\ContextManager\SummarizeMethod;
 use Strands\Conversation\MessagePinning;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\DocumentBlock;
+use Strands\Messages\ImageBlock;
 use Strands\Messages\Message;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
@@ -68,9 +72,10 @@ final class SummarizeStrategy extends BaseOffloadStrategy
     /** Summarize each contiguous range of eligible messages. */
     protected function applyPerMessage(ContextState $context): bool
     {
-        $model = $this->resolveModel($context->agent);
+        $agent = $context->agent;
+        $model = $this->resolveModel($agent);
         $messages = $context->messages;
-        if (count($messages) <= 1 || $context->agent->currentCancellationSignal()?->isCancelled()) {
+        if (count($messages) <= 1 || $agent->currentCancellationSignal()?->isCancelled()) {
             return false;
         }
 
@@ -88,22 +93,59 @@ final class SummarizeStrategy extends BaseOffloadStrategy
             return $this->summarizeOpening($context, $model, array_slice($messages, 0, $end));
         }
 
-        return $this->replaceRuns($context, $eligible, function (array $run) use ($model): ?array {
-            $summary = SummarizeMethod::summarizeContent(
-                SummarizeMethod::flattenMessagesToContent($run),
+        $replay = $this->replayOptions($context);
+
+        return $this->replaceRuns($context, $eligible, function (array $run) use ($model, $agent, $replay, $context): ?array {
+            $summary = $this->requestSummary(
+                $agent,
                 $model,
-                $this->config,
+                self::runRequest($context->messages, $run, $model === $agent->model()),
+                $replay,
             );
-            if ($summary === null) {
+            if ($summary === null || trim($summary->text) === '') {
                 return null;
             }
             $tokens = self::removedTokens($model, $run);
 
             return [
-                'text' => OffloadPlaceholder::summarized(OffloadPlaceholder::EARLIER_MESSAGES, $tokens, $summary),
+                'text' => OffloadPlaceholder::summarized(OffloadPlaceholder::EARLIER_MESSAGES, $tokens, trim($summary->text)),
                 'tokens' => $tokens,
             ];
         });
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @param list<Message> $run
+     * @return list<Message>
+     */
+    private static function runRequest(array $messages, array $run, bool $sameModel): array
+    {
+        if ($messages === []) {
+            return $run;
+        }
+        $request = [$messages[0], ...$run];
+        if ($sameModel && array_slice($messages, 1, count($run)) === $run) {
+            return $request;
+        }
+
+        $rendered = [];
+        foreach ($request as $message) {
+            $content = [];
+            foreach ($message->content as $block) {
+                if (!$block instanceof ReasoningBlock) {
+                    $content[] = $block instanceof SummaryBlock ? new TextBlock($block->text) : $block;
+                }
+            }
+            if ($content !== []) {
+                $rendered[] = $content === $message->content
+                    ? $message
+                    : new Message($message->role, $content, $message->metadata, $message->trackingId);
+            }
+        }
+        self::repairAlternation($rendered);
+
+        return $rendered;
     }
 
     private function canSummarizeOpening(ContextState $context, Model $model, int $end): bool
@@ -138,26 +180,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         $agent = $context->agent;
         $agentHistory = $agent->messages();
         $signal = $agent->currentCancellationSignal();
-        $lastOptions = $context->modelOptions ?? $agent->lastModelCallOptions();
-        if ($lastOptions === null) {
-            $options = new StreamOptions(toolSpecs: $agent->toolRegistry()->specs());
-            $lastOptions = $agent->contextManager()?->callTools($agent, $model, $options) ?? $options;
-        }
-        try {
-            $result = $model->summarize($covered, new SummarizeOptions(
-                systemPrompt: $agent->systemPrompt(),
-                toolSpecs: $lastOptions->toolSpecs,
-                instructions: $this->config->systemPrompt,
-                cancellationSignal: $signal,
-                deferredTools: $lastOptions->deferredTools,
-            ));
-        } catch (\Throwable) {
-            return false;
-        }
-        if ($result->usage !== null) {
-            $agent->currentInvocationContext()?->recordUsage($result->usage, $model->providerName(), $model->modelId());
-        }
-        $summary = $result->content[0] ?? null;
+        $summary = $this->requestSummary($agent, $model, $covered, $this->replayOptions($context));
         if ($summary === null || ($summary->provider === null && trim($summary->text) === '')) {
             return false;
         }
@@ -168,6 +191,16 @@ final class SummarizeStrategy extends BaseOffloadStrategy
             || $agent->messages() !== $agentHistory
         ) {
             return false;
+        }
+        if ($summary->provider === null) {
+            return $this->replaceRuns($context, array_slice($covered, 1), static function (array $run) use ($model, $summary): array {
+                $tokens = self::removedTokens($model, $run);
+
+                return [
+                    'text' => OffloadPlaceholder::summarized(OffloadPlaceholder::EARLIER_MESSAGES, $tokens, trim($summary->text)),
+                    'tokens' => $tokens,
+                ];
+            });
         }
         $replacement = $this->openingSummaryMessage($summary, $model, $covered, $context);
         if (
@@ -188,26 +221,24 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         array $covered,
         ContextState $context,
     ): Message {
-        $signed = $summary->provider !== null;
-        $replaced = $signed ? $covered : array_slice($covered, 1);
         try {
-            $reference = $context->archive?->storeRemoved($replaced);
+            $reference = $context->archive?->storeRemoved($covered);
         } catch (\Throwable) {
             $reference = null;
         }
-        if ($signed && $reference === null) {
+        if ($reference === null) {
             return Message::assistant($summary);
         }
 
-        $tokens = self::removedTokens($model, $replaced);
+        $tokens = self::removedTokens($model, $covered);
         $marker = OffloadPlaceholder::create(
             self::METHOD,
-            OffloadPlaceholder::summarized(OffloadPlaceholder::EARLIER_MESSAGES, $tokens, $signed ? null : $summary->text),
+            OffloadPlaceholder::summarized(OffloadPlaceholder::EARLIER_MESSAGES, $tokens, null),
             $reference,
             $tokens,
         );
 
-        return Message::assistant($signed ? [$summary, $marker] : [$marker]);
+        return Message::assistant([$summary, $marker]);
     }
 
     protected function previewBlock(
@@ -216,36 +247,69 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         Agent $agent,
         ?string $toolName,
     ): ?array {
-        $model = $this->resolveModel($agent);
         if ($block instanceof ToolResultBlock) {
-            $summary = SummarizeMethod::summarizeContent(
-                SummarizeMethod::toolResultToContentBlocks($block->content),
-                $model,
-                $this->config,
-            );
-            if ($summary === null) {
-                return null;
-            }
-
-            return ['preview' => OffloadPlaceholder::summarized('tool result', $tokens, $summary), 'kept' => []];
+            $content = [new TextBlock(ContentRendering::resultLabel($block, $toolName)), ...ContentRendering::toolResultBlocks($block->content)];
+            $description = 'tool result';
+        } elseif ($block instanceof TextBlock) {
+            $content = [$block];
+            $description = 'text block';
+        } elseif ($block instanceof ImageBlock || $block instanceof DocumentBlock) {
+            $content = [$block];
+            $description = OffloadPlaceholder::mediaKind($block) ?? 'media block';
+        } else {
+            return ['preview' => OffloadPlaceholder::offloaded($tokens, OffloadPlaceholder::mediaKind($block)), 'kept' => []];
         }
 
-        if (!$block instanceof TextBlock) {
-            $summary = SummarizeMethod::summarizeContent([$block], $model, $this->config);
-            $media = OffloadPlaceholder::mediaKind($block);
-            $preview = $summary === null
-                ? OffloadPlaceholder::offloaded($tokens, $media)
-                : OffloadPlaceholder::summarized($media ?? 'media block', $tokens, $summary);
-
-            return ['preview' => $preview, 'kept' => []];
+        $request = [Message::user([new TextBlock('<content>'), ...$content, new TextBlock('</content>')])];
+        $summary = $this->requestSummary($agent, $this->resolveModel($agent), $request);
+        $text = trim($summary->text ?? '');
+        if ($text !== '') {
+            return ['preview' => OffloadPlaceholder::summarized($description, $tokens, $text), 'kept' => []];
         }
 
-        $summary = SummarizeMethod::summarizeContent([new TextBlock($block->text)], $model, $this->config);
-        if ($summary === null) {
+        if ($block instanceof ToolResultBlock || $block instanceof TextBlock) {
             return null;
         }
 
-        return ['preview' => OffloadPlaceholder::summarized('text block', $tokens, $summary), 'kept' => []];
+        return ['preview' => OffloadPlaceholder::offloaded($tokens, OffloadPlaceholder::mediaKind($block)), 'kept' => []];
+    }
+
+    private function replayOptions(ContextState $context): StreamOptions
+    {
+        $agent = $context->agent;
+        $previous = $context->modelOptions ?? $agent->lastModelCallOptions();
+        if ($previous !== null) {
+            return $previous;
+        }
+        $options = new StreamOptions(systemPrompt: $agent->systemPrompt(), toolSpecs: $agent->toolRegistry()->specs());
+
+        return $agent->contextManager()?->callTools($agent, $agent->model(), $options) ?? $options;
+    }
+
+    /** @param list<Message> $request */
+    private function requestSummary(Agent $agent, Model $model, array $request, ?StreamOptions $replay = null): ?SummaryBlock
+    {
+        $signal = $agent->currentCancellationSignal();
+        if ($signal?->isCancelled()) {
+            return null;
+        }
+        $invocation = $agent->currentInvocationContext();
+        try {
+            $result = $model->summarize($request, new SummarizeOptions(
+                systemPrompt: $replay === null ? null : ($replay->systemPrompt ?? $agent->systemPrompt()),
+                toolSpecs: $replay->toolSpecs ?? [],
+                instructions: $this->config->systemPrompt ?? ($replay === null ? SummarizeMethod::DEFAULT_SYSTEM_PROMPT : null),
+                cancellationSignal: $signal,
+                deferredTools: $replay->deferredTools ?? [],
+            ));
+        } catch (\Throwable) {
+            return null;
+        }
+        if ($result->usage !== null) {
+            $invocation?->recordUsage($result->usage, $model->providerName(), $model->modelId());
+        }
+
+        return $signal?->isCancelled() ? null : ($result->content[0] ?? null);
     }
 
     private function resolveModel(Agent $agent): Model

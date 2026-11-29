@@ -15,9 +15,15 @@ use Strands\ContextManager\OffloadTarget;
 use Strands\ContextManager\Stash;
 use Strands\ContextManager\SummarizeConfig;
 use Strands\Conversation\MessagePinning;
+use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\OffloadedBlock;
+use Strands\Messages\ReasoningBlock;
 use Strands\Messages\SummaryBlock;
+use Strands\Messages\TextBlock;
+use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
+use Strands\Models\StreamOptions;
 use Strands\Models\SummarizeOptions;
 use Strands\Tests\Fixtures\ContextCompactionModel;
 use Strands\Tools\FunctionTool;
@@ -86,10 +92,73 @@ final class CurrentContextCompactionTest extends TestCase
 
         self::assertTrue(Offload::summarize(OffloadTarget::Any)->when(utilization: 0.7)->apply($context));
 
-        self::assertSame([], $model->summaries);
-        self::assertCount(1, $model->requests);
+        self::assertCount(1, $model->summaries);
+        self::assertSame([], $model->requests);
         self::assertSame($messages[0], $context->messages[0]);
+        self::assertInstanceOf(OffloadedBlock::class, $context->messages[1]->content[0]);
+        self::assertStringEndsWith("\n\nnative", $context->messages[1]->text());
         self::assertSame($messages[2], $context->messages[2]);
+    }
+
+    public function testDisjointSummaryStripsReasoningAndRetainsTheRecordedRequestOptions(): void
+    {
+        $model = new ContextCompactionModel(new SummaryBlock('summary text', 'anthropic', 'signature'));
+        $oldReasoning = new ReasoningBlock('reasoning from old turn', 'old-signature');
+        $newReasoning = new ReasoningBlock('reasoning from later turn', 'later-signature');
+        $messages = MessagePinning::pin([
+            Message::user('opening'), Message::assistant([$oldReasoning, new TextBlock('older period')]),
+            Message::user('pinned between ranges'), Message::assistant([$newReasoning, new TextBlock('later period')]),
+            Message::user('newest'),
+        ], 2);
+        $tool = FunctionTool::fromCallable(static fn (): string => 'unused', 'recorded_tool');
+        $recorded = new StreamOptions(systemPrompt: 'recorded system', toolSpecs: [$tool->spec()], deferredTools: ['recorded_tool']);
+        $context = new ContextState($messages, new Agent(new AgentConfig($model)), 0.9, modelOptions: $recorded);
+
+        self::assertTrue(Offload::summarize(OffloadTarget::Any)->when(contextUtilization: '70%')->apply($context));
+
+        self::assertCount(2, $model->summaries);
+        [$later, $options] = $model->summaries[0];
+        self::assertSame($messages[0], $later[0]);
+        self::assertSame('later period', $later[1]->text());
+        self::assertCount(1, $later[1]->content);
+        self::assertSame([$messages[0], $messages[1]], $model->summaries[1][0]);
+        self::assertInstanceOf(SummarizeOptions::class, $options);
+        self::assertSame($recorded->systemPrompt, $options->systemPrompt);
+        self::assertSame($recorded->toolSpecs, $options->toolSpecs);
+        self::assertSame($recorded->deferredTools, $options->deferredTools);
+        self::assertInstanceOf(OffloadedBlock::class, $context->messages[1]->content[0]);
+        self::assertSame($messages[2], $context->messages[2]);
+        self::assertInstanceOf(OffloadedBlock::class, $context->messages[3]->content[0]);
+    }
+
+    public function testToolResultSummaryUsesItsOwnGuardedRequestAndAccountsForUsage(): void
+    {
+        $model = new ContextCompactionModel(new SummaryBlock('summarized tool error'));
+        $manager = new ContextManager([
+            Offload::summarize(OffloadTarget::ToolResultErrors, new SummarizeConfig(systemPrompt: 'Preserve error codes.'))
+                ->when(utilization: 0.0),
+        ]);
+        $agent = new Agent(new AgentConfig($model, systemPrompt: 'agent system', messages: [
+            Message::user('task'),
+            Message::assistant(new ToolUseBlock('lookup', 'failed', ['largeInput' => 'exclude this'])),
+            Message::user(new ToolResultBlock('failed', 'error', [new JsonBlock(['error' => 52])])),
+        ], contextManager: $manager));
+
+        $result = $agent->invoke('next task');
+
+        self::assertCount(1, $model->summaries);
+        [$request, $options] = $model->summaries[0];
+        self::assertCount(1, $request);
+        self::assertSame("<content>[tool result: lookup (error)]{\n  \"error\": 52\n}</content>", $request[0]->text());
+        self::assertInstanceOf(SummarizeOptions::class, $options);
+        self::assertNull($options->systemPrompt);
+        self::assertSame([], $options->toolSpecs);
+        self::assertSame('Preserve error codes.', $options->instructions);
+        self::assertNotNull($options->cancellationSignal);
+        $invocation = $result->invocationContext;
+        self::assertNotNull($invocation);
+        self::assertSame(7, $invocation->usage()->outputTokens);
+        self::assertSame(1, $invocation->turnsTaken());
     }
 
     public function testSummaryCannotReplaceMessagesThatChangedWhileTheModelRan(): void

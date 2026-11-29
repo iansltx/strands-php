@@ -297,14 +297,15 @@ final class UpstreamContextSummarizeMethodTest extends TestCase
 
         $blocks = SummarizeMethod::flattenMessagesToContent($messages);
 
-        self::assertCount(7, $blocks);
+        self::assertCount(8, $blocks);
         self::assertSame("\n---\n[user]", self::textOf($blocks[0]));
         self::assertSame('hello', self::textOf($blocks[1]));
         self::assertSame("\n---\n[user]", self::textOf($blocks[2]));
-        self::assertSame('res', self::textOf($blocks[3]));
-        self::assertSame("{\n  \"a\": [\n    1,\n    2\n  ]\n}", self::textOf($blocks[4]));
-        self::assertSame("\n---\n[assistant]", self::textOf($blocks[5]));
-        self::assertSame('done', self::textOf($blocks[6]));
+        self::assertSame('[tool result]', self::textOf($blocks[3]));
+        self::assertSame('res', self::textOf($blocks[4]));
+        self::assertSame("{\n  \"a\": [\n    1,\n    2\n  ]\n}", self::textOf($blocks[5]));
+        self::assertSame("\n---\n[assistant]", self::textOf($blocks[6]));
+        self::assertSame('done', self::textOf($blocks[7]));
     }
 
     public function testToolResultToContentBlocksPassesTextAndExpandsJson(): void
