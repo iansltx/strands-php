@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Harness;
 
+use Generator;
 use ReflectionClass;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentBase;
@@ -41,6 +42,7 @@ use Strands\Storage\LocalFileStorage;
 use Strands\Storage\Storage;
 use Strands\Telemetry\TelemetryPlugin;
 use Strands\Tools\Tool;
+use Strands\Tools\ToolProvider;
 use Strands\VendedInterventions\Cedar\CedarAuthorization;
 use Strands\VendedMemoryStores\FileMemoryStore;
 use Strands\VendedPlugins\AgentSkills;
@@ -56,7 +58,7 @@ use Strands\VendedTools\Write;
 final class Harness
 {
     /**
-     * @param list<Tool|callable|AgentBase|McpClient> $tools
+     * @param list<Tool|callable|AgentBase|McpClient|iterable<mixed>> $tools
      * @param list<Plugin> $plugins
      * @param null|'stdio'|callable(string): mixed $interventionAsk
      */
@@ -123,7 +125,7 @@ final class Harness
 
     /**
      * @param array<string, bool|\stdClass|'exa'> $selection
-     * @param list<Tool|callable|AgentBase|McpClient> $tools
+     * @param list<Tool|callable|AgentBase|McpClient|iterable<mixed>> $tools
      * @param list<Plugin> $consumerPlugins
      * @param AgentSpec<mixed, mixed, mixed>|null $child
      * @param 'native'|'agentcore'|'exa'|null $webSearch
@@ -189,18 +191,21 @@ final class Harness
                 description: Subagent::DESCRIPTION . ' Do not poll for progress or redo its work.',
             );
         }
-        foreach ($tools as $tool) {
-            if ($tool instanceof Tool && isset($builtins[$tool->name()])) {
-                throw new \InvalidArgumentException('A custom tool conflicts with an enabled built-in: ' . $tool->name());
-            }
-        }
+        $memory = self::memory($options->memory(), $values['memoryStores'] ?? [], $analyst, $child !== null);
+        self::checkToolNames(
+            ['a built-in tool', true, $builtins],
+            ['tools', false, $tools],
+            ['a built-in plugin', true, self::pluginTools(array_slice($plugins, count($consumerPlugins)))],
+            ['plugins', false, self::pluginTools($consumerPlugins)],
+            ['memory', false, $memory?->tools() ?? []],
+        );
         [$session, $sessionStorage] = self::session($child === null ? $options->session() : false, $storage);
         $description = $values['description'] ?? null;
         $id = $values['id'] ?? 'agent';
         $maxIterations = $values['maxIterations'] ?? 20;
         $configuration = [
             'model' => $model,
-            'tools' => [...$tools, ...array_values($builtins)],
+            'tools' => [...array_values($builtins), ...$tools],
             'systemPrompt' => $child === null ? self::systemPrompt($options) : Prompt::buildSystemPrompt(
                 is_string($child->instructions) ? $child->instructions : null,
             ),
@@ -217,7 +222,7 @@ final class Harness
             'autoLoadSession' => ($values['autoLoadSession'] ?? true) === true,
             'autoSaveSession' => ($values['autoSaveSession'] ?? true) === true,
             'storage' => $storage ?? $sessionStorage,
-            'memoryManager' => self::memory($options->memory(), $values['memoryStores'] ?? [], $analyst, $child !== null),
+            'memoryManager' => $memory,
             'checkpointing' => $child === null && ($values['checkpointing'] ?? false) === true,
             'sandbox' => $sandbox,
             'backgroundTasks' => self::backgroundTasks($values['backgroundTasks'] ?? true, $builtins['subagent'] ?? null),
@@ -231,6 +236,47 @@ final class Harness
         }
 
         return $agent;
+    }
+
+    /** @param array{string, bool, iterable<mixed>} ...$sources */
+    private static function checkToolNames(array ...$sources): void
+    {
+        $seen = [];
+        foreach ($sources as [$source, $builtin, $tools]) {
+            foreach ($tools as $tool) {
+                if (!$tool instanceof Tool) {
+                    continue;
+                }
+                $key = strtolower(str_replace('-', '_', $tool->name()));
+                if (isset($seen[$key])) {
+                    [$previous, $previousBuiltin] = $seen[$key];
+                    $from = $previous === $source ? $source : $previous . ' and ' . $source;
+                    $remedy = $builtin || $previousBuiltin
+                        ? 'Rename the tool or disable the built-in through builtinTools or builtinPlugins.'
+                        : 'Rename one so each tool has a unique name.';
+                    throw new \InvalidArgumentException(sprintf(
+                        "Tool name '%s' is registered more than once (from %s). %s",
+                        $tool->name(),
+                        $from,
+                        $remedy,
+                    ));
+                }
+                $seen[$key] = [$source, $builtin];
+            }
+        }
+    }
+
+    /**
+     * @param list<Plugin> $plugins
+     * @return Generator<mixed>
+     */
+    private static function pluginTools(array $plugins): Generator
+    {
+        foreach ($plugins as $plugin) {
+            if ($plugin instanceof ToolProvider) {
+                yield from $plugin->tools();
+            }
+        }
     }
 
     /**
@@ -459,7 +505,10 @@ final class Harness
                 'environment' => new EnvironmentContext(),
                 default => null,
             };
-            if ($plugin !== null && !in_array($plugin->name(), $names, true)) {
+            if (
+                $plugin !== null && !array_any($plugins, static fn (Plugin $existing): bool =>
+                    $existing instanceof $plugin || $existing->name() === $plugin->name())
+            ) {
                 $plugins[] = $plugin;
             }
         }

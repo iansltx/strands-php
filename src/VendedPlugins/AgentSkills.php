@@ -14,8 +14,9 @@ use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\ToolContext;
+use Strands\Tools\ToolProvider;
 
-final class AgentSkills implements Plugin, RuntimePlugin
+final class AgentSkills implements Plugin, RuntimePlugin, ToolProvider
 {
     private const DEFAULT_STATE_KEY = "agent_skills";
     private const DEFAULT_MAX_RESOURCE_FILES = 20;
@@ -51,7 +52,23 @@ final class AgentSkills implements Plugin, RuntimePlugin
 
     public function initialize(Agent $agent): void
     {
-        $agent->toolRegistry()->add(
+        foreach ($this->tools() as $tool) {
+            $agent->toolRegistry()->add($tool);
+        }
+
+        $agent->addHook(BeforeInvocationEvent::class, function (
+            object $event,
+        ): void {
+            if ($event instanceof BeforeInvocationEvent) {
+                $this->injectAvailableSkillsPrompt($event->agent);
+            }
+        });
+    }
+
+    /** @return list<FunctionTool> */
+    public function tools(): array
+    {
+        return [
             new FunctionTool(
                 name: "skills",
                 description: "Activate an available skill and return its full instructions.",
@@ -87,15 +104,7 @@ final class AgentSkills implements Plugin, RuntimePlugin
                     return $this->formatSkillResponse($skill);
                 },
             ),
-        );
-
-        $agent->addHook(BeforeInvocationEvent::class, function (
-            object $event,
-        ): void {
-            if ($event instanceof BeforeInvocationEvent) {
-                $this->injectAvailableSkillsPrompt($event->agent);
-            }
-        });
+        ];
     }
 
     /** @param Skill|string|array<mixed> $source */

@@ -90,13 +90,6 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
             if ($store instanceof MemoryStoreLifecycle) {
                 $store->initialize();
             }
-            if ($store instanceof ToolProvider) {
-                foreach ($store->tools() as $tool) {
-                    if ($tool instanceof Tool) {
-                        $agent->toolRegistry()->add($tool);
-                    }
-                }
-            }
         }
         foreach ($this->tools() as $tool) {
             $agent->toolRegistry()->add($tool);
@@ -246,6 +239,15 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
                     return ['stored' => count($entries)];
                 }
             );
+        }
+        foreach ($this->stores as $store) {
+            if ($store instanceof ToolProvider) {
+                foreach ($store->tools() as $tool) {
+                    if ($tool instanceof Tool) {
+                        $tools[] = $tool;
+                    }
+                }
+            }
         }
 
         return $tools;

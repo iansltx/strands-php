@@ -125,7 +125,7 @@ final class CurrentSubagentTest extends TestCase
         self::assertSame('root', $harness->sessionId());
         self::assertNull($harness->backgroundTaskManager());
         self::assertContains('read', array_column($model->options[0]->toolSpecs ?? [], 'name'));
-        self::assertSame(['verify', 'subagent'], array_column($model->options[1]->toolSpecs ?? [], 'name'));
+        self::assertSame(['subagent', 'verify'], array_column($model->options[1]->toolSpecs ?? [], 'name'));
         self::assertStringContainsString('Delegation depth limit reached', Json::encode($model->inputs[2]));
         self::assertSame(1, $calls);
     }

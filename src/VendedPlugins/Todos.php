@@ -14,11 +14,12 @@ use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\ToolContext;
+use Strands\Tools\ToolProvider;
 
 /**
  * @phpstan-type TodoItem array{content: string, activeForm: string, status: 'pending'|'in_progress'|'completed'}
  */
-final readonly class Todos implements Plugin, RuntimePlugin
+final readonly class Todos implements Plugin, RuntimePlugin, ToolProvider
 {
     private const string TOOL = 'todo_write';
 
@@ -47,7 +48,16 @@ final readonly class Todos implements Plugin, RuntimePlugin
         if ($agent->toolRegistry()->get(self::TOOL) !== null) {
             throw new \InvalidArgumentException('Tool todo_write is already registered.');
         }
-        $agent->toolRegistry()->registerTool(new FunctionTool(
+        foreach ($this->tools() as $tool) {
+            $agent->toolRegistry()->registerTool($tool);
+        }
+        (new ContextInjector($this->reminder(...), $this->injectorName(), $this->isDue(...)))->initialize($agent);
+    }
+
+    /** @return list<FunctionTool> */
+    public function tools(): array
+    {
+        return [new FunctionTool(
             self::TOOL,
             'Maintain a structured task list for multi-step work. Keep at most one item in progress. Use an empty list to clear it.',
             [
@@ -67,8 +77,7 @@ final readonly class Todos implements Plugin, RuntimePlugin
                 ]],
             ],
             $this->write(...),
-        ));
-        (new ContextInjector($this->reminder(...), $this->injectorName(), $this->isDue(...)))->initialize($agent);
+        )];
     }
 
     /** @param array<string, mixed> $input */

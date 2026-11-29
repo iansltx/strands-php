@@ -11,6 +11,10 @@ use Strands\Harness\Config;
 use Strands\Harness\Harness;
 use Strands\Harness\ModelResolver;
 use Strands\Hooks\BeforeInvocationEvent;
+use Strands\Memory\MemoryManager;
+use Strands\Memory\MemoryStore;
+use Strands\Memory\MemoryStoreConfig;
+use Strands\Memory\SearchOptions;
 use Strands\Messages\StopReason;
 use Strands\Models\AnthropicModel;
 use Strands\Models\CacheConfig;
@@ -24,6 +28,8 @@ use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
+use Strands\Tools\ToolProvider;
+use Strands\VendedPlugins\Todos;
 
 final class CurrentHarnessAssemblyTest extends TestCase
 {
@@ -227,6 +233,69 @@ final class CurrentHarnessAssemblyTest extends TestCase
 
         self::assertSame('custom', $agent->contextManager()?->preset());
         self::assertSame('done', $agent->invoke('go')->text());
+    }
+
+    public function testHarnessReportsToolAndPluginCollisionsBeforeRegisteringEitherTool(): void
+    {
+        $config = Config::define([
+            'builtinTools' => ['web_fetch'], 'builtinPlugins' => ['todos'],
+            'skills' => false, 'session' => false, 'memory' => false, 'contextManager' => false,
+        ]);
+        $model = new ScriptedModel([]);
+        $fetch = new FunctionTool('web-fetch', 'Fetch.', [], static fn (): string => '');
+        $todo = new FunctionTool('todo-write', 'Record work.', [], static fn (): string => '');
+        $consumer = new FunctionTool('custom', 'Run custom work.', [], static fn (): string => '');
+        $cases = [
+            [[$fetch], '(from a built-in tool and tools)', 'builtinTools'],
+            [[$todo], '(from tools and a built-in plugin)', 'builtinPlugins'],
+            [[$consumer, $consumer], '(from tools)', 'unique name'],
+        ];
+        foreach ($cases as [$tools, $sources, $remedy]) {
+            try {
+                Harness::create($config, $model, tools: $tools);
+                self::fail('The colliding tool was accepted.');
+            } catch (\InvalidArgumentException $error) {
+                self::assertStringContainsString($sources, $error->getMessage());
+                self::assertStringContainsString($remedy, $error->getMessage());
+            }
+        }
+
+        $agent = Harness::create($config, $model, tools: [[$consumer]], plugins: [new Todos(pluginName: 'customTodos')]);
+        self::assertSame(['web_fetch', 'custom', 'todo_write', 'manage_background_task'], $agent->toolNames());
+        self::assertSame('', $agent->callTool('custom', []));
+    }
+
+    public function testHarnessPreflightIncludesMemoryStoreTools(): void
+    {
+        $store = new class implements MemoryStore, ToolProvider {
+            public function config(): MemoryStoreConfig
+            {
+                return new MemoryStoreConfig('knowledge');
+            }
+
+            public function search(string $query, ?SearchOptions $options = null): array
+            {
+                return [];
+            }
+
+            /** @return list<FunctionTool> */
+            public function tools(): array
+            {
+                return [new FunctionTool('knowledge_query', 'Search the knowledge base.', [], static fn (): string => 'found')];
+            }
+        };
+        $memory = new MemoryManager([$store]);
+        $options = Config::define([
+            'builtinTools' => [], 'builtinPlugins' => [],
+            'skills' => false, 'session' => false, 'contextManager' => false,
+        ])->toOptions()->withOverrides(memoryManager: $memory);
+        self::assertSame(['search_memory', 'knowledge_query'], array_map(static fn (Tool $tool): string => $tool->name(), $memory->tools()));
+        $agent = Harness::create($options, new ScriptedModel([]));
+        self::assertSame('found', $agent->callTool('knowledge_query', []));
+
+        $collision = new FunctionTool('knowledge-query', 'Search.', [], static fn (): string => 'conflict');
+        $this->expectExceptionMessage("Tool name 'knowledge_query' is registered more than once (from tools and memory).");
+        Harness::create($options, new ScriptedModel([]), tools: [$collision]);
     }
 
     public function testModelResolutionUsesSharedDefaultsAndMantleSearch(): void
