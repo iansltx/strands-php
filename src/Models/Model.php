@@ -214,6 +214,12 @@ abstract class Model
         };
     }
 
+    /** Whether requests go through an Amazon Bedrock API. */
+    public function usesBedrock(): bool
+    {
+        return $this instanceof BedrockModel;
+    }
+
     public function contextWindowLimit(): ?int
     {
         return $this->modelInfo()->limits->contextWindow;

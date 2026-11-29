@@ -79,6 +79,11 @@ final class OpenAIResponsesModel extends Model
             $client ?? $this->createHttpClient("https://api.openai.com");
     }
 
+    public function usesBedrock(): bool
+    {
+        return $this->bedrockMantle !== null;
+    }
+
     private function bearerToken(): string
     {
         if ($this->bedrockMantle instanceof BedrockMantleConfig) {

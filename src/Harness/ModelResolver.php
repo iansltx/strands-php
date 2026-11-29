@@ -93,6 +93,26 @@ final class ModelResolver
             || ($provider === 'bedrock-mantle' && preg_match('/^(?:openai\.)?gpt-(?:5[.\-]|6[.\-]|daybreak-)/', $id) === 1);
     }
 
+    public static function supportsWebSearch(string|Model|null $model = null): bool
+    {
+        return self::webSearchKind($model) !== null;
+    }
+
+    /** @return 'native'|'agentcore'|null */
+    public static function webSearchKind(string|Model|null $model = null): ?string
+    {
+        if ($model instanceof Model) {
+            return $model->usesBedrock() ? 'agentcore' : null;
+        }
+        $model ??= Defaults::DEFAULT_MODEL;
+        if (self::supportsNativeSearch($model)) {
+            return 'native';
+        }
+        [$provider] = self::split($model);
+
+        return in_array($provider, ['bedrock', 'bedrock-mantle'], true) ? 'agentcore' : null;
+    }
+
     public static function resolveWebFetch(string|Model $main, string|Model|null $configured = null, bool $cooperativeHttp = false): Model
     {
         $selected = $configured ?? $main;

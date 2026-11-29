@@ -117,6 +117,11 @@ final class AnthropicModel extends Model
             $client ?? $this->createHttpClient("https://api.anthropic.com");
     }
 
+    public function usesBedrock(): bool
+    {
+        return $this->bedrockClient !== null;
+    }
+
     protected function providerCapabilities(ModelInfo $known): ModelCapabilities
     {
         return new ModelCapabilities(

@@ -64,6 +64,11 @@ final class OpenAIModel extends OpenAICompatibleModel
         );
     }
 
+    public function usesBedrock(): bool
+    {
+        return $this->bedrockMantle !== null;
+    }
+
     protected function path(): string
     {
         if ($this->mantleBasePath !== null) {

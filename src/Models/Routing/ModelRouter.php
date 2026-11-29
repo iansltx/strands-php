@@ -195,6 +195,11 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
         return $this->activeModel()->modelId();
     }
 
+    public function usesBedrock(): bool
+    {
+        return array_all($this->candidates, static fn (RoutingCandidate $candidate): bool => $candidate->model->usesBedrock());
+    }
+
     public function providerName(): ?string
     {
         return $this->activeModel()->providerName();

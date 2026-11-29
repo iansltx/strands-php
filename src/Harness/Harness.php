@@ -15,6 +15,7 @@ use Strands\Harness\Tools\MontyRuntime;
 use Strands\Harness\Tools\ProgrammaticRuntime;
 use Strands\Harness\Tools\ProgrammaticToolCaller;
 use Strands\Harness\Tools\WebFetch;
+use Strands\Harness\Tools\WebSearch;
 use Strands\Harness\Internal\Paths;
 use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
@@ -65,14 +66,16 @@ final class Harness
     ): Agent {
         $options = $config instanceof Options ? $config : ($config ?? Config::define())->toOptions($baseDir);
         $values = $options->toArray();
-        $selection = self::toolSelection($values['builtinTools'] ?? null);
+        $requestedTools = $values['builtinTools'] ?? null;
+        $selection = self::toolSelection($requestedTools);
         $modelSpec = (string) $values['model'];
         $main = $model ?? $modelSpec;
+        $webSearch = self::webSearchMode($selection['web_search'], $requestedTools, $main);
         $cooperativeHttp = ($values['backgroundTasks'] ?? true) !== false;
         $model ??= ModelResolver::resolve(
             $modelSpec,
             effort: (string) $values['effort'],
-            webSearch: $selection['web_search'] !== false,
+            webSearch: $webSearch === 'native',
             caching: ($values['caching'] ?? true) !== false,
             cooperativeHttp: $cooperativeHttp,
         );
@@ -94,6 +97,7 @@ final class Harness
             $plugins,
             $sandbox ?? new NotASandboxLocalEnvironment(),
             $storage,
+            webSearch: $webSearch,
             webFetchModel: $webFetchModel,
             programmaticRuntime: $programmaticRuntime,
             interventionAsk: $interventionAsk,
@@ -101,10 +105,11 @@ final class Harness
     }
 
     /**
-     * @param array<string, bool|\stdClass> $selection
+     * @param array<string, bool|\stdClass|'exa'> $selection
      * @param list<Tool|callable|AgentBase|McpClient> $tools
      * @param list<Plugin> $consumerPlugins
      * @param AgentSpec<mixed, mixed, mixed>|null $child
+     * @param 'native'|'agentcore'|'exa'|null $webSearch
      * @param null|'stdio'|callable(string): mixed $interventionAsk
      */
     private static function assemble(
@@ -116,13 +121,14 @@ final class Harness
         Sandbox $sandbox,
         ?Storage $storage = null,
         ?AgentSpec $child = null,
+        ?string $webSearch = null,
         ?Model $webFetchModel = null,
         ?ProgrammaticRuntime $programmaticRuntime = null,
         string|callable|null $interventionAsk = null,
     ): Agent {
         $values = $options->toArray();
         $plugins = self::plugins($values, $options, $consumerPlugins, $interventionAsk);
-        $builtins = self::builtinTools($selection, $webFetchModel ?? $model, $programmaticRuntime ?? new MontyRuntime());
+        $builtins = self::builtinTools($selection, $webFetchModel ?? $model, $programmaticRuntime ?? new MontyRuntime(), $webSearch);
         $subagent = $selection['subagent'];
         if ($subagent !== false) {
             $depth = $subagent instanceof \stdClass ? ($subagent->maxDepth ?? null) : null;
@@ -133,12 +139,12 @@ final class Harness
             ));
             $choices = array_values(array_unique([...$builtinNames, ...$namedConsumerTools]));
             $builtins['subagent'] = Subagent::create(
-                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webFetchModel, $programmaticRuntime, $interventionAsk): Agent {
+                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webSearch, $webFetchModel, $programmaticRuntime, $interventionAsk): Agent {
                     $childTools = $tools;
                     $childSelection = $selection;
                     if ($spec->tools !== null) {
                         foreach ($childSelection as $name => $enabled) {
-                            if ($name !== 'web_search' && !in_array($name, $spec->tools, true)) {
+                            if (!in_array($name, $spec->tools, true)) {
                                 $childSelection[$name] = false;
                             }
                         }
@@ -154,6 +160,7 @@ final class Harness
                         $consumerPlugins,
                         $sandbox,
                         child: $spec,
+                        webSearch: $webSearch,
                         webFetchModel: $webFetchModel,
                         programmaticRuntime: $programmaticRuntime,
                         interventionAsk: $interventionAsk,
@@ -253,7 +260,7 @@ final class Harness
         );
     }
 
-    /** @return array<string, bool|\stdClass> */
+    /** @return array<string, bool|\stdClass|'exa'> */
     private static function toolSelection(mixed $requested): array
     {
         $selected = [];
@@ -263,17 +270,40 @@ final class Harness
                 $requested instanceof \stdClass => $requested->{$name} ?? $requested->{'*'} ?? true,
                 default => true,
             };
-            $selected[$name] = $choice instanceof \stdClass ? $choice : $choice === true;
+            $selected[$name] = $choice instanceof \stdClass || ($name === 'web_search' && $choice === 'exa')
+                ? $choice : $choice === true;
         }
 
         return $selected;
     }
 
+    /** @return 'native'|'agentcore'|'exa'|null */
+    private static function webSearchMode(bool|\stdClass|string $setting, mixed $requested, Model|string $model): ?string
+    {
+        if ($setting === false) {
+            return null;
+        }
+        if ($setting === 'exa') {
+            error_log('Every web_search query will be sent to Exa and is subject to its privacy policy at https://exa.ai/privacy-policy.');
+            return 'exa';
+        }
+        $kind = ModelResolver::webSearchKind($model);
+        $explicit = is_array($requested) ? in_array('web_search', $requested, true)
+            : ($requested instanceof \stdClass && property_exists($requested, 'web_search'));
+        if ($kind === null && $explicit) {
+            $target = is_string($model) ? 'Model ' . $model : 'The supplied model';
+            throw new \InvalidArgumentException($target . " has no built-in web search. Set builtinTools.web_search to 'exa' to use Exa, or omit web_search.");
+        }
+
+        return $kind;
+    }
+
     /**
-     * @param array<string, bool|\stdClass> $selection
+     * @param array<string, bool|\stdClass|'exa'> $selection
+     * @param 'native'|'agentcore'|'exa'|null $webSearch
      * @return array<string, Tool>
      */
-    private static function builtinTools(array $selection, Model $webFetchModel, ProgrammaticRuntime $runtime): array
+    private static function builtinTools(array $selection, Model $webFetchModel, ProgrammaticRuntime $runtime, ?string $webSearch): array
     {
         $tools = [];
         foreach ($selection as $name => $option) {
@@ -289,6 +319,11 @@ final class Harness
                 'write' => Write::create(),
                 'edit' => Edit::create(),
                 'web_fetch' => WebFetch::make($webFetchModel, is_string($transport) ? $transport : 'curl'),
+                'web_search' => match ($webSearch) {
+                    'agentcore' => WebSearch::makeAgentCore(),
+                    'exa' => WebSearch::makeExa(),
+                    default => null,
+                },
                 'programmatic_tool_caller' => self::programmatic($settings, $runtime),
                 default => null,
             };
