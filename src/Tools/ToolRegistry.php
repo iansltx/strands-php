@@ -49,7 +49,7 @@ final class ToolRegistry
     private string $registryId;
 
     /** @param iterable<mixed> $tools */
-    public function __construct(iterable $tools = [])
+    public function __construct(iterable $tools = [], private readonly bool $sortToolSpecs = false)
     {
         $this->registryId = str_replace(
             ".",
@@ -262,10 +262,15 @@ final class ToolRegistry
     /** @return list<ToolSpec> */
     public function specs(): array
     {
-        return array_map(
+        $specs = array_map(
             static fn(Tool $tool): ToolSpec => $tool->spec(),
             $this->all(),
         );
+        if ($this->sortToolSpecs) {
+            usort($specs, static fn (ToolSpec $left, ToolSpec $right): int => strcmp($left->name, $right->name));
+        }
+
+        return $specs;
     }
 
     /** @return list<ToolSpec> */

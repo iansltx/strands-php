@@ -76,6 +76,7 @@ final readonly class AgentConfig
         public ?Sandbox $sandbox = null,
         public bool|BackgroundTasksConfig $backgroundTasks = false,
         public array $interventions = [],
+        public bool $sortTools = false,
     ) {
     }
 }

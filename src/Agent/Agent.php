@@ -221,7 +221,7 @@ final class Agent implements AgentBase, LocalAgent
             $storage = $storage->forSandbox($this->sandbox);
         }
         $this->storage = $storage;
-        $this->toolRegistry = new ToolRegistry($config->tools);
+        $this->toolRegistry = new ToolRegistry($config->tools, sortToolSpecs: $config->sortTools);
         foreach ($this->sandbox->getTools() as $sandboxTool) {
             if ($this->toolRegistry->get($sandboxTool->name()) === null) {
                 $this->toolRegistry->add($sandboxTool);
@@ -1677,10 +1677,8 @@ final class Agent implements AgentBase, LocalAgent
         );
         $negotiateStructuredOutput = $useNativeStructuredOutput && $this->model->negotiatesStructuredOutput();
         $this->structuredOutputActive = $structuredOutputRequest !== null && (!$useNativeStructuredOutput || $negotiateStructuredOutput);
-        $registry = $this->buildInvocationToolRegistry(
-            $options,
-            $this->structuredOutputActive ? $structuredOutputRequest : null,
-        );
+        $outputTool = $this->structuredOutputActive ? $structuredOutputRequest : null;
+        $fixedRegistry = $options?->tools === null ? null : $this->buildInvocationToolRegistry($options, $outputTool);
         $stopReason = StopReason::EndTurn;
         $this->applyCheckpointResume();
 
@@ -1699,6 +1697,7 @@ final class Agent implements AgentBase, LocalAgent
                 break;
             }
 
+            $registry = $fixedRegistry ?? $this->buildInvocationToolRegistry($options, $outputTool);
             $cycleAttributes = [
                 'event_loop_cycle_id' => sprintf(
                     'cycle-%d',
@@ -3068,7 +3067,7 @@ final class Agent implements AgentBase, LocalAgent
         $tools = $options === null || $options->tools === null
             ? $this->toolRegistry->all()
             : $options->tools;
-        $registry = new ToolRegistry($tools);
+        $registry = new ToolRegistry($tools, sortToolSpecs: $this->config->sortTools);
         if ($structuredOutputRequest !== null) {
             $registry->add(new StructuredOutputTool($structuredOutputRequest->schema));
         }
