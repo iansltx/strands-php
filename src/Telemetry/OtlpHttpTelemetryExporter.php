@@ -6,11 +6,15 @@ namespace Strands\Telemetry;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Psr7\Request;
+use Opentelemetry\Proto\Collector\Metrics\V1\ExportMetricsServiceRequest;
+use Opentelemetry\Proto\Collector\Trace\V1\ExportTraceServiceRequest;
 use Psr\Http\Client\ClientInterface;
 
 final class OtlpHttpTelemetryExporter implements TelemetryExporter
 {
     public const DEFAULT_ENDPOINT = "http://localhost:4318";
+    private const string HTTP_JSON = 'http/json';
+    private const string HTTP_PROTOBUF = 'http/protobuf';
 
     private ClientInterface $client;
 
@@ -22,6 +26,12 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
     /** @var array<string, string> */
     private array $signalEndpoints = [];
 
+    /** @var array<string, bool> */
+    private array $protobuf = [];
+
+    /** @var array<string, bool> */
+    private array $gzip = [];
+
     /**
      * @param array<string, string> $headers
      */
@@ -30,7 +40,11 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
         ?string $endpoint = null,
         array $headers = [],
         private readonly bool $throwOnFailure = false,
+        ?string $protocol = null,
     ) {
+        if ($protocol !== null && !in_array($protocol, [self::HTTP_JSON, self::HTTP_PROTOBUF], true)) {
+            throw new \InvalidArgumentException('OTLP HTTP protocol must be http/json or http/protobuf.');
+        }
         $this->client = $client ?? new Client();
 
         $environmentEndpoint = getenv("OTEL_EXPORTER_OTLP_ENDPOINT");
@@ -52,6 +66,10 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
             }
             $signalHeaders = self::headersFromEnvironment(getenv($prefix . '_HEADERS') ?: '');
             $this->headers[$signal] = array_replace($generalHeaders, array_change_key_case($signalHeaders), array_change_key_case($headers));
+            $configuredProtocol = getenv($prefix . '_PROTOCOL') ?: getenv('OTEL_EXPORTER_OTLP_PROTOCOL');
+            $this->protobuf[$signal] = ($protocol ?? $configuredProtocol) === self::HTTP_PROTOBUF;
+            $compression = getenv($prefix . '_COMPRESSION') ?: getenv('OTEL_EXPORTER_OTLP_COMPRESSION');
+            $this->gzip[$signal] = $compression === 'gzip';
         }
     }
 
@@ -59,7 +77,7 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
         SpanRecord $span,
         TelemetryResource $resource,
     ): void {
-        $this->sendJson("traces", [
+        $this->send("traces", [
             "resourceSpans" => [
                 [
                     "resource" => [
@@ -82,7 +100,7 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
         MetricRecord $metric,
         TelemetryResource $resource,
     ): void {
-        $this->sendJson("metrics", [
+        $this->send("metrics", [
             "resourceMetrics" => [
                 [
                     "resource" => [
@@ -127,21 +145,26 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
     }
 
     /** @param array<string, mixed> $payload */
-    private function sendJson(string $signal, array $payload): void
+    private function send(string $signal, array $payload): void
     {
-        $body = json_encode(
-            $payload,
-            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES,
-        );
-
-        $request = new Request(
-            "POST",
-            $this->urlFor($signal),
-            array_replace(["content-type" => "application/json"], $this->headers[$signal] ?? []),
-            $body,
-        );
-
         try {
+            $body = json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
+            $headers = $this->headers[$signal];
+            $headers['content-type'] = 'application/json';
+            if ($this->protobuf[$signal]) {
+                $message = $signal === 'traces' ? new ExportTraceServiceRequest() : new ExportMetricsServiceRequest();
+                $message->mergeFromJsonString($body);
+                $body = $message->serializeToString();
+                $headers['content-type'] = 'application/x-protobuf';
+            }
+            if ($this->gzip[$signal]) {
+                $body = gzencode($body);
+                if ($body === false) {
+                    throw new \RuntimeException('Unable to gzip the OTLP request.');
+                }
+                $headers['content-encoding'] = 'gzip';
+            }
+            $request = new Request('POST', $this->urlFor($signal), $headers, $body);
             $response = $this->client->sendRequest($request);
         } catch (\Throwable $exception) {
             if ($this->throwOnFailure) {
@@ -225,8 +248,8 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
         $context = $span->context ?? TelemetryContext::create();
         $payload = [
             "name" => $span->name,
-            "traceId" => $context->traceId,
-            "spanId" => $context->spanId,
+            "traceId" => $this->encodeTraceIdentifier($context->traceId),
+            "spanId" => $this->encodeTraceIdentifier($context->spanId),
             "flags" => hexdec($context->traceFlags),
             "startTimeUnixNano" => (string) $span->startedAt,
             "endTimeUnixNano" => (string) ($span->endedAt ?? $span->startedAt),
@@ -249,10 +272,16 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
             ],
         ];
         if ($context->parentSpanId !== null) {
-            $payload['parentSpanId'] = $context->parentSpanId;
+            $payload['parentSpanId'] = $this->encodeTraceIdentifier($context->parentSpanId);
         }
 
         return $payload;
+    }
+
+    private function encodeTraceIdentifier(string $hex): string
+    {
+        // OTLP/JSON uses hex for identifiers; the Protobuf JSON parser expects base64 for bytes fields.
+        return $this->protobuf['traces'] ? base64_encode(pack('H*', $hex)) : $hex;
     }
 
     /** @return array<string, mixed> */
@@ -260,7 +289,7 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
     {
         $point = [
             "attributes" => $this->attributesToOtlp($metric->attributes),
-            "timeUnixNano" => (string) hrtime(true),
+            "timeUnixNano" => (string) (int) (microtime(true) * 1e9),
             "asDouble" => (float) $metric->value,
         ];
 

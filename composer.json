@@ -13,6 +13,7 @@
     "amphp/process": "^2.1",
     "amphp/websocket-client": "^2.0",
     "guzzlehttp/guzzle": "^7.9",
+    "open-telemetry/gen-otlp-protobuf": "^1.8",
     "psr/http-client": "^1.0",
     "psr/http-message": "^2.0",
     "revolt/event-loop": "^1.0"

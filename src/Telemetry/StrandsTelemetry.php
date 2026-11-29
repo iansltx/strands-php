@@ -167,29 +167,39 @@ final class StrandsTelemetry
     /** @param mixed ...$options */
     public function setupOtlpExporter(mixed ...$options): self
     {
-        $parsed = $this->parseOptions($options);
-        $client = $parsed["client"] ?? null;
+        $this->exporters[] = $this->otlpExporter($this->parseOptions($options));
+
+        return $this->applyExporters();
+    }
+
+    /** @param array<string, mixed> $options */
+    private function otlpExporter(array $options): OtlpHttpTelemetryExporter
+    {
+        $client = $options["client"] ?? null;
         if ($client !== null && !$client instanceof ClientInterface) {
             throw new \InvalidArgumentException(
                 "OTLP client must implement PSR ClientInterface.",
             );
         }
 
-        $endpoint = $parsed["endpoint"] ?? null;
+        $endpoint = $options["endpoint"] ?? null;
         if ($endpoint !== null && !is_string($endpoint)) {
             throw new \InvalidArgumentException(
                 "OTLP endpoint must be a string.",
             );
         }
+        $protocol = $options['protocol'] ?? null;
+        if ($protocol !== null && !is_string($protocol)) {
+            throw new \InvalidArgumentException('OTLP HTTP protocol must be a string.');
+        }
 
-        $this->exporters[] = new OtlpHttpTelemetryExporter(
-            client: $client instanceof ClientInterface ? $client : null,
-            endpoint: is_string($endpoint) ? $endpoint : null,
-            headers: $this->stringMap($parsed["headers"] ?? []),
-            throwOnFailure: $this->boolOption($parsed, "throwOnFailure"),
+        return new OtlpHttpTelemetryExporter(
+            client: $client,
+            endpoint: $endpoint,
+            headers: $this->stringMap($options["headers"] ?? []),
+            throwOnFailure: $this->boolOption($options, "throwOnFailure"),
+            protocol: $protocol,
         );
-
-        return $this->applyExporters();
     }
 
     /** @param mixed ...$options */
@@ -213,25 +223,7 @@ final class StrandsTelemetry
         }
 
         if ($enableOtlpExporter) {
-            $client = $parsed["client"] ?? null;
-            if ($client !== null && !$client instanceof ClientInterface) {
-                throw new \InvalidArgumentException(
-                    "OTLP client must implement PSR ClientInterface.",
-                );
-            }
-            $endpoint = $parsed["endpoint"] ?? null;
-            if ($endpoint !== null && !is_string($endpoint)) {
-                throw new \InvalidArgumentException(
-                    "OTLP endpoint must be a string.",
-                );
-            }
-
-            $this->exporters[] = new OtlpHttpTelemetryExporter(
-                client: $client instanceof ClientInterface ? $client : null,
-                endpoint: is_string($endpoint) ? $endpoint : null,
-                headers: $this->stringMap($parsed["headers"] ?? []),
-                throwOnFailure: $this->boolOption($parsed, "throwOnFailure"),
-            );
+            $this->exporters[] = $this->otlpExporter($parsed);
         }
 
         if (($parsed["exporter"] ?? null) instanceof TelemetryExporter) {
