@@ -94,7 +94,7 @@ final class CooperativeHttpHandler
         }
         try {
             $response = $this->client->request($request, $signal);
-            $body = ($options['stream'] ?? false) === true && $response->getStatus() < 400
+            $body = ($options['stream'] ?? false) === true && ($response->getStatus() < 400 || ($options['http_errors'] ?? true) === false)
                 ? new CooperativeResponseBody($response->getBody(), $cancellation, $signal)
                 : $response->getBody()->buffer($signal);
         } catch (SocketException | TimeoutException $error) {

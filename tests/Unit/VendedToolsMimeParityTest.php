@@ -4,13 +4,20 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use Amp\ByteStream\StreamException;
+use Amp\Http\Client\TimeoutException;
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\Utils;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
+use Strands\Agent\CancellationToken;
 use Strands\Agent\StateStore;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\TextBlock;
@@ -51,6 +58,85 @@ final class VendedToolsMimeParityTest extends TestCase
         self::assertInstanceOf(JsonBlock::class, $block);
         self::assertSame(201, $block->json['status']);
         self::assertSame('created', $block->json['body']);
+    }
+
+    public function testHttpRequestPreservesClientAuthorityAndCapsModelTimeout(): void
+    {
+        $history = [];
+        $stack = HandlerStack::create(new MockHandler([
+            new Response(201, ['X-Foo' => 'yes', 'Set-Cookie' => ['a=1', 'b=2'], 'Content-Type' => 'text/plain; charset=utf-8'], "✓\xFF"),
+            new Response(410, [], 'secret response data'),
+        ]));
+        $stack->push(Middleware::history($history));
+        $client = new Client(['handler' => $stack, 'timeout' => 1.25, 'read_timeout' => 0.75, 'headers' => ['x-client' => 'configured']]);
+        $tool = new HttpRequestTool($client, name: 'lookup');
+        self::assertSame(['method', 'url'], $tool->spec()->inputSchema['required']);
+        $result = $this->runTool($tool, [
+            'method' => 'POST', 'url' => 'https://example.test', 'timeout' => 8,
+            'headers' => ['content-type' => 'text/plain'], 'body' => 'query',
+        ]);
+        self::assertSame('success', $result->status);
+        $output = $result->content[0];
+        self::assertInstanceOf(JsonBlock::class, $output);
+        self::assertSame('Created', $output->json['statusText']);
+        self::assertSame('yes', $output->json['headers']['x-foo']);
+        self::assertSame("a=1\nb=2", $output->json['headers']['set-cookie']);
+        self::assertSame('✓�', $output->json['body']);
+        $request = $history[0]['request'];
+        self::assertInstanceOf(RequestInterface::class, $request);
+        self::assertSame('configured', $request->getHeaderLine('x-client'));
+        self::assertSame('query', (string) $request->getBody());
+        self::assertSame(1.25, $history[0]['options']['timeout']);
+        self::assertSame(0.75, $history[0]['options']['read_timeout']);
+
+        $err = $this->runTool($tool, ['method' => 'GET', 'url' => 'https://example.test/gone', 'timeout' => 0.5]);
+        self::assertSame('error', $err->status);
+        self::assertInstanceOf(TextBlock::class, $err->content[0]);
+        self::assertSame('HTTP 410 Gone: GET https://example.test/gone', $err->content[0]->text);
+        self::assertSame(0.5, $history[1]['options']['timeout']);
+        self::assertSame('error', $this->runTool($tool, ['url' => 'file:///tmp/not-http', 'method' => 'GET'])->status);
+        self::assertSame('error', $this->runTool($tool, ['url' => 'https://example.test', 'method' => 'GET', 'timeout' => 0])->status);
+        self::assertSame('error', $this->runTool($tool, ['url' => 'https://example.test', 'method' => 'CONNECT'])->status);
+    }
+
+    public function testHttpRequestCancellationClosesTheResponseBody(): void
+    {
+        $signal = new CancellationToken();
+        $source = Utils::streamFor('partial');
+        $closed = false;
+        $body = FnStream::decorate($source, [
+            'read' => static function (int $length) use ($signal, $source): string {
+                $signal->cancel();
+
+                return $source->read($length);
+            },
+            'close' => static function () use (&$closed, $source): void {
+                $closed = true;
+                $source->close();
+            },
+        ]);
+        $client = new Client(['handler' => HandlerStack::create(new MockHandler([new Response(200, [], $body)]))]);
+        $tool = new HttpRequestTool($client);
+        $result = $this->runTool($tool, ['url' => 'https://example.test', 'method' => 'GET'], cancellation: $signal);
+        self::assertSame('error', $result->status);
+        self::assertInstanceOf(TextBlock::class, $result->content[0]);
+        self::assertSame('Request cancelled.', $result->content[0]->text);
+        self::assertTrue($closed);
+    }
+
+    public function testHttpRequestReportsAnIncompleteBodyCausedByATransferTimeout(): void
+    {
+        $body = FnStream::decorate(Utils::streamFor('partial'), [
+            'read' => static function (): never {
+                throw new StreamException('Incomplete response.', 0, new TimeoutException('Transfer timed out.'));
+            },
+        ]);
+        $client = new Client(['handler' => HandlerStack::create(new MockHandler([new Response(200, [], $body)]))]);
+        $result = $this->runTool(new HttpRequestTool($client), ['url' => 'https://example.test', 'method' => 'GET']);
+
+        self::assertSame('error', $result->status);
+        self::assertInstanceOf(TextBlock::class, $result->content[0]);
+        self::assertSame('Request timed out: Incomplete response.', $result->content[0]->text);
     }
 
     public function testNotebookToolUsesAgentState(): void
@@ -138,10 +224,14 @@ final class VendedToolsMimeParityTest extends TestCase
     }
 
     /** @param array<string, mixed> $input */
-    private function runTool(\Strands\Tools\Tool $tool, array $input, ?Agent $agent = null): \Strands\Messages\ToolResultBlock
-    {
+    private function runTool(
+        \Strands\Tools\Tool $tool,
+        array $input,
+        ?Agent $agent = null,
+        ?CancellationToken $cancellation = null,
+    ): \Strands\Messages\ToolResultBlock {
         $agent ??= new Agent(new AgentConfig(new ScriptedModel([Events::text('ok')])));
-        $generator = $tool->stream(new ToolContext(new ToolUseBlock($tool->name(), 'tool-1', $input), $agent, new StateStore()));
+        $generator = $tool->stream(new ToolContext(new ToolUseBlock($tool->name(), 'tool-1', $input), $agent, new StateStore(), $cancellation));
         iterator_to_array($generator, false);
 
         return $generator->getReturn();
