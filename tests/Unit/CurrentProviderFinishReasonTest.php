@@ -70,6 +70,22 @@ final class CurrentProviderFinishReasonTest extends TestCase
         $this->assertStopReason($model, $expected);
     }
 
+    #[DataProvider('openAiFinishReasons')]
+    public function testChatToolCallsPreserveProviderCutoffReasons(string $reason, bool $streaming, StopReason $expected): void
+    {
+        $tool = ['index' => 0, 'id' => 'call-a', 'function' => ['name' => 'lookup', 'arguments' => '{"x":2}']];
+        $payload = ['choices' => [[
+            $streaming ? 'delta' : 'message' => ['tool_calls' => [$tool]],
+            'finish_reason' => $reason,
+        ]]];
+        $model = new OpenAIModel(
+            'test-key',
+            client: $this->mockClient($streaming ? $this->sse([$payload]) : Json::encode($payload)),
+            additionalConfig: ['streaming' => $streaming],
+        );
+        $this->assertStopReason($model, $expected === StopReason::EndTurn ? StopReason::ToolUse : $expected);
+    }
+
     /** @return iterable<string, array{string, bool, StopReason}> */
     public static function geminiFinishReasons(): iterable
     {

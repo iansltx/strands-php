@@ -12,12 +12,14 @@ use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
 
 final class LiteLLMModel extends OpenAICompatibleModel
 {
     private const array CACHE_CONTROL_PROVIDERS = ['anthropic', 'bedrock', 'vertex_ai'];
     private const array GATEWAYS = ['litellm_proxy', 'openrouter'];
     private const int MAX_CACHE_POINTS = 4;
+    private const string THOUGHT_SEPARATOR = '__thought__';
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -153,6 +155,7 @@ final class LiteLLMModel extends OpenAICompatibleModel
      */
     protected function formatMessages(array $messages, ?StreamOptions $options): array
     {
+        $messages = self::withThoughtSignatures($messages);
         $cache = $this->cacheConfig();
         $takesPoints = $this->takesCachePoints($cache);
         $system = self::formatSystemPrompt($options?->systemPrompt, $takesPoints, $cache);
@@ -203,6 +206,47 @@ final class LiteLLMModel extends OpenAICompatibleModel
         }
 
         return [...$system, ...$formatted];
+    }
+
+    /** @param array<array-key, mixed> $providerFields */
+    protected function chatToolReasoningSignature(string $id, array $providerFields): ?string
+    {
+        $signature = $providerFields['thought_signature'] ?? null;
+        if (is_string($signature) && $signature !== '') {
+            return $signature;
+        }
+        $signature = explode(self::THOUGHT_SEPARATOR, $id, 2)[1] ?? '';
+
+        return $signature === '' ? null : $signature;
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    private static function withThoughtSignatures(array $messages): array
+    {
+        $ids = [];
+        foreach ($messages as $messageIndex => $message) {
+            $content = $message->content;
+            foreach ($content as $index => $block) {
+                if (
+                    $block instanceof ToolUseBlock && $block->reasoningSignature !== null && $block->reasoningSignature !== ''
+                    && !str_contains($block->toolUseId, self::THOUGHT_SEPARATOR)
+                ) {
+                    $id = $block->toolUseId . self::THOUGHT_SEPARATOR . $block->reasoningSignature;
+                    $ids[$block->toolUseId] = $id;
+                    $content[$index] = new ToolUseBlock($block->name, $id, $block->input, $block->reasoningSignature);
+                } elseif ($block instanceof ToolResultBlock && isset($ids[$block->toolUseId])) {
+                    $content[$index] = new ToolResultBlock($ids[$block->toolUseId], $block->status, $block->content, $block->error);
+                }
+            }
+            if ($message->content !== $content) {
+                $messages[$messageIndex] = new Message($message->role, $content, $message->metadata, $message->trackingId);
+            }
+        }
+
+        return $messages;
     }
 
     private static function blocksCachePoint(ContentBlock $block): bool

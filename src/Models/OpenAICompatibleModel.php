@@ -716,30 +716,14 @@ class OpenAICompatibleModel extends Model
             ? $message["tool_calls"]
             : [];
         foreach ($toolCalls as $toolCall) {
-            if (!is_array($toolCall)) {
-                continue;
+            if (is_array($toolCall)) {
+                yield from $this->emitChatToolCall([$toolCall]);
             }
-            $function = is_array($toolCall["function"] ?? null)
-                ? $toolCall["function"]
-                : [];
-            yield new ModelContentBlockStartEvent([
-                "type" => "toolUseStart",
-                "name" => (string) ($function["name"] ?? ""),
-                "toolUseId" =>
-                    (string) ($toolCall["id"] ?? uniqid("tool_", true)),
-            ]);
-            yield new ModelContentBlockDeltaEvent([
-                "type" => "toolUseInputDelta",
-                "input" => (string) ($function["arguments"] ?? "{}"),
-            ]);
-            yield new ModelContentBlockStopEvent();
         }
 
         $finishReason = (string) ($choice["finish_reason"] ?? "stop");
         yield new ModelMessageStopEvent(
-            $toolCalls === []
-                ? StopReason::fromProvider($finishReason)
-                : StopReason::ToolUse,
+            self::chatStopReason($finishReason, $toolCalls !== []),
             $this->extractAdditionalResponseFields($data),
         );
         if (is_array($data["usage"] ?? null)) {
@@ -763,10 +747,8 @@ class OpenAICompatibleModel extends Model
         $messageStarted = false;
         $textOpen = false;
         $reasoningOpen = false;
-        $toolOpen = false;
-        $activeToolIndex = null;
-        $toolUse = false;
-        $finishReason = "stop";
+        $toolCalls = [];
+        $finished = false;
         $usage = null;
         $lastChunk = [];
 
@@ -780,6 +762,9 @@ class OpenAICompatibleModel extends Model
             $lastChunk = $chunk;
             if (is_array($chunk["usage"] ?? null)) {
                 $usage = Usage::fromProviderPayload($chunk["usage"]);
+            }
+            if ($finished) {
+                continue;
             }
 
             $choice = $chunk["choices"][0] ?? null;
@@ -795,11 +780,9 @@ class OpenAICompatibleModel extends Model
             $delta = is_array($choice["delta"] ?? null) ? $choice["delta"] : [];
             $reasoning = $this->openAIReasoningText($delta);
             if ($reasoning !== null) {
-                if ($textOpen || $toolOpen) {
+                if ($textOpen) {
                     yield new ModelContentBlockStopEvent();
                     $textOpen = false;
-                    $toolOpen = false;
-                    $activeToolIndex = null;
                 }
                 if (!$reasoningOpen) {
                     yield new ModelContentBlockStartEvent();
@@ -812,11 +795,9 @@ class OpenAICompatibleModel extends Model
             }
 
             if (isset($delta["content"]) && (string) $delta["content"] !== "") {
-                if ($reasoningOpen || $toolOpen) {
+                if ($reasoningOpen) {
                     yield new ModelContentBlockStopEvent();
                     $reasoningOpen = false;
-                    $toolOpen = false;
-                    $activeToolIndex = null;
                 }
                 if (!$textOpen) {
                     yield new ModelContentBlockStartEvent();
@@ -829,66 +810,26 @@ class OpenAICompatibleModel extends Model
             }
 
             if (is_array($delta["tool_calls"] ?? null)) {
-                if ($textOpen || $reasoningOpen) {
-                    yield new ModelContentBlockStopEvent();
-                    $textOpen = false;
-                    $reasoningOpen = false;
-                }
-
                 foreach ($delta["tool_calls"] as $toolCall) {
-                    if (!is_array($toolCall)) {
-                        continue;
-                    }
-                    $index = (int) ($toolCall["index"] ?? 0);
-                    if ($toolOpen && $activeToolIndex !== $index) {
-                        yield new ModelContentBlockStopEvent();
-                        $toolOpen = false;
-                    }
-
-                    $function = is_array($toolCall["function"] ?? null)
-                        ? $toolCall["function"]
-                        : [];
-                    if (!$toolOpen) {
-                        yield new ModelContentBlockStartEvent([
-                            "type" => "toolUseStart",
-                            "name" => (string) ($function["name"] ?? ""),
-                            "toolUseId" =>
-                                (string) ($toolCall["id"] ??
-                                    uniqid("tool_", true)),
-                        ]);
-                        $toolOpen = true;
-                        $activeToolIndex = $index;
-                        $toolUse = true;
-                    }
-
-                    $arguments = (string) ($function["arguments"] ?? "");
-                    if ($arguments !== "") {
-                        yield new ModelContentBlockDeltaEvent([
-                            "type" => "toolUseInputDelta",
-                            "input" => $arguments,
-                        ]);
+                    if (is_array($toolCall)) {
+                        $toolCalls[(int) ($toolCall['index'] ?? 0)][] = $toolCall;
                     }
                 }
             }
 
-            if (isset($choice["finish_reason"])) {
-                $finishReason = (string) $choice["finish_reason"];
+            $finishReason = $choice['finish_reason'] ?? null;
+            if (is_string($finishReason) && $finishReason !== '') {
+                $finished = true;
+                yield from $this->finishStreamingChat($textOpen || $reasoningOpen, $toolCalls, $finishReason, $chunk);
             }
         }
 
         if (!$messageStarted) {
             yield new ModelMessageStartEvent(Role::Assistant);
         }
-        if ($textOpen || $toolOpen || $reasoningOpen) {
-            yield new ModelContentBlockStopEvent();
+        if (!$finished) {
+            yield from $this->finishStreamingChat($textOpen || $reasoningOpen, $toolCalls, 'stop', $lastChunk);
         }
-
-        yield new ModelMessageStopEvent(
-            $toolUse
-                ? StopReason::ToolUse
-                : StopReason::fromProvider($finishReason),
-            $this->extractAdditionalResponseFields($lastChunk),
-        );
         if ($usage instanceof Usage) {
             yield new ModelMetadataEvent(
                 $usage,
@@ -897,6 +838,77 @@ class OpenAICompatibleModel extends Model
                 ),
             );
         }
+    }
+
+    /**
+     * @param array<int, list<array<string, mixed>>> $toolCalls
+     * @param array<string, mixed> $chunk
+     * @return iterable<ModelStreamEvent>
+     */
+    private function finishStreamingChat(bool $contentOpen, array $toolCalls, string $reason, array $chunk): iterable
+    {
+        if ($contentOpen) {
+            yield new ModelContentBlockStopEvent();
+        }
+        foreach ($toolCalls as $deltas) {
+            yield from $this->emitChatToolCall($deltas);
+        }
+
+        yield new ModelMessageStopEvent(self::chatStopReason($reason, $toolCalls !== []), $this->extractAdditionalResponseFields($chunk));
+    }
+
+    /**
+     * @param list<array<string, mixed>> $deltas
+     * @return iterable<ModelStreamEvent>
+     */
+    private function emitChatToolCall(array $deltas): iterable
+    {
+        $id = '';
+        $name = '';
+        $arguments = [];
+        $providerFields = [];
+        foreach ($deltas as $delta) {
+            if ($id === '' && is_string($delta['id'] ?? null)) {
+                $id = $delta['id'];
+            }
+            if (is_array($delta['provider_specific_fields'] ?? null)) {
+                $providerFields = array_replace($providerFields, $delta['provider_specific_fields']);
+            }
+            $function = $delta['function'] ?? null;
+            if (!is_array($function)) {
+                continue;
+            }
+            if ($name === '' && is_string($function['name'] ?? null)) {
+                $name = $function['name'];
+            }
+            if (is_string($function['arguments'] ?? null) && $function['arguments'] !== '') {
+                $arguments[] = $function['arguments'];
+            }
+        }
+        $id = $id === '' ? uniqid('tool_', true) : $id;
+        yield new ModelContentBlockStartEvent(Json::omitNull([
+            'type' => 'toolUseStart',
+            'name' => $name,
+            'toolUseId' => $id,
+            'reasoningSignature' => $this->chatToolReasoningSignature($id, $providerFields),
+        ]));
+        foreach ($arguments as $fragment) {
+            yield new ModelContentBlockDeltaEvent(['type' => 'toolUseInputDelta', 'input' => $fragment]);
+        }
+        yield new ModelContentBlockStopEvent();
+    }
+
+    /** @param array<array-key, mixed> $providerFields */
+    protected function chatToolReasoningSignature(string $id, array $providerFields): ?string
+    {
+        return null;
+    }
+
+    private static function chatStopReason(string $finishReason, bool $hasTools): StopReason
+    {
+        $reason = StopReason::fromProvider($finishReason);
+
+        return $hasTools && $reason === StopReason::EndTurn ? StopReason::ToolUse : $reason;
     }
 
     /** @param array<string, mixed> $payload */

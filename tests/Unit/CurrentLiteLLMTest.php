@@ -15,6 +15,7 @@ use Strands\Messages\CachePointBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\Message;
+use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
@@ -126,6 +127,70 @@ final class CurrentLiteLLMTest extends TestCase
         self::assertSame('raw', $body['prompt_cache_key']);
         self::assertSame(['type' => 'ephemeral'], $body['messages'][0]['content'][0]['cache_control']);
         self::assertSame('follow-up', $body['messages'][2]['content']);
+    }
+
+    public function testPreservesGeminiThoughtSignaturesAcrossInterleavedToolCallsAndReplay(): void
+    {
+        $history = [];
+        $payloads = [
+            ['choices' => [['delta' => ['content' => 'Looking up']]]],
+            ['choices' => [['delta' => ['tool_calls' => [
+                ['index' => 0, 'id' => 'first', 'function' => ['name' => 'lookup', 'arguments' => '{"q":']],
+                ['index' => 1, 'id' => 'second__thought__encoded', 'function' => ['name' => 'locate', 'arguments' => '{"x":']],
+            ]]]]],
+            ['choices' => [['delta' => ['tool_calls' => [
+                ['index' => 1, 'function' => ['arguments' => '2}']],
+                ['index' => 0, 'function' => ['arguments' => '"value"}'], 'provider_specific_fields' => ['thought_signature' => 'field']],
+            ]], 'finish_reason' => 'tool_calls']], 'usage' => ['prompt_tokens' => 20, 'completion_tokens' => 5]],
+        ];
+        $wire = implode('', array_map(static fn (array $chunk): string => 'data: ' . Json::encode($chunk) . "\n\n", $payloads));
+        $stack = HandlerStack::create(new MockHandler([
+            new Response(200, ['Content-Type' => 'text/event-stream'], $wire . "data: [DONE]\n\n"),
+            new Response(200, [], '{"choices":[{"message":{"content":"done"}}]}'),
+        ]));
+        $stack->push(Middleware::history($history));
+        $model = new LiteLLMModel('gemini/gemini-2.5-pro', client: new Client(['handler' => $stack]));
+        $stream = $model->streamAggregated([Message::user('find it')]);
+        iterator_to_array($stream);
+        $first = $stream->getReturn();
+        self::assertSame('Looking up', $first->message->text());
+        self::assertSame(StopReason::ToolUse, $first->stopReason);
+        self::assertSame(20, $first->metadata?->usage?->inputTokens);
+        $calls = $first->message->toolUses();
+        self::assertCount(2, $calls);
+        self::assertSame(['q' => 'value'], $calls[0]->input);
+        self::assertSame('first', $calls[0]->toolUseId);
+        self::assertSame('field', $calls[0]->reasoningSignature);
+        self::assertSame(['x' => 2], $calls[1]->input);
+        self::assertSame('second__thought__encoded', $calls[1]->toolUseId);
+        self::assertSame('encoded', $calls[1]->reasoningSignature);
+
+        iterator_to_array($model->stream([Message::user('find it'), $first->message, Message::user([
+            new ToolResultBlock($calls[0]->toolUseId, 'success', [new TextBlock('one')]),
+            new ToolResultBlock($calls[1]->toolUseId, 'success', [new TextBlock('two')]),
+        ])]));
+        $messages = Json::decodeObject((string) $history[1]['request']->getBody())['messages'];
+        $expected = ['first__thought__field', 'second__thought__encoded'];
+        self::assertSame($expected, array_column($messages[1]['tool_calls'], 'id'));
+        self::assertSame($expected, array_column(array_slice($messages, 2), 'tool_call_id'));
+        self::assertSame('first', $first->message->toolUses()[0]->toolUseId);
+    }
+
+    public function testNonStreamingStructuredSignatureTakesPrecedenceOverEncodedId(): void
+    {
+        $client = new Client(['handler' => HandlerStack::create(new MockHandler([new Response(200, [], Json::encode([
+            'choices' => [['message' => ['tool_calls' => [[
+                'id' => 'id__thought__encoded',
+                'function' => ['name' => 'lookup', 'arguments' => '{}'],
+                'provider_specific_fields' => ['thought_signature' => 'preferred'],
+            ]]], 'finish_reason' => 'tool_calls']],
+        ]))]))]);
+        $model = new LiteLLMModel('gemini/gemini-2.5-pro', client: $client, additionalConfig: ['streaming' => false]);
+        $stream = $model->streamAggregated([Message::user('find it')]);
+        iterator_to_array($stream);
+        $call = $stream->getReturn()->message->toolUses()[0];
+        self::assertSame('id__thought__encoded', $call->toolUseId);
+        self::assertSame('preferred', $call->reasoningSignature);
     }
 
     /**

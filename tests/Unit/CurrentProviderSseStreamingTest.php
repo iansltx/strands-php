@@ -23,6 +23,7 @@ use Strands\Models\CooperativeResponseBody;
 use Strands\Models\GeminiModel;
 use Strands\Models\Model;
 use Strands\Models\ModelContentBlockDeltaEvent;
+use Strands\Models\ModelMessageStopEvent;
 use Strands\Models\OpenAIModel;
 use Strands\Models\OpenAIResponsesModel;
 use Strands\Models\StreamOptions;
@@ -91,6 +92,40 @@ final class CurrentProviderSseStreamingTest extends TestCase
             'data: {"candidates":[{"finishReason":"STOP"}]}' . "\n\n",
             true,
         ];
+    }
+
+    public function testChatCompletesTheToolBlocksBeforeReadingItsUsageTrailer(): void
+    {
+        /** @var Queue<string> $parts */
+        $parts = new Queue(1);
+        $parts->push('data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"first",'
+            . '"function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}' . "\n\n");
+        $body = new ReadableIterableStream($parts->iterate());
+        $model = self::model('chat', self::client($body, ['Content-Type' => 'text/event-stream']));
+        $stream = $model->streamAggregated([Message::user('task')]);
+        $stopped = false;
+        $timedOut = false;
+        $timeout = EventLoop::delay(1, static function () use ($parts, &$timedOut): void {
+            $timedOut = true;
+            $parts->complete();
+        });
+        try {
+            foreach ($stream as $event) {
+                if ($event instanceof ModelMessageStopEvent) {
+                    self::assertFalse($timedOut);
+                    self::assertSame(StopReason::ToolUse, $event->stopReason);
+                    $stopped = true;
+                    $parts->push("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n");
+                    $parts->complete();
+                }
+            }
+        } finally {
+            EventLoop::cancel($timeout);
+        }
+
+        self::assertTrue($stopped);
+        self::assertSame(20, $stream->getReturn()->metadata?->usage?->inputTokens);
+        self::assertSame('first', $stream->getReturn()->message->toolUses()[0]->toolUseId);
     }
 
     public function testCancelInterruptsACooperativeProviderReadAndClosesItsBody(): void
