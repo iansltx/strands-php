@@ -153,6 +153,25 @@ final class UpstreamContextStashSearchTest extends TestCase
         );
     }
 
+    public function testTruncatingBeforeTheEndOfTheFirstMatchRetainsThatLine(): void
+    {
+        $result = StashSearch::searchContent("short\nneedle " . str_repeat('é', 60) . "\nend", 'needle', null, 1, 30);
+
+        self::assertSame(
+            "[1 match for /needle/]\n\n  1| short\n> 2| needle ééééééé\n\n[output truncated, narrow your search]",
+            $result,
+        );
+        self::assertTrue(mb_check_encoding($result, 'UTF-8'));
+    }
+
+    public function testOverlappingMatchWindowsDisplayEachLineOnce(): void
+    {
+        self::assertSame(
+            "[2 matches for /needle/]\n\n  1| before\n> 2| needle a\n  3| middle\n> 4| needle b\n  5| after",
+            StashSearch::searchContent("before\nneedle a\nmiddle\nneedle b\nafter", 'needle', null, PHP_INT_MAX),
+        );
+    }
+
     public function testNoMatchMessagesReportTheSearchedLineCount(): void
     {
         self::assertSame(

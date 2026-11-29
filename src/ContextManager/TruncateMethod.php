@@ -32,9 +32,9 @@ final class TruncateMethod
         ?TruncateConfig $config = null,
     ): string {
         $config ??= new TruncateConfig();
-        $previewTokens = max(0, $config->previewTokens);
+        $previewTokens = max(0, min($config->previewTokens, intdiv(PHP_INT_MAX, self::CHARS_PER_TOKEN)));
         $previewChars = $previewTokens * self::CHARS_PER_TOKEN;
-        $totalChars = strlen($fullText);
+        $totalChars = mb_strlen($fullText, 'UTF-8');
 
         if ($totalChars <= $previewChars) {
             return $fullText;
@@ -42,8 +42,8 @@ final class TruncateMethod
 
         $headChars = (int) ($previewChars * $config->preview->headShare());
         $tailChars = $previewChars - $headChars;
-        $head = substr($fullText, 0, $headChars);
-        $tail = $tailChars > 0 ? substr($fullText, -$tailChars) : '';
+        $head = mb_substr($fullText, 0, $headChars, 'UTF-8');
+        $tail = $tailChars > 0 ? mb_substr($fullText, -$tailChars, null, 'UTF-8') : '';
         $elided = $totalChars - $headChars - $tailChars;
         $marker = sprintf('[... %s chars elided ...]', number_format($elided));
         $preview = implode("\n\n", array_values(array_filter(
@@ -59,7 +59,7 @@ final class TruncateMethod
             $approxTokens,
         ) . "\n\n" . $preview;
 
-        if (strlen($result) >= $totalChars) {
+        if (mb_strlen($result, 'UTF-8') >= $totalChars) {
             return $fullText;
         }
 

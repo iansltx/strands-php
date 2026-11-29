@@ -116,14 +116,20 @@ final class StashSearch
     /** Cut output at the last newline before max_chars and append a truncation message. */
     private static function truncateOutput(string $output, int $maxChars, string $message): string
     {
-        if (strlen($output) <= $maxChars) {
+        if (mb_strlen($output, 'UTF-8') <= $maxChars) {
             return $output;
         }
 
-        $cut = strrpos(substr($output, 0, $maxChars), "\n");
-        $sliceEnd = $cut !== false && $cut > 0 ? $cut : $maxChars;
+        $prefix = mb_substr($output, 0, max(0, $maxChars), 'UTF-8');
+        $cut = strrpos($prefix, "\n");
+        if ($cut !== false && $cut > 0) {
+            $matchOffset = preg_match('/^>/m', $prefix, $match, PREG_OFFSET_CAPTURE) === 1 ? $match[0][1] : null;
+            if ($matchOffset === null || $matchOffset <= $cut) {
+                $prefix = substr($prefix, 0, $cut);
+            }
+        }
 
-        return substr($output, 0, $sliceEnd) . "\n\n[" . $message . ']';
+        return $prefix . "\n\n[" . $message . ']';
     }
 
     /**
@@ -140,6 +146,7 @@ final class StashSearch
         }
 
         $padWidth = strlen((string) ($indices[count($indices) - 1] + 1));
+        $matched = array_fill_keys($matchedIndices, true);
         $output = [];
         $previous = null;
         foreach ($indices as $index) {
@@ -147,7 +154,7 @@ final class StashSearch
                 $output[] = '---';
             }
             $lineNumber = str_pad((string) ($index + 1), $padWidth, ' ', STR_PAD_LEFT);
-            $prefix = in_array($index, $matchedIndices, true) ? '>' : ' ';
+            $prefix = isset($matched[$index]) ? '>' : ' ';
             $output[] = sprintf('%s %s| %s', $prefix, $lineNumber, $lines[$index] ?? '');
             $previous = $index;
         }
@@ -169,9 +176,7 @@ final class StashSearch
         int $maxChars,
         string $scopeLabel,
     ): string {
-        $safeInput = strlen($pattern) > self::MAX_PATTERN_LENGTH
-            ? substr($pattern, 0, self::MAX_PATTERN_LENGTH)
-            : $pattern;
+        $safeInput = mb_substr($pattern, 0, self::MAX_PATTERN_LENGTH, 'UTF-8');
 
         $literal = preg_match(self::NESTED_QUANTIFIER_PATTERN, $safeInput) === 1
             || @preg_match(self::DELIMITER . $safeInput . self::DELIMITER, '') === false;
@@ -197,13 +202,14 @@ final class StashSearch
         }
 
         $visible = [];
+        $previousEnd = $scopeStart - 1;
         foreach ($matched as $index) {
-            for ($i = max($scopeStart, $index - $contextLines); $i <= min($scopeEnd, $index + $contextLines); $i++) {
+            $end = $index + min($scopeEnd - $index, $contextLines);
+            for ($i = max($scopeStart, $index - $contextLines, $previousEnd + 1); $i <= $end; $i++) {
                 $visible[] = $i;
             }
+            $previousEnd = $end;
         }
-        sort($visible);
-        $visible = array_values(array_unique($visible));
 
         $header = sprintf(
             '[%d %s for /%s/%s]',
@@ -242,6 +248,6 @@ final class StashSearch
     {
         $sanitized = preg_replace("/[\n\r\/\]]/", ' ', $pattern);
 
-        return $sanitized === null ? substr($pattern, 0, 50) : substr($sanitized, 0, 50);
+        return mb_substr($sanitized ?? $pattern, 0, 50, 'UTF-8');
     }
 }

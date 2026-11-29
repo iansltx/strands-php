@@ -9,6 +9,7 @@ use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Hooks\AfterToolCallEvent;
 use Strands\Messages\ImageBlock;
+use Strands\Messages\JsonBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Storage\InMemoryStorage;
@@ -17,6 +18,7 @@ use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
 use Strands\Tools\FunctionTool;
 use Strands\VendedPlugins\ContextOffloader;
+use Strands\VendedPlugins\InMemoryOffloadedContentStore;
 use Strands\VendedPlugins\OffloadedContent;
 use Strands\VendedPlugins\OffloadedContentStore;
 use Strands\VendedPlugins\StorageOffloadedContentStore;
@@ -83,6 +85,57 @@ final class UpstreamToolingOffloaderTest extends TestCase
 
         self::assertSame('error', $result->status);
         self::assertStringContainsString('Reference not found', $result->content[0]->toArray()['text']);
+    }
+
+    public function testRetrievalSearchesTextAndJsonByPatternAndLineRange(): void
+    {
+        $store = new InMemoryOffloadedContentStore();
+        $text = new TextBlock("start\nwarning first\ncontext\nwarning second\nend");
+        $json = new JsonBlock(['message' => 'warning in JSON']);
+        $reference = $store->put('success', [$text->toArray(), $json->toArray()]);
+        $agent = new Agent(new AgentConfig(
+            new ScriptedModel([]),
+            plugins: [new ContextOffloader($store)],
+        ));
+        $retrieve = static fn (array $selection): mixed => $agent->callTool(
+            'retrieve_offloaded_content',
+            ['reference' => ' ' . $reference . ' ', ...$selection],
+        );
+
+        self::assertSame("[Lines 1-2 of 8]\n\n  1| start\n  2| warning first", $retrieve(['context_lines' => 2]));
+        self::assertSame(
+            "[1 match for /warning/ in lines 3-5]\n\n  3| context\n> 4| warning second\n  5| end",
+            $retrieve(['pattern' => 'warning', 'line_range' => ['start' => 3, 'end' => 5], 'context_lines' => 1]),
+        );
+        self::assertSame(
+            "[1 match for /in JSON/]\n\n> 7|     \"message\": \"warning in JSON\"",
+            $retrieve(['pattern' => 'in JSON', 'context_lines' => 0]),
+        );
+        $result = $agent->callToolResult('retrieve_offloaded_content', ['reference' => $reference]);
+        self::assertEquals([$text, $json], $result->content);
+
+        $invalid = $agent->callToolResult('retrieve_offloaded_content', [
+            'reference' => $reference,
+            'line_range' => ['start' => 4, 'end' => 2],
+        ]);
+        self::assertSame('error', $invalid->status);
+        self::assertStringContainsString('must be <=', $invalid->error?->getMessage() ?? '');
+    }
+
+    public function testBinaryRetrievalPreservesBytesAndRejectsTextSelectors(): void
+    {
+        $store = new InMemoryOffloadedContentStore();
+        $image = new ImageBlock('png', ['bytes' => "\x89PNG"]);
+        $reference = $store->put('success', [$image->toArray()], 'image/png');
+        $agent = new Agent(new AgentConfig(new ScriptedModel([]), plugins: [new ContextOffloader($store)]));
+
+        $full = $agent->callToolResult('retrieve_offloaded_content', ['reference' => $reference]);
+        self::assertSame('success', $full->status);
+        self::assertEquals([$image], $full->content);
+
+        $filtered = $agent->callToolResult('retrieve_offloaded_content', ['reference' => $reference, 'pattern' => 'PNG']);
+        self::assertSame('error', $filtered->status);
+        self::assertStringContainsString('Request the full reference for binary content.', $filtered->error?->getMessage() ?? '');
     }
 
     public function testRuntimeOffloadingFollowsUserHooksAndKeepsUnknownSourcesInHistory(): void

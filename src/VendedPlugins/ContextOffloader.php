@@ -7,6 +7,9 @@ namespace Strands\VendedPlugins;
 use Amp\Future;
 use Strands\Agent\Agent;
 use Strands\Agent\LocalAgent;
+use Strands\ContextManager\StashSearch;
+use Strands\ContextManager\TruncateMethod;
+use Strands\Exceptions\ToolException;
 use Strands\Hooks\AfterToolCallEvent;
 use Strands\Hooks\BeforeModelCallEvent;
 use Strands\Messages\ContentBlock;
@@ -21,14 +24,14 @@ use Strands\Messages\ToolResultBlock;
 use Strands\Models\Model;
 use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
-use Strands\Support\Json;
-use Strands\Exceptions\ToolException;
 use Strands\Storage\LocalFileStorage;
 use Strands\Storage\NamespacedStorage;
 use Strands\Storage\Storage;
+use Strands\Support\Json;
 use Strands\Tools\AgentTool;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
+use Strands\Tools\ToolContext;
 use Strands\Tools\ToolName;
 use Strands\Tools\ToolProvider;
 use Strands\Tools\ToolRegistry;
@@ -267,18 +270,74 @@ final readonly class ContextOffloader implements
                         "type" => "string",
                         "description" => "Offloaded content reference.",
                     ],
+                    'pattern' => ['type' => 'string', 'description' => 'A regular expression or keyword to match.'],
+                    'line_range' => [
+                        'type' => 'object',
+                        'description' => 'Inclusive range of 1-indexed lines. Combine with pattern to search within it.',
+                        'required' => ['start', 'end'],
+                        'properties' => [
+                            'start' => ['type' => 'integer', 'minimum' => 1],
+                            'end' => ['type' => 'integer', 'minimum' => 1],
+                        ],
+                    ],
+                    'context_lines' => [
+                        'type' => 'integer',
+                        'description' => 'Lines on either side of each match (default 5), or the first N lines when used alone.',
+                    ],
                 ],
             ],
-            function (array $input, \Strands\Tools\ToolContext $context): array {
-                $reference = (string) ($input["reference"] ?? "");
+            function (array $input, ToolContext $context): array|string {
+                $reference = $input['reference'] ?? null;
+                if (!is_string($reference) || trim($reference) === '') {
+                    throw new ToolException('An offloaded content reference is required.');
+                }
+                $reference = trim($reference);
                 $offloaded = $this->retrieve($reference, $context->agent);
                 if (!$offloaded instanceof OffloadedContent) {
-                    throw new ToolException(sprintf('Reference not found: %s', $reference));
+                    throw new ToolException(sprintf(
+                        'Reference not found: %s. Pass the reference exactly as listed in the preview.',
+                        $reference,
+                    ));
                 }
 
-                return $offloaded->blocks();
+                return $this->selectContent($offloaded->blocks(), $input);
             },
         );
+    }
+
+    /**
+     * @param list<ContentBlock> $blocks
+     * @param array<string, mixed> $input
+     * @return list<ContentBlock>|string
+     */
+    private function selectContent(array $blocks, array $input): array|string
+    {
+        $pattern = $input['pattern'] ?? null;
+        $range = $input['line_range'] ?? $input['lineRange'] ?? null;
+        $contextLines = $input['context_lines'] ?? $input['contextLines'] ?? null;
+        if ($pattern === null && $range === null && $contextLines === null) {
+            return $blocks;
+        }
+        if (($pattern !== null && !is_string($pattern)) || ($contextLines !== null && !is_int($contextLines))) {
+            throw new ToolException('pattern must be a string and context_lines must be an integer.');
+        }
+        $lineRange = null;
+        if ($range !== null) {
+            if (!is_array($range) || !is_int($range['start'] ?? null) || !is_int($range['end'] ?? null)) {
+                throw new ToolException('line_range must contain integer start and end lines.');
+            }
+            $lineRange = ['start' => $range['start'], 'end' => $range['end']];
+        } elseif ($pattern === null && $contextLines !== null) {
+            $lineRange = ['start' => 1, 'end' => max(1, $contextLines)];
+        }
+        $parts = $this->textParts($blocks);
+        if ($parts === []) {
+            throw new ToolException('Search selectors require text or JSON. Request the full reference for binary content.');
+        }
+        $charsPerToken = TruncateMethod::CHARS_PER_TOKEN;
+        $maxChars = min($this->maxResultTokens, intdiv(PHP_INT_MAX, $charsPerToken)) * $charsPerToken;
+
+        return StashSearch::searchContent(implode("\n", $parts), $pattern, $lineRange, $contextLines ?? 5, $maxChars);
     }
 
     private function countResultTokens(
@@ -383,7 +442,7 @@ final readonly class ContextOffloader implements
         ];
         if ($this->includeRetrievalTool) {
             $guidance[] = sprintf(
-                'You can also use %s with {"reference":"..."} to retrieve a stored block.',
+                'Use %s with a reference and pattern or line_range to retrieve the relevant text.',
                 $this->retrievalToolName,
             );
         }
@@ -415,9 +474,18 @@ final readonly class ContextOffloader implements
     /** @param list<ContentBlock> $content */
     private function textPreview(array $content): string
     {
+        return $this->truncate(implode("\n", $this->textParts($content)));
+    }
+
+    /**
+     * @param list<ContentBlock> $content
+     * @return list<string>
+     */
+    private function textParts(array $content): array
+    {
         $parts = [];
         foreach ($content as $block) {
-            if ($block instanceof TextBlock && $block->text !== "") {
+            if ($block instanceof TextBlock && !$block instanceof OffloadedBlock) {
                 $parts[] = $block->text;
                 continue;
             }
@@ -427,7 +495,7 @@ final readonly class ContextOffloader implements
             }
         }
 
-        return $this->truncate(implode("\n", $parts));
+        return $parts;
     }
 
     private function placeholderText(OffloadedBlockReference $reference): string

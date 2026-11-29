@@ -79,6 +79,17 @@ final class UpstreamContextTruncateMethodTest extends TestCase
         self::assertSame($text, TruncateMethod::buildPreview($text, 1, $config));
     }
 
+    public function testPreviewCountsWholeUnicodeCharactersAtBothEnds(): void
+    {
+        $text = '🚀' . str_repeat('é', 98) . '🪴';
+        $config = new TruncateConfig(previewTokens: 1, preview: TruncatePreview::HeadTail);
+
+        self::assertSame(
+            "[Truncated: 1 block, ~25 tokens]\n\n🚀é\n\n[... 96 chars elided ...]\n\né🪴",
+            TruncateMethod::buildPreview($text, 1, $config),
+        );
+    }
+
     public function testElidedCountsAndTokenEstimatesUseThousandsSeparators(): void
     {
         $preview = TruncateMethod::buildPreview(str_repeat('y', 6000), 2);
