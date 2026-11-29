@@ -16,10 +16,13 @@ use Strands\Messages\AudioBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
+use Strands\Messages\Role;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Storage\InMemoryStorage;
+use Strands\Support\Json;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
 use Strands\Tools\Tool;
@@ -43,9 +46,9 @@ final class UpstreamContextRetrievalToolTest extends TestCase
             $tool->description(),
         );
         self::assertStringContainsString(
-            '  { reference: "tu_abc123_0", pattern: "error" }' . "\n"
-            . '  { reference: "tu_abc123_0", line_range: { start: 10, end: 25 } }' . "\n"
-            . '  { reference: "tu_abc123_0" }',
+            '  { reference: "tu_abc123", pattern: "error" }' . "\n"
+            . '  { reference: "tu_abc123", line_range: { start: 10, end: 25 } }' . "\n"
+            . '  { reference: "tu_abc123" }',
             $tool->description(),
         );
 
@@ -54,7 +57,7 @@ final class UpstreamContextRetrievalToolTest extends TestCase
         $properties = $schema['properties'] ?? null;
         self::assertIsArray($properties);
         self::assertSame(
-            ['type' => 'string', 'description' => 'The reference key from the offload placeholder.'],
+            ['type' => 'string', 'description' => 'The ID inside the [ref: <id>] marker.'],
             $properties['reference'] ?? null,
         );
         $lineRangeSchema = $properties['line_range'] ?? null;
@@ -79,26 +82,26 @@ final class UpstreamContextRetrievalToolTest extends TestCase
         $result = $this->runTool($tool, ['reference' => 'nope_0']);
 
         self::assertSame('error', $result->status);
-        self::assertSame('Error: reference not found: nope_0', $this->textOf($result));
+        self::assertStringStartsWith('Error: reference not found: nope_0.', $this->textOf($result));
         self::assertInstanceOf(ToolException::class, $result->error);
-        self::assertSame('reference not found: nope_0', $result->error->getMessage());
+        self::assertStringContainsString('Pass only the ID', $result->error->getMessage());
     }
 
-    public function testFullRetrievalReturnsEncodedJsonAndCapsLongOutput(): void
+    public function testFullRetrievalRestoresTextAndCapsLongOutput(): void
     {
         $stash = $this->stash();
         $stash->storeMessage(Message::user(new TextBlock('0123456789')));
 
         $result = $this->runTool(RetrievalTool::create($stash), ['reference' => 'unknown_0']);
         self::assertSame('success', $result->status);
-        self::assertSame('{"text":"0123456789"}', $this->textOf($result));
+        self::assertSame('0123456789', $this->textOf($result));
 
         // One token of budget means four characters before the truncation suffix.
         $capped = $this->runTool(RetrievalTool::create($stash, 1), ['reference' => 'unknown_0']);
-        self::assertSame('{"te' . "\n\n[truncated]", $this->textOf($capped));
+        self::assertSame("0123\n\n[truncated]", $this->textOf($capped));
     }
 
-    public function testFullRetrievalSerializesJsonContentWithoutTruncation(): void
+    public function testFullRetrievalRestoresTypedJsonContent(): void
     {
         $stash = $this->stash();
         $stash->storeMessage(Message::user(new JsonBlock(['k' => 'ENDVALUE'])));
@@ -106,7 +109,59 @@ final class UpstreamContextRetrievalToolTest extends TestCase
         $result = $this->runTool(RetrievalTool::create($stash), ['reference' => 'unknown_0']);
 
         self::assertSame('success', $result->status);
-        self::assertSame('{"json":{"k":"ENDVALUE"}}', $this->textOf($result));
+        self::assertEquals([new JsonBlock(['k' => 'ENDVALUE'])], $result->content);
+    }
+
+    public function testReferenceIdsResolveEveryIndexedItemBeforeAnExactKey(): void
+    {
+        $archive = $this->stash();
+        $archive->store('tool', 7, '{"text":"exact key"}');
+        $archive->store('tool_7', 12, '{"text":"second"}');
+        $archive->store('tool_7', 2, '{"text":"first"}');
+        $archive->store('tool_7_other', 0, '{"text":"unrelated"}');
+        $tool = RetrievalTool::create($archive);
+
+        $result = $this->runTool($tool, ['reference' => ' tool_7 ']);
+
+        self::assertSame('success', $result->status);
+        self::assertEquals([new TextBlock('first'), new TextBlock('second')], $result->content);
+        $search = $this->runTool($tool, ['reference' => 'tool_7', 'pattern' => 'second', 'context_lines' => 0]);
+        self::assertSame("[1 match for /second/]\n\n> 2| second", $this->textOf($search));
+    }
+
+    public function testMessageRangeRestoresTheOriginalMediaAndSurvivesAnotherWriteFromTheSameHead(): void
+    {
+        $archive = $this->stash();
+        $image = new ImageBlock('png', ['bytes' => "\x89PNG\r\n\x1a\n\x00\x01"]);
+        $first = new Message(Role::User, [new TextBlock('opening'), $image], trackingId: 'head');
+        $messages = [$first, Message::assistant('earlier answer')];
+        $reference = $archive->storeRemoved($messages);
+        $later = $archive->storeRemoved([$first, Message::assistant('later answer')]);
+
+        self::assertNotSame($reference, $later);
+        self::assertSame($reference, $archive->storeRemoved($messages));
+        $result = $this->runTool(RetrievalTool::create($archive), ['reference' => $reference]);
+        self::assertSame('success', $result->status);
+        self::assertEquals([
+            new TextBlock("\n---\n[user]"), new TextBlock('opening'), $image,
+            new TextBlock("\n---\n[assistant]"), new TextBlock('earlier answer'),
+        ], $result->content);
+    }
+
+    public function testPlaceholderMetadataRoundTripsAndNeverReplacesOriginalContent(): void
+    {
+        $archive = $this->stash();
+        $placeholder = new OffloadedBlock('[Dropped] [ref: head_0]', 'drop', 'head_0', 300);
+        $message = new Message(Role::Assistant, [$placeholder], trackingId: 'head');
+        self::assertEquals($message, Message::fromArray($message->toArray()));
+        $archive->store('head', 0, '{"text":"original"}');
+        $archive->storeMessage($message);
+        self::assertSame(['text' => 'original'], $archive->retrieve('head_0'));
+
+        $archive->store('stale', 0, Json::encode($placeholder));
+        $result = $this->runTool(RetrievalTool::create($archive), ['reference' => 'stale']);
+        self::assertSame('error', $result->status);
+        self::assertStringContainsString('no longer available', $this->textOf($result));
     }
 
     public function testImageContentIsRestoredAsAMediaBlockWithRawBytes(): void

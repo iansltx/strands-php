@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Messages;
 
-final readonly class TextBlock implements ContentBlock
+readonly class TextBlock implements ContentBlock
 {
     public function __construct(public string $text)
     {

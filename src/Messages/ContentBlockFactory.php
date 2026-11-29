@@ -10,6 +10,17 @@ final class ContentBlockFactory
     public static function fromArray(array $data): ContentBlock
     {
         if (array_key_exists("text", $data)) {
+            $offloaded = $data['offloaded'] ?? null;
+            if (is_array($offloaded) && in_array($offloaded['method'] ?? null, ['drop', 'truncate', 'summarize'], true)) {
+                $ref = $offloaded['ref'] ?? null;
+                $tokens = $offloaded['tokens'] ?? null;
+                return new OffloadedBlock(
+                    (string) $data['text'],
+                    $offloaded['method'],
+                    is_string($ref) ? $ref : null,
+                    is_int($tokens) ? $tokens : null,
+                );
+            }
             return new TextBlock((string) $data["text"]);
         }
 

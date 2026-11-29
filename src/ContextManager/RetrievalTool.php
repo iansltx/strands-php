@@ -6,10 +6,23 @@ namespace Strands\ContextManager;
 
 use InvalidArgumentException;
 use Strands\Exceptions\ToolException;
+use Strands\Messages\AudioBlock;
+use Strands\Messages\CachePointBlock;
+use Strands\Messages\CitationsBlock;
+use Strands\Messages\ContentBlock;
 use Strands\Messages\ContentBlockFactory;
+use Strands\Messages\DocumentBlock;
+use Strands\Messages\ImageBlock;
+use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\Role;
+use Strands\Messages\SummaryBlock;
+use Strands\Messages\TextBlock;
+use Strands\Messages\ToolReferenceBlock;
+use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Messages\VideoBlock;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolContext;
@@ -30,17 +43,17 @@ final class RetrievalTool
     private const DESCRIPTION =
         "Retrieve content that was offloaded from context.\n\n"
         . 'When content is offloaded (truncated, dropped, or summarized), the original is persisted and a reference'
-        . ' key is left in its place. Use this tool with that reference to access the original content.' . "\n\n"
+        . ' is left in its place. Pass only the ID inside the [ref: <id>] marker.' . "\n\n"
         . "Options:\n"
         . '  - pattern: regex/keyword to find matching lines with context' . "\n"
         . '  - line_range: { start, end } to read a specific span' . "\n"
         . '  - Without pattern/line_range: returns the full original content' . "\n\n"
         . "Examples:\n"
-        . '  { reference: "tu_abc123_0", pattern: "error" }' . "\n"
-        . '  { reference: "tu_abc123_0", line_range: { start: 10, end: 25 } }' . "\n"
-        . '  { reference: "tu_abc123_0" }';
+        . '  { reference: "tu_abc123", pattern: "error" }' . "\n"
+        . '  { reference: "tu_abc123", line_range: { start: 10, end: 25 } }' . "\n"
+        . '  { reference: "tu_abc123" }';
 
-    /** Create the retrieve_context tool backed by the given stash. */
+    /** Create the retrieve_context tool backed by the archive. */
     public static function create(Archive $stash, ?int $maxResultTokens = null): Tool
     {
         $maxChars = ($maxResultTokens ?? self::DEFAULT_MAX_RESULT_TOKENS) * TruncateMethod::CHARS_PER_TOKEN;
@@ -86,7 +99,7 @@ final class RetrievalTool
             'properties' => [
                 'reference' => [
                     'type' => 'string',
-                    'description' => 'The reference key from the offload placeholder.',
+                    'description' => 'The ID inside the [ref: <id>] marker.',
                 ],
                 'pattern' => [
                     'type' => 'string',
@@ -143,17 +156,24 @@ final class RetrievalTool
             ? $input['context_lines']
             : null;
 
-        $value = $stash->retrieve($reference);
-        if ($value === null) {
-            throw new ToolException("reference not found: {$reference}");
+        $reference = trim($reference);
+        $entries = self::resolve($stash, $reference);
+        if ($entries === []) {
+            throw new ToolException(
+                "reference not found: {$reference}. Pass only the ID from the archive marker. "
+                . 'If you already did, the content is unavailable.',
+            );
+        }
+        if (array_any($entries, static fn (mixed $entry): bool => $entry instanceof OffloadedBlock)) {
+            throw new ToolException("Original content for {$reference} is no longer available.");
         }
 
         if ($pattern === null && $lineRange === null) {
-            return self::fullContent($value, $maxChars);
+            return self::fullContent($entries, $maxChars);
         }
 
-        $textContent = self::extractSearchableText($value);
-        if ($textContent === null) {
+        $textContent = self::joinText(array_map(self::extractSearchableText(...), $entries));
+        if ($textContent === null || $textContent === '') {
             throw new ToolException(
                 'cannot search non-text content. Omit pattern/line_range to retrieve full content.',
             );
@@ -185,49 +205,121 @@ final class RetrievalTool
     }
 
     /**
-     * Return the full decoded value as text, restoring media blocks directly.
-     *
-     * @return mixed
+     * @return list<ContentBlock|list<Message>>
      */
-    private static function fullContent(mixed $value, int $maxChars): mixed
+    private static function resolve(Archive $archive, string $reference): array
     {
-        if (is_array($value) && (isset($value['image']) || isset($value['document']))) {
-            /** @var array<string, mixed> $value */
-            return ContentBlockFactory::fromArray($value);
+        if ($reference === '') {
+            return [];
+        }
+        $entries = [];
+        $keys = $archive->keysOf($reference);
+        foreach ($keys === [] ? [$reference] : $keys as $key) {
+            $value = $archive->retrieve($key);
+            if (!is_array($value)) {
+                continue;
+            }
+            $range = array_is_list($value) ? $value : ($value['messages'] ?? null);
+            if (is_array($range) && $range !== []) {
+                $messages = self::decodeMessages($range);
+                if ($messages !== []) {
+                    $entries[] = $messages;
+                }
+                continue;
+            }
+            try {
+                /** @var array<string, mixed> $value */
+                $entries[] = ContentBlockFactory::fromArray($value);
+            } catch (InvalidArgumentException | \ValueError) {
+                // Ignore older entries whose content type is unavailable.
+            }
         }
 
-        $fullText = Json::encode(SessionCodec::encode($value));
-        if (strlen($fullText) > $maxChars) {
-            $fullText = substr($fullText, 0, $maxChars) . "\n\n[truncated]";
-        }
-
-        return $fullText;
+        return $entries;
     }
 
     /**
-     * Extract searchable text from decoded stash data.
-     *
-     * @param array<int|string, mixed> $data
+     * @param array<array-key, mixed> $range
+     * @return list<Message>
      */
-    private static function extractSearchableText(mixed $data): ?string
+    private static function decodeMessages(array $range): array
     {
-        if (is_string($data)) {
-            return $data;
-        }
-        if (!is_array($data)) {
-            return null;
-        }
-
-        $text = $data['text'] ?? null;
-        if (is_string($text)) {
-            return $text;
-        }
-
-        if (array_key_exists('json', $data) && $data['json'] !== null) {
-            return self::prettyJson($data['json']);
+        $messages = [];
+        foreach ($range as $value) {
+            if (!is_array($value) || !is_string($value['role'] ?? null) || !is_array($value['content'] ?? null)) {
+                return [];
+            }
+            try {
+                /** @var array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string} $value */
+                $messages[] = Message::fromArray($value);
+            } catch (InvalidArgumentException | \ValueError | \TypeError) {
+                return [];
+            }
         }
 
-        return null;
+        return $messages;
+    }
+
+    /**
+     * @param list<ContentBlock|list<Message>> $entries
+     * @return list<ContentBlock>
+     */
+    private static function fullContent(array $entries, int $maxChars): array
+    {
+        $result = [];
+        $budget = $maxChars;
+        foreach ($entries as $entry) {
+            $blocks = is_array($entry) ? SummarizeMethod::flattenMessagesToContent($entry) : [$entry];
+            foreach ($blocks as $block) {
+                if ($block instanceof CachePointBlock || $block instanceof ToolReferenceBlock) {
+                    continue;
+                }
+                if ($block instanceof ImageBlock || $block instanceof DocumentBlock || $block instanceof VideoBlock || $block instanceof AudioBlock) {
+                    $result[] = $block;
+                    continue;
+                }
+                $text = self::extractSearchableText($block) ?? Json::encode(SessionCodec::encode($block->toArray()));
+                if ($block instanceof ToolUseBlock) {
+                    $text = '[tool call: ' . $block->name . '] ' . Json::encode(SessionCodec::encode($block->input));
+                }
+                if (strlen($text) <= $budget) {
+                    $result[] = $block instanceof TextBlock || $block instanceof JsonBlock ? $block : new TextBlock($text);
+                    $budget -= strlen($text);
+                } elseif ($budget > 0) {
+                    $result[] = new TextBlock(substr($text, 0, $budget) . "\n\n[truncated]");
+                    $budget = 0;
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    /** @param ContentBlock|list<Message> $entry */
+    private static function extractSearchableText(ContentBlock|array $entry): ?string
+    {
+        if (is_array($entry)) {
+            return self::joinText(array_map(
+                static fn (Message $message): ?string => self::joinText(array_map(self::extractSearchableText(...), $message->content)),
+                $entry,
+            ));
+        }
+
+        return match (true) {
+            $entry instanceof TextBlock, $entry instanceof SummaryBlock => $entry->text,
+            $entry instanceof JsonBlock => self::prettyJson($entry->json),
+            $entry instanceof ToolResultBlock => self::joinText(array_map(self::extractSearchableText(...), $entry->content)),
+            $entry instanceof CitationsBlock => self::joinText(array_column($entry->content, 'text')),
+            default => null,
+        };
+    }
+
+    /** @param list<string|null> $parts */
+    private static function joinText(array $parts): ?string
+    {
+        $present = array_filter($parts, is_string(...));
+
+        return $present === [] ? null : implode("\n", $present);
     }
 
     /**

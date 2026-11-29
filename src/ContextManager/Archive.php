@@ -7,6 +7,7 @@ namespace Strands\ContextManager;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
@@ -120,6 +121,7 @@ class Archive
                 $block instanceof ToolUseBlock
                 || $block instanceof ReasoningBlock
                 || $block instanceof CachePointBlock
+                || $block instanceof OffloadedBlock
             ) {
                 continue;
             }
@@ -138,25 +140,27 @@ class Archive
     }
 
     /** @param list<Message> $messages */
-    public function storeMessageRange(array $messages): string
+    public function storeRemoved(array $messages): string
     {
-        $data = $this->encode([
-            'messages' => array_map(static fn(Message $message): array => $message->toArray(), $messages),
-            'text' => implode("\n\n", array_map(
-                static fn(Message $message): string => '[' . $message->role->value . "]\n" . $message->text(),
-                $messages,
-            )),
-        ]);
-        $key = 'messages-' . substr(hash('sha256', $data), 0, 32);
-        $this->storage->write($key, $data);
+        if ($messages === []) {
+            throw new \InvalidArgumentException('Removed content requires at least one message.');
+        }
+        $data = $this->encode(array_map(static fn (Message $message): array => $message->toArray(), $messages));
+        $digest = substr(hash('sha256', $data), 0, 32);
+        $trackingId = $messages[0]->trackingId ?? '';
+        $id = 'removed-' . ($trackingId === '' ? $digest : $trackingId . '-' . $digest);
+        $this->store($id, 0, $data, keepExisting: true);
 
-        return $key;
+        return $id;
     }
 
     /** Store each sub-block of a tool result individually. */
     private function storeToolResult(ToolResultBlock $block, bool $keepExisting): void
     {
         foreach ($block->content as $blockIndex => $item) {
+            if ($item instanceof OffloadedBlock) {
+                continue;
+            }
             try {
                 $this->store(
                     $block->toolUseId,
@@ -170,7 +174,7 @@ class Archive
         }
     }
 
-    /** Retrieve a archived block by reference. Returns null if not found. */
+    /** Retrieve an archived block by reference. Returns null if not found. */
     public function retrieve(string $reference): mixed
     {
         $data = $this->storage->read($reference);
@@ -189,6 +193,22 @@ class Archive
     public function list(string $prefix = ''): array
     {
         return $this->storage->list($prefix);
+    }
+
+    /** @return list<string> */
+    public function keysOf(string $id): array
+    {
+        $prefix = $id . '_';
+        $indices = [];
+        foreach ($this->list($prefix) as $key) {
+            $suffix = substr($key, strlen($prefix));
+            if (str_starts_with($key, $prefix) && ctype_digit($suffix)) {
+                $indices[$key] = (int) $suffix;
+            }
+        }
+        asort($indices, SORT_NUMERIC);
+
+        return array_keys($indices);
     }
 
     /** Delete a archived entry. */

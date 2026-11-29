@@ -16,8 +16,8 @@ use Strands\ContextManager\Stash;
 use Strands\ContextManager\SummarizeConfig;
 use Strands\Conversation\MessagePinning;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\SummaryBlock;
-use Strands\Messages\TextBlock;
 use Strands\Models\SummarizeOptions;
 use Strands\Tests\Fixtures\ContextCompactionModel;
 use Strands\Tools\FunctionTool;
@@ -52,14 +52,14 @@ final class CurrentContextCompactionTest extends TestCase
         self::assertSame(7, $result->invocationContext?->usage()->outputTokens);
 
         $marker = $agent->messages()[1]->content[1];
-        self::assertInstanceOf(TextBlock::class, $marker);
-        self::assertSame(1, preg_match('/\[ref: (messages-[a-f0-9]{32})]/', $marker->text, $match));
+        self::assertInstanceOf(OffloadedBlock::class, $marker);
+        self::assertNotNull($marker->ref);
+        self::assertStringStartsWith('removed-', $marker->ref);
+        self::assertStringContainsString('[ref: ' . $marker->ref . ']', $marker->text);
+        self::assertSame('summarize', $marker->method);
         $stash = $manager->stash();
         self::assertInstanceOf(Stash::class, $stash);
-        self::assertSame([
-            'messages' => [$before[0]->toArray(), $before[1]->toArray()],
-            'text' => "[user]\ninitial details\n\n[assistant]\nresponse",
-        ], $stash->retrieve($match[1] ?? ''));
+        self::assertSame([$before[0]->toArray(), $before[1]->toArray()], $stash->retrieve($marker->ref . '_0'));
     }
 
     public function testPlainFallbackUsesTheSummaryAlreadyReturnedByTheModel(): void

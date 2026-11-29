@@ -15,6 +15,7 @@ use Strands\ContextManager\SummarizeMethod;
 use Strands\Conversation\MessagePinning;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
@@ -219,7 +220,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         $signed = $summary->provider !== null;
         $replaced = $signed ? $covered : array_slice($covered, 1);
         try {
-            $reference = $context->archive?->storeMessageRange($replaced);
+            $reference = $context->archive?->storeRemoved($replaced);
         } catch (\Throwable) {
             $reference = null;
         }
@@ -232,9 +233,12 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         } catch (\Throwable) {
             $tokens = 0;
         }
-        $marker = new TextBlock(
+        $marker = new OffloadedBlock(
             SummarizeMethod::formatSummarized(count($replaced) . ' messages', $tokens, $signed ? null : $summary->text)
             . StashRefs::formatStashRefs($reference === null ? [] : [$reference]),
+            'summarize',
+            ref: $reference,
+            tokens: $tokens > 0 ? $tokens : null,
         );
 
         return Message::assistant($signed ? [$summary, $marker] : [$marker]);

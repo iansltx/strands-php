@@ -84,7 +84,7 @@ final class CurrentSharedStashParityTest extends TestCase
         self::assertInstanceOf(ToolResultBlock::class, $result);
         self::assertSame('success', $result->status);
         self::assertInstanceOf(TextBlock::class, $result->content[0]);
-        self::assertSame('{"text":"shared original"}', $result->content[0]->text);
+        self::assertSame('shared original', $result->content[0]->text);
         self::assertSame(['team/tool-1_0'], $storage->list());
         self::assertSame($firstStash->takeSnapshot(), $secondStash->takeSnapshot());
     }
