@@ -1,42 +1,37 @@
-# MCP compatibility boundaries
+# Model Context Protocol
 
-The bounded MCP catch-up targets harness-sdk `823eabffa8a18de92a781697eafb3c221103169e`, using Python's `tools/mcp/_compat.py` and `mcp_client.py` plus TypeScript's `mcp/client.ts` and their tests. It does **not** establish complete support for the current MCP protocol.
+The SDK can attach MCP tools to an Agent or a harness. Load a JSON config file or an array with `McpConfigLoader::load()`. A harness can take the same config through `mcpServers`. Servers appear in config order, and their tool order is preserved unless the agent explicitly sorts tool specs.
 
-## Connection negotiation
+```php
+use Strands\Agent\Agent;
+use Strands\Agent\AgentConfig;
+use Strands\Mcp\McpConfigLoader;
 
-`McpClientConfig::useServerDiscovery` now defaults to `true`. An explicit `initialize()` or `start()` probes `server/discover` first. A successful discovery does not send the legacy `notifications/initialized` notification. Existing list/call methods retain their transport-direct behavior; this change does not introduce implicit initialization.
+$clients = McpConfigLoader::load([
+    'mcpServers' => [
+        'tools' => [
+            'transport' => 'http',
+            'url' => 'http://127.0.0.1:8000/mcp',
+        ],
+    ],
+]);
+$agent = new Agent(new AgentConfig($model, tools: array_values($clients)));
+```
 
-A method-not-found response falls back to `initialize` on the same transport. The existing `-32000` fallback is retained for compatibility. A stdio connection failure during the probe closes the process and pipes before attempting the legacy handshake with a fresh process. There is only one legacy attempt, and its failure propagates. Malformed responses and unrelated protocol errors are not treated as stdio connection failures. Set `useServerDiscovery: false` to bypass the probe for known legacy servers.
+Use `command` with optional `args`, `env`, and `cwd` for a stdio server. For remote servers, configure HTTP headers or OAuth client credentials. `transport: sse` selects the older HTTP/SSE transport. `disabled` skips a server and `continueOnError` permits startup to continue when an optional server is unavailable. [MCP transport specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
-## Metadata and cancellation
+## Connections and tool updates
 
-`McpClientConfig::meta` supplies tool-call `_meta`, including model-driven adapter calls and legacy task calls. A non-null per-call `meta` replaces the default; `[]` explicitly disables it. No active trace context is injected. A configured progress callback still adds its generated `progressToken` to the effective metadata.
+MCP connections probe `server/discover` by default and fall back to `initialize` for legacy servers. Set `useServerDiscovery: false` when a legacy server is known in advance. Concurrent startup callers share the same handshake. A modern connection sends protocol and capability metadata and uses the routing headers defined by the negotiated protocol. [MCP 2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28)
 
-`McpToolAdapter::client()` returns the adapter's existing client. The adapter forwards the live `ToolContext::cancellationSignal` through `McpCancellationToken`, observing both pre-call cancellation and cancellation during the synchronous request. Token reset clears only its local flag, not an externally owned signal. Cancellation remains best-effort: synchronous HTTP/stdio requests are not interrupted mid-read.
+Tools refresh after list-change notifications. The client supports both subscriptions and legacy notifications. Refreshing one client's tools preserves tools registered by other sources. Set `autoReconnect: true` to recover a dropped HTTP session and rebuild the tool list. Stdio connections can be restarted explicitly.
 
-## Bounded lists and retries
+## Requests and tasks
 
-`McpClientConfig::listMaxPages` defaults to **64** and must be non-negative. `0` explicitly disables the cap. If a continuation cursor remains after the allowed pages, aggregation throws rather than silently returning a partial list. Repeated cursors cannot cause an unbounded default loop.
+- `listMaxPages` defaults to 64. Set it to 0 to disable the cap. The page methods follow or return the server's continuation token.
+- `McpClientConfig::meta` provides default tool-call metadata. Per-call metadata takes precedence, and active trace context propagates when available. `resetTimeoutOnProgress` can extend the idle window, while `maxTotalRequestSeconds` bounds the call independently.
+- A tool can receive a `McpCancellationToken`. The built-in transports observe cancellation while requests and streams are active. Custom transports implement their own interruption and deadline behavior. Remote cancellation is best effort.
+- Elicitation handlers can answer a server's legacy in-flight request or the embedded input in modern input-required results. `inputRequiredMaxRounds` bounds retry rounds and defaults to 10.
+- Pass `McpTaskExecutionConfig` to enable task routing. When both sides advertise the finalized tasks extension, the client handles task updates, input requests, status, cancellation, and result delivery. Legacy task methods remain available for older servers. Polling yields to other cooperative tasks.
 
-- `listTools($filter)` aggregates pages and keeps its original filter argument.
-- `listToolsPage($paginationToken, $filter)` always returns exactly one page, even without a token.
-- `listPrompts()`, `listResources()`, and `listResourceTemplates()` now aggregate pages, returning a `PaginatedList` with no continuation token after successful completion.
-- Passing a non-null token to those three methods fetches exactly one page and preserves its continuation token. This bypasses the aggregation cap.
-
-`McpConfigLoader` accepts `meta`, `listMaxPages`, `useServerDiscovery`, and `inputRequiredMaxRounds` in server config and retains the corresponding defaults and callback handlers.
-
-Input-required retries keep the existing configurable round cap (default **10** retries after the initial request). A round with no resolved input responses waits **50 ms** before retrying, including state-only polling for tools, prompts, and resources. Rounds that resolve embedded input requests do not add this polling delay.
-
-## Callbacks and tool exposure
-
-Progress callback exceptions are written to PHP's error log and do not fail the tool call. Multiple `notifications/tools/list_changed` notifications in one drain cause one refresh; notifications encountered during that refresh cannot recurse into another refresh.
-
-The provider rejects a prefixed adapter name longer than **64** characters with an actionable error. With `continueOnError: true`, it logs a warning and skips only that tool. Prefix concatenation, remote-name filtering, and the existing PHP tool-name validator are unchanged.
-
-## Deliberately deferred
-
-- SEP-2663's finalized task schema/method/header layer is **not implemented** by this unit. Existing task methods (`tools/call_as_task`, `tasks/get`, `tasks/get_result`) and legacy task tests remain. The pre-existing extension-capability detection must not be taken as finalized protocol support.
-- Active trace injection belongs to the upcoming telemetry work.
-- The full modern negotiation/header and subscription transport layers remain separate protocol work; probe-first negotiation alone is not full 2026 protocol parity.
-
-Regression tests: `tests/Unit/CurrentMcpConnectionTest.php` and `tests/Unit/CurrentMcpListingTest.php`, using fake transports, Guzzle mock handlers, and deterministic local stdio scripts without network access.
+The compatibility tests use deterministic stdio scripts, mock HTTP responses, and loopback endpoints for SSE, Streamable HTTP, and tool subscriptions. [Upstream compatibility audit](upstream-audit/current-head.md)

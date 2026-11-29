@@ -1,6 +1,6 @@
 # Strands PHP SDK
 
-A PHP 8.5 SDK for building model-driven Strands agents. The API mirrors the Python and TypeScript SDKs: agents hold conversation state, stream model events, execute tools, and continue the loop until the model finishes.
+A PHP 8.5 SDK for building Strands agents. It includes the agent loop, provider models, tools, bidirectional streaming, and the assembled harness. The compatibility audit records the shared Python and TypeScript revision and the PHP runtime requirements. [Upstream compatibility](docs/upstream-audit/current-head.md)
 
 ## Installation
 
@@ -44,6 +44,48 @@ echo $result->text();
 
 `OpenAIModel`, `OpenAIResponsesModel`, and `AnthropicModel` accept a configured Guzzle client via `client:`. The supplied client handles authentication when `apiKey:` is omitted.
 
+Amazon Bedrock models use the AWS credential chain when you omit explicit credentials. This includes shared profiles, temporary session credentials, and IAM role credentials. Set `AWS_REGION` or configure a region in your profile. The same credentials and regional endpoint resolution apply to SageMaker, S3, and Bedrock Knowledge Bases. [AWS SDK for PHP credential chain](https://docs.aws.amazon.com/sdk-for-php/v3/developer-guide/guide_credentials_default_chain.html)
+
+## Assembled harness
+
+Use the harness when you want tool selection, context management, sessions, and memory configured together. This example uses `OPENAI_API_KEY` and opts out of persistent sessions and memory.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Strands\Harness\Config;
+use Strands\Harness\Harness;
+
+require __DIR__ . '/vendor/autoload.php';
+
+$config = Config::define([
+    'model' => 'openai/gpt-5.4',
+    'instructions' => 'Answer questions about this project.',
+    'builtinTools' => ['read'],
+    'session' => false,
+    'memory' => false,
+]);
+
+$agent = Harness::create($config, baseDir: __DIR__);
+try {
+    echo $agent->invoke('Summarize the README at ' . __DIR__ . '/README.md')->text();
+} finally {
+    $agent->shutdown();
+}
+```
+
+The default harness uses Claude Opus 5.5 through Bedrock InvokeModel, chooses an appropriate context manager, and saves sessions and memory under `.agent/`. Set `session` to `['id' => 'my-session']` to resume that session on a later run. Pass a `Sandbox` to `Harness::create()` to run file and shell tools in Docker or over SSH.
+
+`Config::fromJson()` parses portable harness settings. For trusted configurations with executable module references, pass `Config::toRuntimeOptions()` to the factory. A local `.php` file can return an SDK object or an array of named exports. Pass `moduleResolver:` to map Python or TypeScript module references to SDK objects available to PHP.
+
+Use `OTEL_TRACES_EXPORTER=otlp` or `console` to enable harness tracing. The OTLP exporter supports HTTP JSON, HTTP Protobuf, and gzip. Set `OTEL_EXPORTER_OTLP_ENDPOINT` for a collector or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` for a full trace endpoint. An existing tracer provider retains control of its exporters. [OTLP exporter configuration](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)
+
+When using the SDK `ContextOffloader` plugin, models can call `retrieve_offloaded_content` with a `pattern`, a `line_range`, or both. Omit selectors for the original content, including binary media.
+
+The SDK can also attach external tools through MCP. [MCP guide](docs/mcp.md)
+
 ## Vercel AI SDK models
 
 Install Node and a provider that implements Vercel's `LanguageModelV3`, such as `@ai-sdk/openai@3`. Create a trusted local module that exports the configured model. The Node provider inherits the application's environment for credentials.
@@ -78,7 +120,7 @@ Pass a `.cedar` policy path to the harness `interventions` option, or create `St
 
 For temporal policies, pass `Strands\VendedInterventions\Dogwood\DogwoodAuthorization` to `AgentConfig::interventions`. Install `dogwood-aws==1.2.0` in a Python environment. Set `STRANDS_DOGWOOD_PYTHON` to the interpreter path when it differs from `python3`. The handler records tool requests and outcomes in the Dogwood engine for subsequent policy decisions.
 
-### Bidi terminal and audio
+## Bidi terminal and audio
 
 Pass console streams to a configured `Strands\Bidi\Agent\BidiAgent` to type messages and see streamed responses.
 
