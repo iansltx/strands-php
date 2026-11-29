@@ -18,6 +18,7 @@ use Strands\Messages\InjectedBlock;
 use Strands\Messages\Message;
 use Strands\Messages\TextBlock;
 use Strands\Models\AnthropicModel;
+use Strands\Sandbox\ExecuteOptions;
 use Strands\Sandbox\ExecutionResult;
 use Strands\Sandbox\FileInfo;
 use Strands\Sandbox\Sandbox;
@@ -60,12 +61,18 @@ final class CurrentContextPluginsTest extends TestCase
         $sandbox = $this->createMock(Sandbox::class);
         $sandbox->method('getTools')->willReturn([]);
         $sandbox->expects(self::exactly(3))->method('execute')->willReturnCallback(
-            static fn(string $command): ExecutionResult => new ExecutionResult(0, match ($command) {
-                'echo "$PSHOME"' => '',
-                'uname -s' => 'Linux',
-                'echo "$PWD"' => '/remote/project',
-                default => throw new \LogicException('Unexpected probe.'),
-            }, ''),
+            static function (string $command, ?ExecuteOptions $options): ExecutionResult {
+                if ($command === 'echo "${PSEdition}"') {
+                    self::assertSame(30.0, $options?->timeout);
+                }
+
+                return new ExecutionResult(0, match ($command) {
+                    'echo "${PSEdition}"' => '',
+                    'uname -s' => 'Linux',
+                    'echo "$PWD"' => '/remote/project',
+                    default => throw new \LogicException('Unexpected probe.'),
+                }, '');
+            },
         );
         $sandbox->expects(self::once())->method('readText')->with('AGENTS.md')->willReturn('Project instructions.');
         $sandbox->method('listFiles')->willReturnMap([

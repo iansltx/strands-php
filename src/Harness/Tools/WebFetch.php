@@ -23,7 +23,7 @@ use Strands\Models\CooperativeHttpHandler;
 use Strands\Models\Model;
 use Strands\Sandbox\ExecuteOptions;
 use Strands\Sandbox\Internal\Utf8Decoder;
-use Strands\Sandbox\NotASandboxLocalEnvironment;
+use Strands\Harness\SandboxShell;
 use Strands\Sandbox\PosixShell;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
@@ -124,8 +124,8 @@ final class WebFetch
     private function sandboxFetch(string $url, ToolContext $context): array
     {
         $sandbox = $context->agent->sandbox();
-        $windows = PHP_OS_FAMILY === 'Windows' && $sandbox instanceof NotASandboxLocalEnvironment;
-        $command = $windows ? self::powerShellCommand($url) : self::posixCommand($url);
+        $powerShell = SandboxShell::isPowerShell($sandbox, $context->cancellationSignal);
+        $command = $powerShell ? self::powerShellCommand($url) : self::posixCommand($url);
         $result = $sandbox->execute($command, new ExecuteOptions(timeout: self::TIMEOUT + 5, signal: $context->cancellationSignal));
         if ($result->exitCode !== 0) {
             throw new \RuntimeException(trim($result->stderr) ?: 'curl exited with code ' . $result->exitCode);
@@ -196,7 +196,8 @@ SH;
 $f = Join-Path ([IO.Path]::GetTempPath()) "strands-web-fetch-$([guid]::NewGuid())"
 $s = 127
 try {
-    curl.exe -sSL -g --fail --proto '=http,https' --proto-redir '=http,https' --max-time TIMEOUT -A 'AGENT' -o $f --stderr "$f.err" -w '%{content_type}\n%{url_effective}\n' -- URL
+    $curl = if ($IsLinux -or $IsMacOS) { 'curl' } else { 'curl.exe' }
+    & (Get-Command $curl -CommandType Application -ErrorAction Stop).Source -sSL -g --fail --proto '=http,https' --proto-redir '=http,https' --max-time TIMEOUT -A 'AGENT' -o $f --stderr "$f.err" -w '%{content_type}\n%{url_effective}\n' -- URL
     $s = $LASTEXITCODE
     if ($s -eq 0) {
         $in = [IO.File]::OpenRead($f)

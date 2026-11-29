@@ -99,6 +99,26 @@ final class CurrentSandboxVendedToolsTest extends TestCase
         self::assertSame(['output' => "out\n", 'error' => "err\n", 'exit_code' => 42], self::payload($result));
     }
 
+    public function testShellUsesTheConfiguredDefaultTimeoutAndKeepsExplicitOverrides(): void
+    {
+        $timeouts = [];
+        $sandbox = $this->createMock(Sandbox::class);
+        $sandbox->expects(self::exactly(2))->method('execute')->willReturnCallback(static function (string $command, ExecuteOptions $options) use (&$timeouts): ExecutionResult {
+            $timeouts[] = $options->timeout;
+
+            return new ExecutionResult(0, $command, '');
+        });
+        $tool = Shell::make($sandbox, defaultTimeout: 37);
+        $agent = self::agent(tools: [$tool]);
+        self::assertSame(37, $tool->spec()->inputSchema['properties']['timeout']['default']);
+        self::assertSame('default', self::payload(self::invokeTool($tool, ['command' => 'default'], $agent))['output']);
+        self::assertSame('explicit', self::payload(self::invokeTool($tool, ['command' => 'explicit', 'timeout' => 8], $agent))['output']);
+        self::assertSame([37.0, 8.0], $timeouts);
+
+        $this->expectException(\InvalidArgumentException::class);
+        Shell::make(defaultTimeout: 0);
+    }
+
     #[DataProvider('tools')]
     public function testBindingOverridesAgentAndForwardsTimeoutAndLanguage(bool $python): void
     {

@@ -15,6 +15,7 @@ use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Limits;
 use Strands\Harness\Config;
+use Strands\Harness\EnvironmentContext;
 use Strands\Harness\Harness;
 use Strands\Harness\ModelResolver;
 use Strands\Harness\Tools\WebFetch;
@@ -34,10 +35,14 @@ final class CurrentHarnessWebFetchTest extends TestCase
         $url = "https://example.test/page?q=a'b";
         $sandbox = $this->createMock(Sandbox::class);
         $sandbox->method('getTools')->willReturn([]);
-        $sandbox->expects(self::once())->method('execute')->willReturnCallback(static function (
+        $sandbox->expects(self::exactly(2))->method('execute')->willReturnCallback(static function (
             string $command,
             ?ExecuteOptions $options,
         ) use ($url): ExecutionResult {
+            if ($command === 'echo "${PSEdition}"') {
+                self::assertSame(30.0, $options?->timeout);
+                return new ExecutionResult(0, "\n", '');
+            }
             self::assertStringContainsString(PosixShell::shellQuote($url), $command);
             self::assertStringContainsString("--proto-redir '=http,https'", $command);
             self::assertSame(35.0, $options?->timeout);
@@ -72,7 +77,8 @@ final class CurrentHarnessWebFetchTest extends TestCase
         $url = 'https://example.test/feed';
         $sandbox = $this->createMock(Sandbox::class);
         $sandbox->method('getTools')->willReturn([]);
-        $sandbox->expects(self::exactly(2))->method('execute')->willReturnOnConsecutiveCalls(
+        $sandbox->expects(self::exactly(3))->method('execute')->willReturnOnConsecutiveCalls(
+            new ExecutionResult(0, "\n", ''),
             new ExecutionResult(0, "text/plain; charset=ISO-8859-1\n\n" . base64_encode("caf\xe9"), ''),
             new ExecutionResult(0, "text/plain\n\n" . base64_encode('fresh'), ''),
         );
@@ -88,6 +94,43 @@ final class CurrentHarnessWebFetchTest extends TestCase
         $time = 910.0;
         self::assertStringContainsString('requires an HTTP or HTTPS URL', $agent->callTool('web_fetch', ['url' => 'file:///etc/hosts']));
         self::assertSame('fresh', $agent->callTool('web_fetch', ['url' => $url]));
+    }
+
+    public function testEnvironmentAndFetchShareTheSandboxPowerShellProbe(): void
+    {
+        $url = "https://example.test/page?q=a'b";
+        $sandbox = $this->createMock(Sandbox::class);
+        $sandbox->method('getTools')->willReturn([]);
+        $sandbox->method('readText')->willReturn('');
+        $sandbox->method('listFiles')->willReturn([]);
+        $probeCount = 0;
+        $sandbox->expects(self::exactly(4))->method('execute')->willReturnCallback(static function (string $command, ?ExecuteOptions $options) use ($url, &$probeCount): ExecutionResult {
+            if ($command === 'echo "${PSEdition}"') {
+                $probeCount++;
+                self::assertSame(30.0, $options?->timeout);
+                return new ExecutionResult(0, 'Desktop', '');
+            }
+            if (str_starts_with($command, 'if ($IsLinux')) {
+                return new ExecutionResult(0, 'Windows', '');
+            }
+            if ($command === 'echo "$PWD"') {
+                return new ExecutionResult(0, 'C:\project with spaces', '');
+            }
+            self::assertStringContainsString("'curl.exe'", $command);
+            self::assertStringContainsString("'" . str_replace("'", "''", $url) . "'", $command);
+            self::assertSame(35.0, $options?->timeout);
+
+            return new ExecutionResult(0, "text/plain\n" . $url . "\n" . base64_encode('fetched'), '');
+        });
+        $model = new AgenticScriptedModel([Events::text('ready')]);
+        $agent = new Agent(new AgentConfig($model, tools: [WebFetch::make($model)], plugins: [new EnvironmentContext()], sandbox: $sandbox));
+        $agent->invoke('begin');
+
+        self::assertSame('fetched', $agent->callTool('web_fetch', ['url' => $url]));
+        self::assertSame(1, $probeCount);
+        $sent = $model->inputs[0][0]->text();
+        self::assertStringContainsString('Shell: PowerShell', $sent);
+        self::assertStringContainsString('Working directory: C:\project with spaces', $sent);
     }
 
     public function testDirectTransportUsesHttpRedirectsAndRejectsOtherProtocols(): void

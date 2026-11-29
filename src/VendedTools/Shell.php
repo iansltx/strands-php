@@ -23,24 +23,28 @@ final class Shell
         ?Sandbox $sandbox = null,
         string $name = self::DEFAULT_NAME,
         string $description = self::DESCRIPTION,
+        int $defaultTimeout = 120,
     ): FunctionTool {
+        if ($defaultTimeout < 1) {
+            throw new \InvalidArgumentException('The default shell timeout must be positive.');
+        }
         return new FunctionTool($name, $description, [
             'type' => 'object',
             'properties' => [
                 'command' => ['type' => 'string', 'description' => 'The shell command to execute.'],
                 'timeout' => [
                     'type' => 'integer',
-                    'default' => 120,
-                    'description' => 'Timeout in seconds (default: 120).',
+                    'default' => $defaultTimeout,
+                    'description' => sprintf('Timeout in seconds (default: %d).', $defaultTimeout),
                 ],
             ],
             'required' => ['command'],
-        ], static function (array $input, ToolContext $context) use ($sandbox): array {
+        ], static function (array $input, ToolContext $context) use ($sandbox, $defaultTimeout): array {
             /** @var array{command: string, timeout?: int} $input */
             $active = $sandbox ?? $context->agent->sandbox();
             try {
                 $result = $active->execute($input['command'], new ExecuteOptions(
-                    timeout: $input['timeout'] ?? 120,
+                    timeout: $input['timeout'] ?? $defaultTimeout,
                     signal: $context->cancellationSignal,
                 ));
             } catch (SandboxAbortError $error) {

@@ -63,7 +63,11 @@ final readonly class EnvironmentContext implements Plugin, RuntimePlugin
     /** @return array{?string, ?string, ?string, ?string, list<string>, list<string>} */
     private static function gather(Sandbox $sandbox): array
     {
-        $isPowerShell = self::probe($sandbox, 'echo "$PSHOME"') !== null;
+        try {
+            $isPowerShell = SandboxShell::isPowerShell($sandbox);
+        } catch (\Throwable) {
+            $isPowerShell = false;
+        }
         $platform = self::probe($sandbox, $isPowerShell ? "if (\$IsLinux -or \$IsMacOS) { uname -s } else { 'Windows' }" : 'uname -s');
         $cwd = self::probe($sandbox, 'echo "$PWD"');
         try {
