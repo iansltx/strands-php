@@ -68,7 +68,9 @@ final class TransportMcpClient implements McpTaskClient
     /** @var array<string, McpProgressHandler> */
     private array $progressHandlers = [];
 
-    private bool $refreshingTools = false;
+    private ?int $toolsRefreshGeneration = null;
+    private bool $toolsRefreshPending = false;
+    private bool $notificationDrainScheduled = false;
 
     private bool $taskProgressWarned = false;
 
@@ -80,6 +82,7 @@ final class TransportMcpClient implements McpTaskClient
         public McpClientConfig $config = new McpClientConfig(),
         private McpTaskRuntime $taskRuntime = new McpSystemTaskRuntime(),
     ) {
+        $this->updateNotificationListener();
     }
 
     public function __destruct()
@@ -212,6 +215,7 @@ final class TransportMcpClient implements McpTaskClient
             $result = $this->initializeResult = $negotiated['result'];
             $this->dispatchEvent('mcp.client.initialized', result: $result->toArray());
             $this->assertConnectionGeneration($generation);
+            $this->listenForLegacyToolChanges();
             $this->handleServerNotifications();
             return $result;
         } catch (\Throwable $error) {
@@ -369,6 +373,9 @@ final class TransportMcpClient implements McpTaskClient
         $this->toolDefinitions = [];
         $this->loadedTools = null;
         $this->toolListRevision++;
+        $this->notificationDrainScheduled = false;
+        $this->toolsRefreshGeneration = null;
+        $this->toolsRefreshPending = false;
         $this->progressHandlers = [];
         try {
             StopAll::run([
@@ -457,6 +464,8 @@ final class TransportMcpClient implements McpTaskClient
     public function attachToolConsumer(string $consumerId, \Closure $listener): void
     {
         $this->toolListListeners[$consumerId] = $listener;
+        $this->updateNotificationListener();
+        $this->listenForLegacyToolChanges();
     }
 
     /** @internal */
@@ -467,6 +476,7 @@ final class TransportMcpClient implements McpTaskClient
         }
         unset($this->toolListListeners[$consumerId]);
         if ($this->toolListListeners === []) {
+            $this->updateNotificationListener();
             $this->close();
         }
     }
@@ -474,6 +484,32 @@ final class TransportMcpClient implements McpTaskClient
     private function observesToolList(): bool
     {
         return $this->config->onToolsChanged !== null || $this->toolListListeners !== [];
+    }
+
+    private function updateNotificationListener(): void
+    {
+        if (!$this->transport instanceof McpNotificationListenerTransport) {
+            return;
+        }
+        if (!$this->observesToolList()) {
+            $this->transport->setNotificationListener(null);
+            return;
+        }
+        $owner = \WeakReference::create($this);
+        $this->transport->setNotificationListener(static function () use ($owner): void {
+            $owner->get()?->scheduleNotificationDrain();
+        });
+    }
+
+    private function listenForLegacyToolChanges(): void
+    {
+        if (
+            $this->legacySession && $this->observesToolList()
+            && ($this->serverCapabilities()['tools']['listChanged'] ?? false) === true
+            && $this->transport instanceof HttpMcpTransport
+        ) {
+            $this->transport->listenForNotifications();
+        }
     }
 
     /**
@@ -1193,7 +1229,7 @@ final class TransportMcpClient implements McpTaskClient
      * transport reports it, and callers waiting on the next wake-up see a
      * failure instead of a silently stalled session.
      */
-    private function handleServerNotifications(): void
+    private function handleServerNotifications(bool $pushed = false): void
     {
         if (!$this->transport instanceof McpServerNotificationTransport) {
             return;
@@ -1218,14 +1254,26 @@ final class TransportMcpClient implements McpTaskClient
             );
         }
 
-        if ($toolsChanged && !$this->refreshingTools) {
-            $this->refreshingTools = true;
-            try {
-                $this->handleServerNotification('notifications/tools/list_changed', []);
-            } finally {
-                $this->refreshingTools = false;
-            }
+        if ($toolsChanged && ($pushed || $this->toolsRefreshGeneration !== $this->connectionGeneration)) {
+            $this->handleServerNotification('notifications/tools/list_changed', []);
         }
+    }
+
+    private function scheduleNotificationDrain(): void
+    {
+        if ($this->initializeResult === null || $this->closed || $this->notificationDrainScheduled) {
+            return;
+        }
+        $this->notificationDrainScheduled = true;
+        $owner = \WeakReference::create($this);
+        $generation = $this->connectionGeneration;
+        async(static function () use ($owner, $generation): void {
+            $client = $owner->get();
+            if ($client !== null && $client->connectionGeneration === $generation) {
+                $client->notificationDrainScheduled = false;
+                $client->handleServerNotifications(pushed: true);
+            }
+        })->ignore();
     }
 
     /** @param array<string, mixed> $params */
@@ -1241,16 +1289,32 @@ final class TransportMcpClient implements McpTaskClient
             $method === "notifications/tools/list_changed" &&
             $this->observesToolList()
         ) {
-            try {
-                $this->refreshTools();
-            } catch (\Throwable $exception) {
-                $this->dispatchEvent(
-                    "mcp.request.failed",
-                    "tools/list",
-                    [],
-                    null,
-                    $exception,
-                );
+            $this->refreshAfterNotification();
+        }
+    }
+
+    private function refreshAfterNotification(): void
+    {
+        $generation = $this->connectionGeneration;
+        if ($this->toolsRefreshGeneration === $generation) {
+            $this->toolsRefreshPending = true;
+            return;
+        }
+        $this->toolsRefreshGeneration = $generation;
+        try {
+            do {
+                $this->toolsRefreshPending = false;
+                try {
+                    $this->refreshTools();
+                } catch (\Throwable $exception) {
+                    if ($this->connectionGeneration === $generation) {
+                        $this->dispatchEvent('mcp.request.failed', 'tools/list', exception: $exception);
+                    }
+                }
+            } while ($this->toolsRefreshPending && $this->connectionGeneration === $generation);
+        } finally {
+            if ($this->toolsRefreshGeneration === $generation) {
+                $this->toolsRefreshGeneration = null;
             }
         }
     }

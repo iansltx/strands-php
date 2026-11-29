@@ -30,9 +30,6 @@ final class SseMcpTransport extends HttpMcpTransport
 
     private ?McpConnectionException $failure = null;
 
-    /** @var list<array{method: string, params: array<string, mixed>}> */
-    private array $incoming = [];
-
     /** @param array<string, string> $headers */
     public function __construct(
         string $endpoint,
@@ -52,21 +49,12 @@ final class SseMcpTransport extends HttpMcpTransport
         $this->pending = new McpPendingRequests();
     }
 
-    public function drainNotifications(): array
-    {
-        $notifications = $this->incoming;
-        $this->incoming = [];
-
-        return $notifications;
-    }
-
     public function close(): void
     {
         $stream = $this->stream;
         $this->stream = null;
         $this->destination = null;
         $this->failure = null;
-        $this->incoming = [];
         $this->pending->fail(new McpConnectionException('The MCP SSE connection was closed.'));
         $stream?->cancel();
         parent::close();
@@ -239,7 +227,7 @@ final class SseMcpTransport extends HttpMcpTransport
             if ($method === 'notifications/progress' && $this->pending->progress($params)) {
                 return;
             }
-            $this->incoming[] = ['method' => $method, 'params' => $params];
+            $this->pushNotification($method, $params);
         }
     }
 

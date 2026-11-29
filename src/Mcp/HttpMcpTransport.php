@@ -18,11 +18,14 @@ use Strands\Models\CooperativeResponseBody;
 use Strands\Support\Json;
 use Strands\Support\ServerSentEvents;
 
+use function Amp\async;
+use function Amp\delay;
+
 class HttpMcpTransport implements
     McpTransport,
     McpNotificationTransport,
     McpClosableTransport,
-    McpServerNotificationTransport,
+    McpNotificationListenerTransport,
     McpRequestOptionsTransport,
     McpElicitationTransport
 {
@@ -32,12 +35,15 @@ class HttpMcpTransport implements
     private ?string $sessionId = null;
     private ?string $protocolVersion = null;
     protected ?McpElicitationHandler $elicitationHandler = null;
+    private ?DeferredCancellation $notificationStream = null;
 
     /** @var array<int, DeferredCancellation> */
     private array $requests = [];
 
     /** @var list<array{method: string, params: array<string, mixed>}> */
     private array $notifications = [];
+    /** @var (\Closure(): void)|null */
+    private ?\Closure $notificationListener = null;
 
     /** @param array<string, string> $headers */
     public function __construct(
@@ -74,6 +80,96 @@ class HttpMcpTransport implements
     public function setElicitationHandler(?McpElicitationHandler $handler): void
     {
         $this->elicitationHandler = $handler;
+    }
+
+    public function setNotificationListener(?\Closure $listener): void
+    {
+        $this->notificationListener = $listener;
+        if ($this->notifications !== [] && $listener !== null) {
+            $listener();
+        }
+    }
+
+    /** @internal Start the standalone HTTP SSE stream for an initialized legacy session. */
+    public function listenForNotifications(): void
+    {
+        if ($this->sessionId === null || $this->protocolVersion === McpClientConfig::MODERN_PROTOCOL_VERSION || $this->notificationStream !== null) {
+            return;
+        }
+
+        $stream = $this->notificationStream = new DeferredCancellation();
+        $owner = \WeakReference::create($this);
+        $client = $this->client;
+        $endpoint = $this->endpoint;
+        $timeout = $this->timeoutSeconds;
+        async(static function () use ($owner, $stream, $client, $endpoint, $timeout): void {
+            $cursor = null;
+            $stopping = $stream->getCancellation();
+            try {
+                for ($attempt = 0; $attempt < 3 && !$stopping->isRequested(); ++$attempt) {
+                    $body = null;
+                    try {
+                        $transport = $owner->get();
+                        if ($transport === null || $transport->notificationStream !== $stream) {
+                            return;
+                        }
+                        $options = new McpRequestOptions($timeout * 1_000);
+                        $headers = self::mergeHeaders($transport->rpcHeaders([], $options), ['Accept' => 'text/event-stream']);
+                        unset($transport);
+                        if ($cursor !== null) {
+                            $headers = self::mergeHeaders($headers, ['Last-Event-ID' => $cursor]);
+                        }
+                        $response = self::sendHttp($client, 'GET', $endpoint, [
+                            'headers' => $headers, 'http_errors' => false, 'allow_redirects' => false, 'stream' => true,
+                            'connect_timeout' => $timeout, 'timeout' => 0,
+                        ], $stopping);
+                        $body = $response->getBody();
+                        if ($response->getStatusCode() !== 200 || !str_contains(strtolower($response->getHeaderLine('Content-Type')), 'text/event-stream')) {
+                            return;
+                        }
+                        foreach (ServerSentEvents::events(self::readChunks($body, $stopping)) as $event) {
+                            $transport = $owner->get();
+                            if ($transport === null || $transport->notificationStream !== $stream) {
+                                return;
+                            }
+                            if ($event['id'] !== null && $event['id'] !== $cursor) {
+                                $cursor = $event['id'] === '' ? null : $event['id'];
+                                $attempt = 0;
+                            }
+                            if ($event['data'] !== '' && $event['data'] !== '[DONE]') {
+                                $transport->receiveStandaloneNotification(Json::decodeObject($event['data']), $options, $stopping);
+                            }
+                            unset($transport);
+                        }
+                    } catch (\Throwable) {
+                        // Resume when the peer supplied a cursor for its event stream.
+                    } finally {
+                        $body?->close();
+                    }
+                    if ($cursor === null || $stopping->isRequested()) {
+                        return;
+                    }
+                    delay(0.1 * ($attempt + 1), cancellation: $stopping);
+                }
+            } finally {
+                $transport = $owner->get();
+                if ($transport !== null && $transport->notificationStream === $stream) {
+                    $transport->notificationStream = null;
+                }
+            }
+        })->ignore();
+    }
+
+    /** @param array<string, mixed> $packet */
+    private function receiveStandaloneNotification(array $packet, McpRequestOptions $options, Cancellation $stopping): void
+    {
+        $method = $packet['method'] ?? null;
+        $params = $packet['params'] ?? [];
+        if (is_string($method) && !array_key_exists('id', $packet) && is_array($params)) {
+            $this->pushNotification($method, $params);
+        } elseif ($method === 'ping' && array_key_exists('id', $packet)) {
+            $this->respondToServer($packet, $options, $stopping);
+        }
     }
 
     public function request(string $method, array $params = []): array
@@ -122,6 +218,8 @@ class HttpMcpTransport implements
 
     public function close(): void
     {
+        $this->notificationStream?->cancel();
+        $this->notificationStream = null;
         $session = $this->sessionId;
         $version = $this->protocolVersion;
         $this->sessionId = $this->protocolVersion = null;
@@ -144,6 +242,11 @@ class HttpMcpTransport implements
                 // Legacy servers may ignore or reject explicit session termination.
             }
         }
+    }
+
+    public function __destruct()
+    {
+        $this->notificationStream?->cancel();
     }
 
     /**
@@ -453,7 +556,17 @@ class HttpMcpTransport implements
                 return;
             }
         }
+        $this->pushNotification($method, $params);
+    }
+
+    /** @param array<string, mixed> $params */
+    protected function pushNotification(string $method, array $params): void
+    {
+        $wasEmpty = $this->notifications === [];
         $this->notifications[] = ['method' => $method, 'params' => $params];
+        if ($wasEmpty && $this->notificationListener !== null) {
+            ($this->notificationListener)();
+        }
     }
 
     /** @param array<string, mixed> $message */

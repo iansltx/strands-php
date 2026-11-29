@@ -18,7 +18,7 @@ final class StdioMcpTransport implements
     McpNotificationTransport,
     McpClosableTransport,
     McpRequestOptionsTransport,
-    McpServerNotificationTransport,
+    McpNotificationListenerTransport,
     McpElicitationTransport
 {
     private const int MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -36,6 +36,8 @@ final class StdioMcpTransport implements
 
     /** @var list<array{method: string, params: array<string, mixed>}> */
     private array $notifications = [];
+    /** @var (\Closure(): void)|null */
+    private ?\Closure $notificationListener = null;
 
     /**
      * @param list<string> $arguments
@@ -160,6 +162,20 @@ final class StdioMcpTransport implements
         return $notifications;
     }
 
+    public function setNotificationListener(?\Closure $listener): void
+    {
+        $this->notificationListener = $listener;
+        $stdout = $this->process?->getStdout();
+        if ($listener === null) {
+            $stdout?->unreference();
+        } else {
+            $stdout?->reference();
+        }
+        if ($this->notifications !== [] && $listener !== null) {
+            $listener();
+        }
+    }
+
     public function close(): void
     {
         $this->generation++;
@@ -226,7 +242,9 @@ final class StdioMcpTransport implements
     {
         $owner = \WeakReference::create($this);
         $stdout = $process->getStdout();
-        $stdout->unreference();
+        if ($this->notificationListener === null) {
+            $stdout->unreference();
+        }
         async(static function () use ($owner, $process, $stdout): void {
             $buffer = '';
             try {
@@ -298,7 +316,11 @@ final class StdioMcpTransport implements
         if ($method === 'notifications/progress' && $this->pending->progress($params)) {
             return;
         }
+        $wasEmpty = $this->notifications === [];
         $this->notifications[] = ['method' => $method, 'params' => $params];
+        if ($wasEmpty && $this->notificationListener !== null) {
+            ($this->notificationListener)();
+        }
     }
 
     /** @param array<string, mixed> $payload */

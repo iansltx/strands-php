@@ -7,11 +7,8 @@ namespace Strands\Mcp;
 /**
  * Optional transport capability for surfacing server-pushed notifications.
  *
- * A transport that can receive notifications out of band (a streamable HTTP or
- * SSE read stream) implements this so the client can drain progress and
- * tools list-changed events between requests. Transports that cannot (stdio,
- * or a fake in tests) simply omit it and the client falls back to draining
- * notifications delivered inline with a response.
+ * Allows the client to drain progress, tool list changes, and other notifications
+ * received while reading the transport stream.
  */
 interface McpServerNotificationTransport
 {
