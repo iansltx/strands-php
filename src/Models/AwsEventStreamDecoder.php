@@ -11,7 +11,7 @@ use Strands\Exceptions\ModelThrottledError;
 use Strands\Support\Json;
 
 /**
- * Decodes the AWS binary event stream framing used by Bedrock Converse Stream.
+ * Decodes the AWS binary event stream framing used by streaming service responses.
  *
  * The JSON and SSE parsers cannot read these frames. Each message is a
  * length-prefixed prelude, typed headers, a payload, and CRC32 checksums.
@@ -70,6 +70,20 @@ final class AwsEventStreamDecoder
      */
     public static function streamChunks(iterable $chunks, ?CancellationSignal $signal = null): \Generator
     {
+        foreach (self::frames($chunks, $signal) as $frame) {
+            $encoded = self::decodeEvent($frame);
+            if ($encoded !== null) {
+                yield $encoded;
+            }
+        }
+    }
+
+    /**
+     * @param iterable<string> $chunks
+     * @return \Generator<int, AwsEventStreamFrame>
+     */
+    public static function frames(iterable $chunks, ?CancellationSignal $signal = null): \Generator
+    {
         $buffer = '';
         foreach ($chunks as $chunk) {
             $buffer .= $chunk;
@@ -77,10 +91,7 @@ final class AwsEventStreamDecoder
                 if ($signal?->isCancelled()) {
                     return;
                 }
-                $encoded = self::decodeEvent($frame);
-                if ($encoded !== null) {
-                    yield $encoded;
-                }
+                yield $frame;
             }
         }
         if ($buffer !== '' && !$signal?->isCancelled()) {
@@ -283,7 +294,7 @@ final class AwsEventStreamDecoder
         }
         $message = is_string($decoded["message"] ?? null)
             ? $decoded["message"]
-            : ($payload !== "" ? $payload : "Bedrock event stream error.");
+            : ($payload !== "" ? $payload : "AWS event stream error.");
         foreach (self::OVERFLOW_MESSAGES as $needle) {
             if (str_contains($message, $needle)) {
                 throw new ContextWindowOverflowException($message);

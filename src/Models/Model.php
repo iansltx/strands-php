@@ -404,7 +404,7 @@ abstract class Model
         if ($options !== null && $deferral === 'stubs') {
             $options = ToolReferences::unopenedSpecs($options, hint: true);
         }
-        $messageRole = null;
+        $messageRole = Role::Assistant;
         $contentBlocks = [];
         $accumulatedText = "";
         $accumulatedToolInput = "";
@@ -588,13 +588,8 @@ abstract class Model
                 }
 
                 if ($event instanceof ModelMessageStopEvent) {
-                    if ($messageRole instanceof Role) {
-                        $stoppedMessage = new Message(
-                            $messageRole,
-                            $contentBlocks,
-                        );
-                        $finalStopReason = $event->stopReason;
-                    }
+                    $stoppedMessage = new Message($messageRole, $contentBlocks);
+                    $finalStopReason = $event->stopReason;
                     continue;
                 }
 

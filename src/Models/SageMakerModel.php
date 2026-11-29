@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Psr7\Request;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\JsonValidationError;
+use Strands\Exceptions\ModelException;
+use Strands\Exceptions\ModelNetworkError;
+use Strands\Exceptions\ModelThrottledError;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
@@ -60,14 +65,7 @@ final class SageMakerModel extends Model
                 "AWS credentials must be provided or set in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
             );
         }
-        $this->client =
-            $client ??
-            new Client([
-                "base_uri" =>
-                    "https://runtime.sagemaker." .
-                    $this->region .
-                    ".amazonaws.com",
-            ]);
+        $this->client = $client ?? $this->createHttpClient('https://runtime.sagemaker.' . $this->region . '.amazonaws.com');
     }
 
     /**
@@ -78,6 +76,10 @@ final class SageMakerModel extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable {
+        $signal = $options?->cancellationSignal;
+        if ($signal?->isCancelled()) {
+            return;
+        }
         $started = hrtime(true);
         $body = Json::encode($this->sagemakerPayload($messages, $options));
         $path =
@@ -92,37 +94,59 @@ final class SageMakerModel extends Model
             $body,
             $this->sagemakerHeaders(),
         );
-        $response = $this->client->request("POST", $path, [
-            "headers" => $headers,
-            "body" => $body,
-            "stream" => $this->streamingEnabled(),
-        ]);
-        $rawBody = (string) $response->getBody();
-        if (ProviderStreamDecoder::isSse($rawBody)) {
-            yield from $this->streamSageMakerEvents(
-                ProviderStreamDecoder::sseDataLines($rawBody),
-                $started,
-            );
-
-            return;
+        try {
+            $response = $this->client->request('POST', $path, [
+                'headers' => $headers,
+                'body' => $body,
+                'stream' => $this->streamingEnabled(),
+            ]);
+            if ($response->getStatusCode() >= 400) {
+                throw new RequestException('SageMaker request failed.', new Request('POST', $path), $response);
+            }
+        } catch (RequestException $exception) {
+            throw $this->mapSageMakerError($exception);
+        } catch (ConnectException $exception) {
+            throw new ModelNetworkError($exception->getMessage(), 0, $exception);
         }
 
-        if (!ProviderStreamDecoder::isSingleJsonDocument($rawBody)) {
-            yield from $this->streamSageMakerEvents(
-                array_map(
-                    static fn(array $event): string => Json::encode($event),
-                    ProviderStreamDecoder::jsonLines($rawBody),
-                ),
-                $started,
-            );
+        $stream = new ProviderResponseStream($response, $signal);
+        try {
+            if ($stream->isAwsEventStream()) {
+                $frames = AwsEventStreamDecoder::frames($stream->chunks(), $signal);
+                yield from $this->streamSageMakerEvents(SageMakerResponseStream::events(SageMakerResponseStream::payloads($frames)), $started);
+            } elseif ($stream->isSse() || $stream->isJsonLines(detect: true)) {
+                yield from $this->streamSageMakerEvents(SageMakerResponseStream::events($stream->chunks()), $started);
+            } else {
+                $raw = $stream->contents();
+                if (!$signal?->isCancelled()) {
+                    $data = Json::decodeObject($raw);
+                    $this->throwIfProviderErrorResponse($data, 'sagemaker');
+                    yield from $this->emitSageMakerResponse($data, $started);
+                }
+            }
+        } finally {
+            $stream->close();
+        }
+    }
 
-            return;
+    private function mapSageMakerError(RequestException $exception): ModelException
+    {
+        $response = $exception->getResponse();
+        if ($response?->getStatusCode() === 424) {
+            $raw = (string) $response->getBody();
+            try {
+                $details = array_change_key_case(Json::decodeObject($raw), CASE_LOWER);
+                if (in_array($details['originalstatuscode'] ?? null, [429, '429'], true)) {
+                    $message = $details['originalmessage'] ?? $details['message'] ?? null;
+
+                    return new ModelThrottledError(is_string($message) ? $message : 'SageMaker model container throttled the request.', 429, $exception);
+                }
+            } catch (JsonValidationError) {
+                // Propagate the underlying service failure if the response has no container details.
+            }
         }
 
-        yield from $this->emitSageMakerResponse(
-            Json::decodeObject($rawBody),
-            $started,
-        );
+        return $this->mapProviderException($exception, 'sagemaker');
     }
 
     /**
@@ -175,7 +199,7 @@ final class SageMakerModel extends Model
     /** @return array<string, string> */
     private function sagemakerHeaders(): array
     {
-        $headers = ["accept" => "application/json"];
+        $headers = ['accept' => 'application/json', 'x-amzn-sagemaker-accept' => 'application/json'];
         foreach (
             [
             "targetModel" => [
@@ -222,13 +246,18 @@ final class SageMakerModel extends Model
             ];
         }
 
+        $userToolResults = $this->configBool('toolResultsAsUserMessages', 'tool_results_as_user_messages');
         foreach ($messages as $message) {
             foreach ($message->content as $block) {
                 if ($block instanceof ToolResultBlock) {
-                    $formatted[] = [
+                    $content = $this->stringifyBlocks($block->content);
+                    $formatted[] = $userToolResults ? [
+                        'role' => 'user',
+                        'content' => "Tool call ID '" . $block->toolUseId . "' returned: " . $content,
+                    ] : [
                         "role" => "tool",
                         "tool_call_id" => $block->toolUseId,
-                        "content" => $this->stringifyBlocks($block->content),
+                        "content" => $content,
                     ];
                     continue;
                 }
@@ -236,7 +265,7 @@ final class SageMakerModel extends Model
 
             $toolUses = $message->toolUses();
             if ($message->role === Role::Assistant && $toolUses !== []) {
-                $formatted[] = [
+                $formatted[] = Json::omitNull([
                     "role" => "assistant",
                     "content" =>
                         $message->text() === "" ? null : $message->text(),
@@ -251,11 +280,11 @@ final class SageMakerModel extends Model
                         ],
                         $toolUses,
                     ),
-                ];
+                ]);
                 continue;
             }
 
-            if ($message->role !== Role::Assistant || $message->text() !== "") {
+            if ($message->text() !== '') {
                 $formatted[] = [
                     "role" => $message->role->value,
                     "content" => $message->text(),
@@ -403,16 +432,12 @@ final class SageMakerModel extends Model
             : [];
         foreach ($toolCalls as $index => $toolCall) {
             if (is_array($toolCall)) {
-                yield from $this->emitToolCall($toolCall, (string) $index);
+                yield from $this->emitToolCall([$toolCall], (string) $index);
             }
         }
 
         yield new ModelMessageStopEvent(
-            $toolCalls === []
-                ? StopReason::fromProvider(
-                    (string) ($choice["finish_reason"] ?? "stop"),
-                )
-                : StopReason::ToolUse,
+            self::stopReason((string) ($choice['finish_reason'] ?? 'stop'), $toolCalls !== []),
             $this->extractAdditionalResponseFields($data),
         );
         if (is_array($data["usage"] ?? null)) {
@@ -426,33 +451,38 @@ final class SageMakerModel extends Model
     }
 
     /**
-     * @param list<string> $encodedEvents
+     * @param iterable<array<string, mixed>> $events
      * @return iterable<ModelStreamEvent>
      */
     private function streamSageMakerEvents(
-        array $encodedEvents,
+        iterable $events,
         int|float $started,
     ): iterable {
-        yield new ModelMessageStartEvent(Role::Assistant);
+        $messageStarted = false;
         $textOpen = false;
         $reasoningOpen = false;
-        $toolUse = false;
-        $finishReason = "stop";
+        $toolCalls = [];
+        $finishReason = null;
         $usage = null;
         $lastEvent = [];
 
-        foreach ($encodedEvents as $encodedEvent) {
-            if ($encodedEvent === "[DONE]") {
-                break;
-            }
-            try {
-                $event = Json::decodeObject($encodedEvent);
-            } catch (JsonValidationError) {
-                continue;
+        foreach ($events as $event) {
+            $this->throwIfProviderErrorResponse($event, 'sagemaker');
+            if (!$messageStarted) {
+                // A container can return a complete Chat Completions document on the streaming endpoint.
+                if (is_array($event['choices'][0]['message'] ?? null)) {
+                    yield from $this->emitOpenAICompatiblePayload($event, $started);
+                    return;
+                }
+                yield new ModelMessageStartEvent(Role::Assistant);
+                $messageStarted = true;
             }
             $lastEvent = $event;
             if (is_array($event["usage"] ?? null)) {
                 $usage = Usage::fromProviderPayload($event["usage"]);
+            }
+            if ($finishReason !== null) {
+                continue;
             }
 
             $choice = is_array($event["choices"][0] ?? null)
@@ -495,21 +525,16 @@ final class SageMakerModel extends Model
                     ]);
                 }
 
-                if (is_array($delta["tool_calls"] ?? null)) {
-                    if ($textOpen || $reasoningOpen) {
-                        yield new ModelContentBlockStopEvent();
-                        $textOpen = false;
-                        $reasoningOpen = false;
-                    }
-                    $toolUse = true;
-                    foreach ($delta["tool_calls"] as $index => $toolCall) {
+                $calls = $delta['tool_calls'] ?? null;
+                if (is_array($calls)) {
+                    foreach (array_is_list($calls) ? $calls : [$calls] as $index => $toolCall) {
                         if (is_array($toolCall)) {
-                            yield from $this->emitToolCall(
-                                $toolCall,
-                                (string) $index,
-                            );
+                            $toolCalls[(int) ($toolCall['index'] ?? $index)][] = $toolCall;
                         }
                     }
+                }
+                if (is_array($choice['usage'] ?? null)) {
+                    $usage ??= Usage::fromProviderPayload($choice['usage']);
                 }
 
                 if (isset($choice["finish_reason"])) {
@@ -537,13 +562,17 @@ final class SageMakerModel extends Model
             }
         }
 
+        if (!$messageStarted) {
+            yield new ModelMessageStartEvent(Role::Assistant);
+        }
         if ($textOpen || $reasoningOpen) {
             yield new ModelContentBlockStopEvent();
         }
+        foreach ($toolCalls as $index => $deltas) {
+            yield from $this->emitToolCall($deltas, (string) $index);
+        }
         yield new ModelMessageStopEvent(
-            $toolUse
-                ? StopReason::ToolUse
-                : StopReason::fromProvider($finishReason),
+            self::stopReason($finishReason ?? 'stop', $toolCalls !== []),
             $this->extractAdditionalResponseFields($lastEvent),
         );
         if ($usage instanceof Usage) {
@@ -557,28 +586,45 @@ final class SageMakerModel extends Model
     }
 
     /**
-     * @param array<string, mixed> $toolCall
+     * @param list<array<string, mixed>> $deltas
      * @return iterable<ModelStreamEvent>
      */
-    private function emitToolCall(array $toolCall, string $index): iterable
+    private function emitToolCall(array $deltas, string $index): iterable
     {
-        $function = is_array($toolCall["function"] ?? null)
-            ? $toolCall["function"]
-            : $toolCall;
+        $id = null;
+        $name = null;
+        $fragments = [];
+        foreach ($deltas as $delta) {
+            $function = is_array($delta['function'] ?? null) ? $delta['function'] : $delta;
+            if (is_string($delta['id'] ?? null) && $delta['id'] !== '') {
+                $id ??= $delta['id'];
+            }
+            if (is_string($function['name'] ?? null) && $function['name'] !== '') {
+                $name ??= $function['name'];
+            }
+            if (isset($function['arguments'])) {
+                $fragments[] = is_string($function['arguments']) ? $function['arguments'] : Json::encode($function['arguments']);
+            }
+        }
+        if ($name === null) {
+            throw new ModelException('The SageMaker model did not provide a tool name.');
+        }
         yield new ModelContentBlockStartEvent([
-            "type" => "toolUseStart",
-            "name" => (string) ($function["name"] ?? ""),
-            "toolUseId" =>
-                (string) ($toolCall["id"] ?? "sagemaker_tool_" . $index),
+            'type' => 'toolUseStart',
+            'name' => $name,
+            'toolUseId' => $id ?? 'sagemaker_tool_' . $index,
         ]);
-        $arguments = $function["arguments"] ?? [];
-        yield new ModelContentBlockDeltaEvent([
-            "type" => "toolUseInputDelta",
-            "input" => is_string($arguments)
-                ? $arguments
-                : Json::encode($arguments),
-        ]);
+        foreach ($fragments as $fragment) {
+            yield new ModelContentBlockDeltaEvent(['type' => 'toolUseInputDelta', 'input' => $fragment]);
+        }
         yield new ModelContentBlockStopEvent();
+    }
+
+    private static function stopReason(string $finishReason, bool $hasTools): StopReason
+    {
+        $reason = StopReason::fromProvider($finishReason);
+
+        return $reason === StopReason::EndTurn && ($hasTools || $finishReason === 'tool_calls') ? StopReason::ToolUse : $reason;
     }
 
     /** @param array<string, mixed> $payload */

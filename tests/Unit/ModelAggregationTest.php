@@ -16,8 +16,10 @@ use Strands\Models\ModelContentBlockStartEvent;
 use Strands\Models\ModelContentBlockStopEvent;
 use Strands\Models\ModelMessageStartEvent;
 use Strands\Models\ModelMessageStopEvent;
+use Strands\Models\ModelMetadataEvent;
 use Strands\Models\ModelRedactionEvent;
 use Strands\Models\StreamOptions;
+use Strands\Models\Usage;
 use Strands\Tools\ToolSpec;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
@@ -49,6 +51,24 @@ final class ModelAggregationTest extends TestCase
         self::assertSame(StopReason::ToolUse, $result->stopReason);
         self::assertSame('calc', $toolUse->name);
         self::assertSame(['a' => 2, 'b' => 3], $toolUse->input);
+    }
+
+    public function testMessageStopCompletesAnAssistantTurnWithoutAStartEvent(): void
+    {
+        $empty = new ScriptedModel([[new ModelMessageStopEvent(StopReason::EndTurn), new ModelMetadataEvent(new Usage(7, 1))]]);
+        $stream = $empty->streamAggregated([Message::user('hi')]);
+        iterator_to_array($stream, false);
+        self::assertSame(Role::Assistant, $stream->getReturn()->message->role);
+        self::assertSame([], $stream->getReturn()->message->content);
+        self::assertSame(8, $stream->getReturn()->metadata?->usage?->totalTokens());
+
+        $tool = new ScriptedModel([[...array_slice(Events::text('Checking'), 1, 3), ...array_slice(Events::toolUse('lookup', 't1', '{"key":1}'), 1)]]);
+        $stream = $tool->streamAggregated([Message::user('hi')]);
+        iterator_to_array($stream, false);
+        self::assertSame(Role::Assistant, $stream->getReturn()->message->role);
+        self::assertSame('Checking', $stream->getReturn()->message->text());
+        self::assertSame(StopReason::ToolUse, $stream->getReturn()->stopReason);
+        self::assertSame(['key' => 1], $stream->getReturn()->message->toolUses()[0]->input);
     }
 
     public function testOutputRedactionReplacesMessage(): void
