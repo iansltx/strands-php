@@ -11,6 +11,7 @@ use Strands\Messages\Role;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Models\Model;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolContext;
@@ -212,8 +213,13 @@ final class AgenticContextTools
             );
         }
 
+        $model = $agent->model();
+        $model = $model instanceof Model ? $model : $agent->auxModel();
+        if ($model === null) {
+            return 'Summarization requires an auxiliary model.';
+        }
         try {
-            $summaryMessage = ContextCompression::generateSummary($eligible, $agent->model());
+            $summaryMessage = ContextCompression::generateSummary($eligible, $model);
         } catch (\Throwable $err) {
             return sprintf('Summarization failed: %s', $err->getMessage());
         }

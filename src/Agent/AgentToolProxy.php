@@ -11,7 +11,7 @@ use Strands\Tools\ToolStreamEvent;
 final readonly class AgentToolProxy
 {
     public function __construct(
-        private Agent $agent,
+        private LocalAgent $agent,
         private bool $recordDirectCalls = false,
         private ?string $toolName = null,
     ) {

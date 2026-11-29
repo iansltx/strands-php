@@ -8,6 +8,7 @@ use Amp\Future;
 use Closure;
 use Generator;
 use Strands\Agent\Agent;
+use Strands\Agent\LocalAgent;
 use Strands\Interrupt\InterruptException;
 use Strands\Messages\ToolResultBlock;
 use Strands\MultiAgent\Graph;
@@ -99,7 +100,7 @@ final readonly class MultiAgentTool implements Tool
      * @param null|callable(AgentSpec<mixed, mixed, mixed>): (Agent|Future<Agent>) $builder
      * @return array<string, Agent>
      */
-    public static function buildAgents(array $specs, ?callable $builder, Agent $parent, string $kind): array
+    public static function buildAgents(array $specs, ?callable $builder, LocalAgent $parent, string $kind): array
     {
         $agents = [];
         foreach ($specs as $spec) {

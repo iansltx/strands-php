@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\VendedTools;
 
 use Strands\Agent\Agent;
+use Strands\Agent\LocalAgent;
 use Strands\ContextManager\Agentic\ContextCompression;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\InjectedBlock;
@@ -25,7 +26,7 @@ final class SubagentContext
     private const string FRAMING_END = "</parent_context>\n\n" . self::CONTEXT_PREAMBLE . "\n\n";
 
     /** @return string|list<ContentBlock> */
-    public static function prepare(Agent $parent, Agent $child, string $task, string $mode, ?int $lastMessages): string|array
+    public static function prepare(LocalAgent $parent, Agent $child, string $task, string $mode, ?int $lastMessages): string|array
     {
         if ($mode === 'none') {
             return $task;

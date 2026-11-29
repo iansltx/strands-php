@@ -6,6 +6,7 @@ namespace Strands\VendedPlugins;
 
 use Generator;
 use Strands\Messages\ToolResultBlock;
+use Strands\Models\Model;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolContext;
 use Strands\Tools\ToolSpec;
@@ -41,10 +42,10 @@ final readonly class ContextOffloadingTool implements Tool
             yield $event;
         }
 
-        return $this->offloader->maybeOffload(
-            $generator->getReturn(),
-            $context->agent->model(),
-            $this->inner->name(),
-        );
+        $result = $generator->getReturn();
+        $model = $context->agent->model();
+        $model = $model instanceof Model ? $model : $context->agent->auxModel();
+
+        return $model === null ? $result : $this->offloader->maybeOffload($result, $model, $this->inner->name());
     }
 }

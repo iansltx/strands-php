@@ -6,6 +6,8 @@ namespace Strands\Experimental\Bidi\Agent;
 
 use Generator;
 use Strands\Agent\StateStore;
+use Strands\Bidi\Types\BidiContentMetadata;
+use Strands\Bidi\Types\BidiToolMetadata;
 use Strands\Experimental\Bidi\Models\BidiModelTimeoutException;
 use Strands\Experimental\Bidi\Types\BidiConnectionCloseEvent;
 use Strands\Experimental\Bidi\Types\BidiConnectionRestartEvent;
@@ -17,6 +19,7 @@ use Strands\Experimental\Bidi\Types\BidiTextInputEvent;
 use Strands\Experimental\Bidi\Types\BidiToolResultMessageEvent;
 use Strands\Experimental\Bidi\Types\BidiToolUseStreamEvent;
 use Strands\Experimental\Bidi\Types\BidiTranscriptStreamEvent;
+use Strands\Experimental\Bidi\Types\BidiUsageEvent;
 use Strands\Experimental\Hooks\BidiAfterConnectionRestartEvent;
 use Strands\Experimental\Hooks\BidiAfterInvocationEvent;
 use Strands\Experimental\Hooks\BidiBeforeConnectionRestartEvent;
@@ -25,6 +28,7 @@ use Strands\Experimental\Hooks\BidiInterruptionEvent;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\ToolResultBlock;
+use Strands\Models\Usage;
 
 final class BidiAgentLoop
 {
@@ -51,7 +55,7 @@ final class BidiAgentLoop
         $this->agent
             ->model()
             ->start(
-                systemPrompt: $this->agent->systemPrompt(),
+                systemPrompt: $this->agent->systemPromptText(),
                 tools: $this->agent->toolSpecs(),
                 messages: $this->agent->messages(),
             );
@@ -115,6 +119,9 @@ final class BidiAgentLoop
                 if ($event instanceof BidiToolUseStreamEvent) {
                     yield $event;
                     yield from $this->executeToolUse($event);
+                    if (!$this->agent->isStarted()) {
+                        return;
+                    }
                     continue;
                 }
 
@@ -135,6 +142,15 @@ final class BidiAgentLoop
                             $event->interruptedResponseId,
                         ),
                     );
+                }
+                if ($event instanceof BidiUsageEvent) {
+                    $this->agent->eventLoopMetrics()->updateUsage(new Usage(
+                        $event->inputTokens,
+                        $event->outputTokens,
+                        $event->cacheReadInputTokens,
+                        $event->cacheWriteInputTokens,
+                        $event->totalTokens,
+                    ));
                 }
 
                 yield $event;
@@ -163,8 +179,8 @@ final class BidiAgentLoop
         }
 
         $result = $generator->getReturn();
-        $toolUseMessage = new Message(Role::Assistant, [$toolUse]);
-        $toolResultMessage = new Message(Role::User, [$result]);
+        $toolUseMessage = new BidiToolMetadata('tool_dispatch')->applyTo(new Message(Role::Assistant, [$toolUse]));
+        $toolResultMessage = new BidiToolMetadata('tool_result')->applyTo(new Message(Role::User, [$result]));
         $this->agent->appendMessages($toolUseMessage, $toolResultMessage);
         yield new BidiToolResultMessageEvent($toolResultMessage);
 
@@ -173,11 +189,14 @@ final class BidiAgentLoop
                 $this->connectionId(),
                 "user_request",
             );
+            $this->agent->cancel();
 
             return;
         }
 
-        $this->send($result);
+        if ($this->started) {
+            $this->send($result);
+        }
     }
 
     private function shouldStopAfterToolUse(string $toolName): bool
@@ -190,7 +209,7 @@ final class BidiAgentLoop
             return true;
         }
 
-        return $toolName === "stop_conversation";
+        return $toolName === 'stop_conversation' || $this->agent->shouldStopAfterTools();
     }
 
     private function connectionId(): string
@@ -219,7 +238,7 @@ final class BidiAgentLoop
             $this->agent
                 ->model()
                 ->start(
-                    systemPrompt: $this->agent->systemPrompt(),
+                    systemPrompt: $this->agent->systemPromptText(),
                     tools: $this->agent->toolSpecs(),
                     messages: $this->agent->messages(),
                     options: $timeoutError->restartConfig,
@@ -246,9 +265,9 @@ final class BidiAgentLoop
     private function messageFromTranscript(
         BidiTranscriptStreamEvent $event,
     ): Message {
-        return new Message(
+        return new BidiContentMetadata('transcript', 'complete')->applyTo(new Message(
             role: $event->role === "assistant" ? Role::Assistant : Role::User,
             content: Message::user($event->text)->content,
-        );
+        ));
     }
 }

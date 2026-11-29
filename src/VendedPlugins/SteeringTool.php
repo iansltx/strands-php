@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\VendedPlugins;
 
 use Generator;
+use Strands\Agent\Agent;
 use Strands\Interrupt\InterruptException;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
@@ -38,6 +39,13 @@ final readonly class SteeringTool implements Tool
     /** @return Generator<int, \Strands\Tools\ToolStreamEvent, mixed, ToolResultBlock> */
     public function stream(ToolContext $context): Generator
     {
+        if (!$context->agent instanceof Agent) {
+            return new ToolResultBlock(
+                $context->toolUse->toolUseId,
+                'error',
+                [new TextBlock('This steering policy requires a request-response agent.')],
+            );
+        }
         $action = $this->handler->beforeToolAction(
             $context->agent,
             $context->toolUse,

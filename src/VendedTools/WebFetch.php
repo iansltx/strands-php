@@ -172,6 +172,9 @@ final class WebFetch
                 }
 
                 $analystModel = $model ?? $context->agent->auxModel();
+                if ($analystModel === null) {
+                    throw new WebFetchException('web_fetch: agentic mode requires an auxiliary model.');
+                }
 
                 ['contentType' => $contentType, 'text' => $bodyText] = self::fetchOnce(
                     $url,

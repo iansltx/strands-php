@@ -11,6 +11,18 @@ final class StateStore implements \JsonSerializable
     {
     }
 
+    /**
+     * @internal
+     * @param array<string, mixed> $state
+     */
+    public static function sharing(array &$state): self
+    {
+        $store = new self();
+        $store->state =& $state;
+
+        return $store;
+    }
+
     public function get(string $key, mixed $default = null): mixed
     {
         return $this->state[$key] ?? $default;

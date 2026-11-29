@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\VendedPlugins;
 
 use Strands\Agent\Agent;
+use Strands\Agent\LocalAgent;
 use Strands\Hooks\BeforeInvocationEvent;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\TextBlock;
@@ -396,7 +397,7 @@ final class AgentSkills implements Plugin, RuntimePlugin
             "SKILL.md";
     }
 
-    private function trackActivatedSkill(Agent $agent, string $skillName): void
+    private function trackActivatedSkill(LocalAgent $agent, string $skillName): void
     {
         $state = $this->pluginState($agent);
         $activated = $state["activated_skills"] ?? [];
@@ -419,7 +420,7 @@ final class AgentSkills implements Plugin, RuntimePlugin
     }
 
     /** @return array<string, mixed> */
-    private function pluginState(Agent $agent): array
+    private function pluginState(LocalAgent $agent): array
     {
         $state = $agent->appState->get($this->stateKey, []);
         if ($state === null) {
@@ -439,7 +440,7 @@ final class AgentSkills implements Plugin, RuntimePlugin
     }
 
     private function setPluginStateField(
-        Agent $agent,
+        LocalAgent $agent,
         string $key,
         mixed $value,
     ): void {

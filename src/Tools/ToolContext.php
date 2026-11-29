@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Tools;
 
-use Strands\Agent\Agent;
+use Strands\Agent\LocalAgent;
 use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
 use Strands\Agent\CancellationSignal;
@@ -18,7 +18,7 @@ final readonly class ToolContext
 {
     public function __construct(
         public ToolUseBlock $toolUse,
-        public Agent $agent,
+        public LocalAgent $agent,
         public StateStore $invocationState,
         public ?CancellationSignal $cancellationSignal = null,
         public ?InterruptState $interruptState = null,

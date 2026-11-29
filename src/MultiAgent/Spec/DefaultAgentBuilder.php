@@ -6,6 +6,7 @@ namespace Strands\MultiAgent\Spec;
 
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
+use Strands\Agent\LocalAgent;
 use Strands\Models\Model;
 use Strands\Plugins\InterventionPlugin;
 
@@ -13,7 +14,7 @@ use Strands\Plugins\InterventionPlugin;
 final class DefaultAgentBuilder
 {
     /** @param AgentSpec<mixed, mixed, mixed> $spec */
-    public static function build(AgentSpec $spec, Agent $parent): Agent
+    public static function build(AgentSpec $spec, LocalAgent $parent): Agent
     {
         $managed = $parent->contextManager()?->registeredTools() ?? [];
         $tools = [];
@@ -22,7 +23,8 @@ final class DefaultAgentBuilder
                 $tools[] = $tool;
             }
         }
-        $model = $spec->model ?? $parent->model();
+        $parentModel = $parent->model();
+        $model = $spec->model ?? ($parentModel instanceof Model ? $parentModel : $parent->auxModel());
         if (!$model instanceof Model && !is_string($model)) {
             throw new \InvalidArgumentException('A delegated model must be a Model or a Bedrock model ID.');
         }
@@ -38,10 +40,10 @@ final class DefaultAgentBuilder
             name: $spec->name ?? 'subagent',
             id: $spec->name ?? 'subagent',
             plugins: array_values(array_filter(
-                $parent->pluginRegistry()->all(),
+                $parent instanceof Agent ? $parent->pluginRegistry()->all() : [],
                 static fn (object $plugin): bool => $plugin instanceof InterventionPlugin,
             )),
-            callbackHandler: $parent->callbackHandler(),
+            callbackHandler: $parent instanceof Agent ? $parent->callbackHandler() : null,
             sandbox: $parent->sandbox(),
         ));
     }

@@ -469,6 +469,7 @@ final class CurrentAgentStopTest extends TestCase
         $inner = null;
         $siblingCalls = 0;
         $nested = FunctionTool::fromCallable(static function (ToolContext $context) use (&$inner, $immediate): string {
+            self::assertInstanceOf(Agent::class, $context->agent);
             $context->agent->cancel(message: 'outer stopped', afterCurrentTools: !$immediate);
             $outerSignal = $context->cancellationSignal;
             $inner = $context->agent->invoke('inner');

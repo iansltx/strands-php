@@ -83,7 +83,7 @@ use Strands\Tools\ToolContext;
 use Strands\Tools\ToolRegistry;
 use Strands\Tools\ToolStreamEvent;
 
-final class Agent implements AgentBase
+final class Agent implements AgentBase, LocalAgent
 {
     /** @var list<Message> */
     private array $messages;
@@ -390,6 +390,12 @@ final class Agent implements AgentBase
         return $this->systemPrompt;
     }
 
+    /** @return list<ContentBlock>|null */
+    public function systemPromptContent(): ?array
+    {
+        return is_string($this->systemPrompt) ? [new TextBlock($this->systemPrompt)] : $this->systemPrompt;
+    }
+
     /** @param string|list<ContentBlock>|null $systemPrompt */
     public function setSystemPrompt(string|array|null $systemPrompt): void
     {
@@ -413,6 +419,17 @@ final class Agent implements AgentBase
     public function toolRegistry(): ToolRegistry
     {
         return $this->toolRegistry;
+    }
+
+    /** @return list<string> */
+    public function toolNames(): array
+    {
+        return array_map(static fn (Tool $tool): string => $tool->name(), $this->toolRegistry->all());
+    }
+
+    public function hooks(): HookRegistry
+    {
+        return $this->hooks;
     }
 
     public function pluginRegistry(): PluginRegistry
@@ -859,16 +876,7 @@ final class Agent implements AgentBase
         array $input = [],
         bool $record = false,
     ): mixed {
-        $result = $this->callToolResult($name, $input, $record);
-        if ($result->status === 'error') {
-            $message = $result->content[0] ?? new TextBlock('Tool call failed.');
-            if ($message instanceof TextBlock) {
-                throw new ToolException($message->text, 0, $result->error);
-            }
-            throw new ToolException('Tool call failed.', 0, $result->error);
-        }
-
-        return $this->unwrapToolResult($result);
+        return DirectToolCalls::value($this, $name, $input, $record);
     }
 
     /** @param array<string, mixed> $input */
@@ -877,11 +885,7 @@ final class Agent implements AgentBase
         array $input = [],
         bool $record = false,
     ): ToolResultBlock {
-        $stream = $this->streamTool($name, $input, $record);
-        foreach ($stream as $_event) {
-        }
-
-        return $stream->getReturn();
+        return DirectToolCalls::result($this, $name, $input, $record);
     }
 
     /**
@@ -905,7 +909,13 @@ final class Agent implements AgentBase
         }
 
         try {
-            return yield from $this->streamRecordedTool($name, $input, $record);
+            return yield from DirectToolCalls::stream(
+                $this,
+                $name,
+                $input,
+                $this->interruptState,
+                $record ? $this->recordDirectToolCall(...) : null,
+            );
         } finally {
             if ($acquiredLock) {
                 $this->concurrency->releaseLock();
@@ -913,45 +923,11 @@ final class Agent implements AgentBase
         }
     }
 
-    /**
-     * @param array<string, mixed> $input
-     * @return Generator<int, ToolStreamEvent, mixed, ToolResultBlock>
-     */
-    private function streamRecordedTool(
-        string $name,
-        array $input,
-        bool $record,
-    ): Generator {
-        $normalizedName = $this->normalizeDirectToolName($name);
-        $tool = $this->toolRegistry->get($normalizedName);
-        if (!$tool instanceof Tool) {
-            throw new ToolException(
-                sprintf('Unknown tool "%s".', $normalizedName),
-            );
-        }
-
-        $toolUse = new ToolUseBlock(
-            $normalizedName,
-            bin2hex(random_bytes(8)),
-            $input,
-        );
-        $generator = $tool->stream(
-            new ToolContext($toolUse, $this, new StateStore(), null, $this->interruptState),
-        );
-        foreach ($generator as $event) {
-            if ($event instanceof ToolStreamEvent) {
-                yield $event;
-            }
-        }
-        $result = $generator->getReturn();
-
-        if ($record) {
-            $this->messages[] = $this->withMessageId(new Message(Role::Assistant, [$toolUse]));
-            $this->messages[] = $this->withMessageId(new Message(Role::User, [$result]));
-            $this->autoSyncSession();
-        }
-
-        return $result;
+    private function recordDirectToolCall(ToolUseBlock $toolUse, ToolResultBlock $result): void
+    {
+        $this->messages[] = $this->withMessageId(new Message(Role::Assistant, [$toolUse]));
+        $this->messages[] = $this->withMessageId(new Message(Role::User, [$result]));
+        $this->autoSyncSession();
     }
 
     public function takeSnapshot(): Snapshot
@@ -3060,22 +3036,6 @@ final class Agent implements AgentBase
         );
     }
 
-    private function normalizeDirectToolName(string $name): string
-    {
-        $tool = $this->toolRegistry->get($name);
-        if ($tool instanceof Tool) {
-            return $tool->name();
-        }
-
-        $alternate = str_replace('_', '-', $name);
-        $tool = $this->toolRegistry->get($alternate);
-        if ($tool instanceof Tool) {
-            return $tool->name();
-        }
-
-        return $name;
-    }
-
     private function openInvocation(mixed $idempotencyToken): InvocationBegin
     {
         $begin = $this->concurrency->begin($idempotencyToken);
@@ -3164,23 +3124,6 @@ final class Agent implements AgentBase
         $this->invocationCancellation = null;
         $this->activeInvocationState = null;
         $this->activeInvocationContext = null;
-    }
-
-    private function unwrapToolResult(ToolResultBlock $result): mixed
-    {
-        if (count($result->content) !== 1) {
-            return $result->content;
-        }
-
-        $block = $result->content[0];
-        if ($block instanceof TextBlock) {
-            return $block->text;
-        }
-        if ($block instanceof JsonBlock) {
-            return $block->json;
-        }
-
-        return $block;
     }
 
     /**

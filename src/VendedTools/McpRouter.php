@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Strands\VendedTools;
 
 use Generator;
-use Strands\Agent\Agent;
+use Strands\Agent\LocalAgent;
 use Strands\Mcp\McpClient;
 use Strands\Mcp\McpTool;
 use Strands\Mcp\McpToolResult;
@@ -53,7 +53,7 @@ final class McpRouter implements Tool
     /** Marker returned by a successful disconnect. */
     private const DISCONNECTED_MESSAGE = 'Successfully disconnected';
 
-    /** @var \WeakMap<Agent, array<string, McpClient>> */
+    /** @var \WeakMap<LocalAgent, array<string, McpClient>> */
     private \WeakMap $connections;
 
     public function __construct(private readonly McpRouterConfig $config)
@@ -191,7 +191,7 @@ final class McpRouter implements Tool
      * @param array<string, mixed> $input
      * @return list<ContentBlock>
      */
-    private function dispatch(McpRouterCommand $command, array $input, Agent $agent): array
+    private function dispatch(McpRouterCommand $command, array $input, LocalAgent $agent): array
     {
         if ($command === McpRouterCommand::ListConnections) {
             $ids = array_keys($this->connectionsFor($agent));
@@ -252,7 +252,7 @@ final class McpRouter implements Tool
      * never registered, mirroring the upstream ordering that avoids the awaits a race would
      * otherwise open up.
      */
-    private function connect(Agent $agent, string $serverName, string $connectionId): string
+    private function connect(LocalAgent $agent, string $serverName, string $connectionId): string
     {
         if (!array_key_exists($serverName, $this->config->servers)) {
             throw new McpRouterToolError(
@@ -412,7 +412,7 @@ final class McpRouter implements Tool
     }
 
     /** @return array<string, McpClient> */
-    private function connectionsFor(Agent $agent): array
+    private function connectionsFor(LocalAgent $agent): array
     {
         if (!isset($this->connections[$agent])) {
             return [];

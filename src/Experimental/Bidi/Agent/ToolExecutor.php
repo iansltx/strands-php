@@ -5,8 +5,6 @@ declare(strict_types=1);
 namespace Strands\Experimental\Bidi\Agent;
 
 use Generator;
-use Strands\Agent\Agent as StandardAgent;
-use Strands\Agent\AgentConfig;
 use Strands\Agent\StateStore;
 use Strands\Experimental\Bidi\Types\BidiOutputEvent;
 use Strands\Experimental\Bidi\Types\BidiToolResultEvent;
@@ -16,8 +14,6 @@ use Strands\Experimental\Hooks\BidiBeforeToolCallEvent;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
-use Strands\Models\Model;
-use Strands\Models\StreamOptions;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolContext;
 use Strands\Tools\ToolStreamEvent;
@@ -99,8 +95,9 @@ final class ToolExecutor
             $generator = $selectedTool->stream(
                 new ToolContext(
                     $toolUse,
-                    $this->contextAgent($agent),
+                    $agent,
                     $invocationState,
+                    $agent->currentCancellationSignal(),
                 ),
             );
             foreach ($generator as $toolEvent) {
@@ -137,70 +134,6 @@ final class ToolExecutor
 
             return $result;
         }
-    }
-
-    private function contextAgent(BidiAgent $agent): StandardAgent
-    {
-        $model = new class ($agent->model()->config()) extends Model {
-            /** @param array<string, mixed> $config */
-            public function __construct(array $config)
-            {
-                parent::__construct($config);
-            }
-
-            public function stream(
-                array $messages,
-                ?StreamOptions $options = null,
-            ): iterable {
-                return [];
-            }
-        };
-        $config = new AgentConfig(
-            model: $model,
-            messages: $agent->messages(),
-            tools: $agent->toolRegistry()->all(),
-            systemPrompt: $agent->systemPrompt(),
-            name: $agent->name,
-            id: $agent->id,
-            description: $agent->description,
-        );
-
-        $reflection = new \ReflectionClass(StandardAgent::class);
-        /** @var StandardAgent $contextAgent */
-        $contextAgent = $reflection->newInstanceWithoutConstructor();
-        $this->setAgentProperty($contextAgent, "config", $config);
-        $this->setAgentProperty($contextAgent, "model", $model);
-        $this->setAgentProperty(
-            $contextAgent,
-            "toolRegistry",
-            $agent->toolRegistry(),
-        );
-        $this->setAgentProperty($contextAgent, "messages", $agent->messages());
-        $this->setAgentProperty(
-            $contextAgent,
-            "systemPrompt",
-            $agent->systemPrompt(),
-        );
-        $this->setAgentProperty(
-            $contextAgent,
-            "appState",
-            new StateStore($agent->state),
-        );
-        $this->setAgentProperty($contextAgent, "modelState", new StateStore());
-
-        return $contextAgent;
-    }
-
-    private function setAgentProperty(
-        StandardAgent $agent,
-        string $property,
-        mixed $value,
-    ): void {
-        $reflectionProperty = new \ReflectionProperty(
-            StandardAgent::class,
-            $property,
-        );
-        $reflectionProperty->setValue($agent, $value);
     }
 
     private function errorResult(
