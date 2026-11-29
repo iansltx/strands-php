@@ -28,7 +28,7 @@ use Strands\Support\Json;
 use Strands\Tools\ToolSpec;
 
 /** Nova Sonic with continuous PCM input, transcripts, and native tool events. */
-final class BedrockNovaSonicModel implements RestartableBidiModel
+final class BedrockNovaSonicModel implements RestartableBidiModel, AudioCapable
 {
     private const array TEXT_CONFIG = ['mediaType' => 'text/plain'];
     private const array JSON_CONFIG = ['mediaType' => 'application/json'];
@@ -77,6 +77,11 @@ final class BedrockNovaSonicModel implements RestartableBidiModel
     public function modelId(): string
     {
         return $this->model;
+    }
+
+    public function audioConfiguration(): AudioConfiguration
+    {
+        return AudioConfiguration::pcm($this->inputSampleRate, $this->outputSampleRate);
     }
 
     public function connectionConfig(): ConnectionConfig

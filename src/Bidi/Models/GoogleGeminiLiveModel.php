@@ -26,7 +26,7 @@ use Strands\Support\Media;
 use Strands\Tools\ToolSpec;
 
 /** Gemini Live with native WebSocket input, tool results, and session resumption. */
-final class GoogleGeminiLiveModel implements RestartableBidiModel
+final class GoogleGeminiLiveModel implements RestartableBidiModel, AudioCapable
 {
     private const string ENDPOINT = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
@@ -69,6 +69,11 @@ final class GoogleGeminiLiveModel implements RestartableBidiModel
     public function modelId(): string
     {
         return $this->model;
+    }
+
+    public function audioConfiguration(): AudioConfiguration
+    {
+        return AudioConfiguration::pcm($this->inputSampleRate, $this->outputSampleRate);
     }
 
     public function connectionConfig(): ConnectionConfig

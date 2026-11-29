@@ -52,6 +52,24 @@ Pass a `.cedar` policy path to the harness `interventions` option, or create `St
 
 For temporal policies, pass `Strands\VendedInterventions\Dogwood\DogwoodAuthorization` to `AgentConfig::interventions`. Install `dogwood-aws==1.2.0` in a Python environment. Set `STRANDS_DOGWOOD_PYTHON` to the interpreter path when it differs from `python3`. The handler records tool requests and outcomes in the Dogwood engine for subsequent policy decisions.
 
+### Bidi terminal and audio
+
+Pass console streams to a configured `Strands\Bidi\Agent\BidiAgent` to type messages and see streamed responses.
+
+```php
+$console = new \Strands\Bidi\IO\ConsoleIO();
+$agent->run([$console->input()], [$console->output()]);
+```
+
+For microphone and speaker streams, install the PortAudio system library and `PyAudio>=0.2,<0.3` in a Python environment. Set `STRANDS_AUDIO_PYTHON` to its interpreter path when it differs from `python3`. The streams use the configured model's PCM rates and clear queued playback when the user interrupts.
+
+```php
+$audio = new \Strands\Bidi\IO\AudioIO();
+$agent->run([$audio->input()], [$audio->output()]);
+```
+
+To enable echo cancellation, noise suppression, and automatic gain control, install `numpy>=2,<3` and `pywebrtc-audio>=0.2,<0.3` in the same environment and pass `new AudioIOConfig(audioProcessor: true)` to `AudioIO`.
+
 ## Quality gates
 
 ```sh

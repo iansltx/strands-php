@@ -28,7 +28,7 @@ use Strands\Support\Media;
 use Strands\Tools\ToolSpec;
 
 /** OpenAI Realtime sessions using the provider's bidirectional WebSocket protocol. */
-final class OpenAIRealtimeModel implements RestartableBidiModel
+final class OpenAIRealtimeModel implements RestartableBidiModel, AudioCapable
 {
     public const string DEFAULT_MODEL = 'gpt-realtime';
     private const string ENDPOINT = 'wss://api.openai.com/v1/realtime';
@@ -81,6 +81,24 @@ final class OpenAIRealtimeModel implements RestartableBidiModel
     public function modelId(): string
     {
         return $this->model;
+    }
+
+    public function audioConfiguration(): AudioConfiguration
+    {
+        $session = $this->sessionConfig(null, []);
+        return new AudioConfiguration(self::audioStream($session, 'input'), self::audioStream($session, 'output'));
+    }
+
+    /** @param array<string, mixed> $session */
+    private static function audioStream(array $session, string $direction): AudioStreamConfig
+    {
+        $format = $session['audio'][$direction]['format'] ?? null;
+        $type = is_array($format) ? ($format['type'] ?? null) : null;
+        $rate = is_array($format) ? ($format['rate'] ?? null) : null;
+        return new AudioStreamConfig(
+            is_string($type) && $type !== 'audio/pcm' ? $type : 'pcm',
+            is_int($rate) ? $rate : self::SAMPLE_RATE,
+        );
     }
 
     public function connectionConfig(): ConnectionConfig

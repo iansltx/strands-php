@@ -37,7 +37,7 @@ use Strands\Support\Media;
 use Strands\Tools\ToolSpec;
 
 /** OpenAI Live audio sessions with Responses delegation and saved-session forks. */
-final class OpenAILiveModel implements RestartableBidiModel
+final class OpenAILiveModel implements RestartableBidiModel, AudioCapable
 {
     private const string ENDPOINT = 'wss://api.openai.com/v1/live/sessions';
 
@@ -89,6 +89,11 @@ final class OpenAILiveModel implements RestartableBidiModel
     public function modelId(): string
     {
         return $this->model;
+    }
+
+    public function audioConfiguration(): AudioConfiguration
+    {
+        return AudioConfiguration::pcm($this->sampleRate, $this->sampleRate);
     }
 
     public function connectionConfig(): ConnectionConfig
