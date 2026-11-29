@@ -156,7 +156,7 @@ final class Harness
     ): Agent {
         $values = $options->toArray();
         $plugins = self::plugins($values, $options, $consumerPlugins, $interventionAsk);
-        $builtins = self::builtinTools($selection, $analyst, $programmaticRuntime ?? new MontyRuntime(), $webSearch);
+        $builtins = self::builtinTools($selection, $model, $analyst, $programmaticRuntime ?? new MontyRuntime(), $webSearch);
         $subagent = $selection['subagent'];
         if ($subagent !== false) {
             $depth = $subagent instanceof \stdClass ? ($subagent->maxDepth ?? null) : null;
@@ -208,6 +208,8 @@ final class Harness
             ['plugins', false, self::pluginTools($consumerPlugins)],
             ['memory', false, $memory?->tools() ?? []],
         );
+        $agentTools = [...array_values($builtins), ...$tools];
+        $subagentTool = array_find($agentTools, static fn (mixed $tool): bool => $tool instanceof Tool && $tool->name() === 'subagent');
         [$session, $sessionStorage] = self::session($child === null ? $options->session() : false, $storage);
         $description = $values['description'] ?? null;
         $id = $values['id'] ?? 'agent';
@@ -218,7 +220,7 @@ final class Harness
         }
         $configuration = [
             'model' => $model,
-            'tools' => [...array_values($builtins), ...$tools],
+            'tools' => $agentTools,
             'systemPrompt' => $child === null ? self::systemPrompt($options) : Prompt::buildSystemPrompt(
                 is_string($child->instructions) ? $child->instructions : null,
             ),
@@ -238,7 +240,7 @@ final class Harness
             'memoryManager' => $memory,
             'checkpointing' => $child === null && ($values['checkpointing'] ?? false) === true,
             'sandbox' => $sandbox,
-            'backgroundTasks' => self::backgroundTasks($values['backgroundTasks'] ?? true, $builtins['subagent'] ?? null),
+            'backgroundTasks' => self::backgroundTasks($values['backgroundTasks'] ?? true, $subagentTool instanceof Tool ? $subagentTool : null),
             'interventions' => [],
         ];
 
@@ -446,6 +448,9 @@ final class Harness
                 $requested instanceof \stdClass => $requested->{$name} ?? $requested->{'*'} ?? true,
                 default => true,
             };
+            if ($name === 'subagent' && $choice instanceof \stdClass && ($choice->maxDepth ?? null) === 0) {
+                $choice = false;
+            }
             $selected[$name] = $choice instanceof \stdClass || ($name === 'web_search' && $choice === 'exa')
                 ? $choice : $choice === true;
         }
@@ -479,8 +484,13 @@ final class Harness
      * @param 'native'|'agentcore'|'exa'|null $webSearch
      * @return array<string, Tool>
      */
-    private static function builtinTools(array $selection, Model $webFetchModel, ProgrammaticRuntime $runtime, ?string $webSearch): array
-    {
+    private static function builtinTools(
+        array $selection,
+        Model $model,
+        Model $webFetchModel,
+        ProgrammaticRuntime $runtime,
+        ?string $webSearch,
+    ): array {
         $tools = [];
         foreach ($selection as $name => $option) {
             if ($option === false) {
@@ -491,7 +501,7 @@ final class Harness
             $transport = $settings['transport'] ?? 'curl';
             $tool = match ($name) {
                 'shell' => Shell::make(description: is_string($description) ? $description : Shell::DESCRIPTION),
-                'read' => Read::create(media: ($settings['media'] ?? true) === true),
+                'read' => Read::create(media: ($settings['media'] ?? ModelResolver::supportsMedia($model)) === true),
                 'write' => Write::create(),
                 'edit' => Edit::create(),
                 'web_fetch' => WebFetch::make($webFetchModel, is_string($transport) ? $transport : 'curl'),

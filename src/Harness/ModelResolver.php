@@ -17,6 +17,8 @@ use Strands\Models\ModelMetadata;
 use Strands\Models\OllamaModel;
 use Strands\Models\OpenAIResponsesModel;
 use Strands\Models\Routing\ModelRouter;
+use Strands\Models\Routing\RoutingCandidate;
+use Strands\Plugins\ModelDecorator;
 
 final class ModelResolver
 {
@@ -98,6 +100,29 @@ final class ModelResolver
         return self::webSearchKind($model) !== null;
     }
 
+    public static function supportsThinking(string|Model|null $model = null): bool
+    {
+        if ($model instanceof Model) {
+            return true;
+        }
+        [$provider, $id] = self::split($model ?? Defaults::DEFAULT_MODEL);
+
+        return self::effortLevels($provider, $id, self::bedrockFamily($id)) !== [];
+    }
+
+    /** @internal Whether the harness read tool can return media for every possible model. */
+    public static function supportsMedia(Model $model): bool
+    {
+        while ($model instanceof ModelDecorator) {
+            $model = $model->innerModel();
+        }
+        if ($model instanceof ModelRouter) {
+            return array_all($model->candidates(), static fn (RoutingCandidate $candidate): bool => self::supportsMedia($candidate->model));
+        }
+
+        return !$model instanceof BedrockModel || !str_starts_with(self::bedrockFamily($model->modelId() ?? ''), 'openai.');
+    }
+
     /** @return 'native'|'agentcore'|null */
     public static function webSearchKind(string|Model|null $model = null): ?string
     {
@@ -154,19 +179,7 @@ final class ModelResolver
 
     private static function effort(string $provider, string $id, string $family, string $effort): ?string
     {
-        $levels = match ($provider) {
-            'bedrock' => self::bedrockLevels($family),
-            'anthropic' => self::claudeThinkingMode($id) === null ? [] : self::CLAUDE_LEVELS,
-            'bedrock-mantle' => str_starts_with($id, 'google.gemma-4-') ? ['none', 'high'] : self::OPENAI_LEVELS,
-            'openai' => self::OPENAI_LEVELS,
-            'google' => match (true) {
-                str_starts_with($id, 'gemini-3.1-flash-lite-image') => ['minimal', 'high'],
-                preg_match('/^gemini-(?:3\.6-flash|3\.5-flash|3-flash-preview|robotics-er-2-preview)/', $id) === 1
-                    => ['minimal', ...self::BASIC_LEVELS],
-                default => self::BASIC_LEVELS,
-            },
-            default => [],
-        };
+        $levels = self::effortLevels($provider, $id, $family);
         if ($effort === 'off') {
             return in_array('none', $levels, true) ? 'none' : null;
         }
@@ -186,6 +199,24 @@ final class ModelResolver
         }
 
         return $effort;
+    }
+
+    /** @return list<string> */
+    private static function effortLevels(string $provider, string $id, string $family): array
+    {
+        return match ($provider) {
+            'bedrock' => self::bedrockLevels($family),
+            'anthropic' => self::claudeThinkingMode($id) === null ? [] : self::CLAUDE_LEVELS,
+            'bedrock-mantle' => str_starts_with($id, 'google.gemma-4-') ? ['none', 'high'] : self::OPENAI_LEVELS,
+            'openai' => self::OPENAI_LEVELS,
+            'google' => match (true) {
+                str_starts_with($id, 'gemini-3.1-flash-lite-image') => ['minimal', 'high'],
+                preg_match('/^gemini-(?:3\.6-flash|3\.5-flash|3-flash-preview|robotics-er-2-preview)/', $id) === 1
+                    => ['minimal', ...self::BASIC_LEVELS],
+                default => self::BASIC_LEVELS,
+            },
+            default => [],
+        };
     }
 
     private static function bedrockFamily(string $id): string

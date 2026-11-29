@@ -6,6 +6,7 @@ namespace Strands\Tests\Unit;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\ConcurrentInvocationMode;
 use Strands\ContextManager\ContextManager;
@@ -19,10 +20,14 @@ use Strands\Memory\MemoryStore;
 use Strands\Memory\MemoryStoreConfig;
 use Strands\Memory\SearchOptions;
 use Strands\Messages\CachePointBlock;
+use Strands\Messages\ImageBlock;
 use Strands\Messages\StopReason;
+use Strands\Messages\TextBlock;
 use Strands\Models\AnthropicModel;
+use Strands\Models\BedrockModel;
 use Strands\Models\CacheConfig;
 use Strands\Models\OpenAIResponsesModel;
+use Strands\Models\Routing\ModelRouter;
 use Strands\Sandbox\Sandbox;
 use Strands\Storage\InMemoryStorage;
 use Strands\Storage\LocalFileStorage;
@@ -141,6 +146,84 @@ final class CurrentHarnessAssemblyTest extends TestCase
         self::assertStringContainsString('Background task dispatched', Json::encode($agent->messages()));
         self::assertStringContainsString('manage_work', Json::encode($agent->messages()));
         self::assertStringContainsString('child answer', Json::encode($agent->messages()));
+    }
+
+    public function testZeroSubagentDepthDisablesTheBuiltIn(): void
+    {
+        $agent = Harness::create(Config::define([
+            'builtinTools' => ['*' => false, 'subagent' => ['maxDepth' => 0]],
+            'builtinPlugins' => [], 'skills' => false, 'memory' => false, 'session' => false, 'contextManager' => false,
+        ]), new ScriptedModel([Events::text('done')]));
+
+        self::assertSame(['manage_background_task'], $agent->toolNames());
+        self::assertSame('done', $agent->invoke('continue')->text());
+    }
+
+    public function testSupportsThinkingUsesTheHarnessEffortCapabilities(): void
+    {
+        self::assertTrue(ModelResolver::supportsThinking());
+        self::assertTrue(ModelResolver::supportsThinking('bedrock/us.openai.gpt-6-astra'));
+        self::assertTrue(ModelResolver::supportsThinking('google/gemini-3.5-flash'));
+        self::assertTrue(ModelResolver::supportsThinking(new ScriptedModel([])));
+        self::assertFalse(ModelResolver::supportsThinking('bedrock/amazon.nova-micro-v1:0'));
+        self::assertFalse(ModelResolver::supportsThinking('ollama/llama3.1'));
+    }
+
+    public function testConsumerSuppliedSubagentRunsInTheBackground(): void
+    {
+        $model = new AgenticScriptedModel([Events::toolUse('subagent', 'child', '{}'), Events::text('parent answer')]);
+        $custom = new FunctionTool('subagent', 'Return a delegated result.', [], static fn (): string => 'custom answer');
+        $agent = Harness::create(Config::define([
+            'builtinTools' => [], 'builtinPlugins' => [], 'skills' => false, 'memory' => false, 'session' => false,
+            'contextManager' => false, 'agentConfig' => ['backgroundTasks' => ['never' => ['*', 'subagent']]],
+        ]), $model, tools: [$custom]);
+
+        self::assertSame('parent answer', $agent->invoke('delegate')->text());
+        self::assertStringContainsString('Background task dispatched', Json::encode($agent->messages()));
+        self::assertStringContainsString('custom answer', Json::encode($agent->messages()));
+    }
+
+    /** @return iterable<string, array{string, ?bool, bool}> */
+    public static function readMediaModes(): iterable
+    {
+        yield 'model identifier' => ['identifier', null, false];
+        yield 'preconfigured model' => ['configured', null, false];
+        yield 'one incompatible router candidate' => ['router', null, false];
+        yield 'explicit opt-in' => ['identifier', true, true];
+        yield 'general model' => ['general', null, true];
+    }
+
+    #[DataProvider('readMediaModes')]
+    public function testReadDefaultsMediaFromTheModelsItMayCall(string $kind, ?bool $media, bool $returnsImage): void
+    {
+        $modelId = 'us.openai.gpt-6-astra';
+        $bedrock = new BedrockModel($modelId, region: 'us-east-1');
+        $general = new ScriptedModel([]);
+        $model = match ($kind) {
+            'configured' => $bedrock,
+            'router' => new ModelRouter([$general, $bedrock]),
+            'general' => $general,
+            default => null,
+        };
+        $directory = $this->createMock(Sandbox::class);
+        $directory->method('getTools')->willReturn([]);
+        $image = "\x89PNG\r\n\x1a\n";
+        $path = '/workspace/diagram.png';
+        $directory->expects(self::once())->method('readFile')->with($path)->willReturn($image);
+        $agent = Harness::create(Config::define([
+            'model' => 'bedrock/' . $modelId,
+            'builtinTools' => ['*' => false, 'read' => $media === null ? true : ['media' => $media]],
+            'builtinPlugins' => [], 'skills' => false, 'memory' => false, 'session' => false, 'contextManager' => false,
+        ]), $model, sandbox: $directory);
+
+        $result = $agent->callToolResult('read', ['path' => $path]);
+        self::assertSame('success', $result->status);
+        if ($returnsImage) {
+            self::assertEquals(new ImageBlock('png', ['bytes' => $image]), $result->content[0]);
+        } else {
+            self::assertInstanceOf(TextBlock::class, $result->content[0]);
+            self::assertStringContainsString('cannot view image files', $result->content[0]->text);
+        }
     }
 
     public function testHarnessMemoryUsesTheFetchAnalystAndPersistsAtTheConfiguredDirectory(): void
