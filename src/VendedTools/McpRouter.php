@@ -7,7 +7,6 @@ namespace Strands\VendedTools;
 use Generator;
 use Strands\Agent\LocalAgent;
 use Strands\Mcp\McpClient;
-use Strands\Mcp\McpTool;
 use Strands\Mcp\McpToolResult;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
@@ -56,9 +55,13 @@ final class McpRouter implements Tool
     /** @var \WeakMap<LocalAgent, array<string, McpClient>> */
     private \WeakMap $connections;
 
+    /** @var \WeakMap<McpClient, array<array-key, true>> */
+    private \WeakMap $listedTools;
+
     public function __construct(private readonly McpRouterConfig $config)
     {
         $this->connections = new \WeakMap();
+        $this->listedTools = new \WeakMap();
     }
 
     /**
@@ -234,11 +237,12 @@ final class McpRouter implements Tool
                 throw new McpRouterToolError("`tool_name` is required for command='call_tool'");
             }
 
-            return $this->callTool($client, $toolName, $input['arguments'] ?? null);
+            return $this->callTool($client, $connectionId, $toolName, $input['arguments'] ?? null);
         }
 
         // Disconnect. The map value is an array copy, so the eviction is written back.
         unset($connections[$connectionId]);
+        unset($this->listedTools[$client]);
         $this->connections[$agent] = $connections;
         $this->stopClient($client);
 
@@ -337,24 +341,17 @@ final class McpRouter implements Tool
     private function listTools(McpClient $client): array
     {
         $specs = [];
-        $paginationToken = null;
-        do {
-            $page = $client->listToolsPage($paginationToken);
-            foreach ($page->all() as $tool) {
-                if (!$tool instanceof McpTool) {
-                    continue;
-                }
-
-                $spec = $tool->toArray();
-                $spec['name'] = $tool->name;
-                $spec['description'] = $tool->description !== ''
-                    ? $tool->description
-                    : sprintf('Tool which performs %s', $tool->name);
-                $specs[] = $spec;
-            }
-
-            $paginationToken = $page->paginationToken();
-        } while ($paginationToken !== null);
+        $names = [];
+        foreach ($client->listTools() as $tool) {
+            $spec = $tool->toArray();
+            $spec['name'] = $tool->name;
+            $spec['description'] = $tool->description !== ''
+                ? $tool->description
+                : sprintf('Tool which performs %s', $tool->name);
+            $specs[] = $spec;
+            $names[$tool->name] = true;
+        }
+        $this->listedTools[$client] = $names;
 
         return $specs;
     }
@@ -367,8 +364,18 @@ final class McpRouter implements Tool
      *
      * @return list<ContentBlock>
      */
-    private function callTool(McpClient $client, string $toolName, mixed $arguments): array
+    private function callTool(McpClient $client, string $connectionId, string $toolName, mixed $arguments): array
     {
+        if (!isset($this->listedTools[$client][$toolName])) {
+            $this->listTools($client);
+            if (!isset($this->listedTools[$client][$toolName])) {
+                throw new McpRouterToolError(sprintf(
+                    'Tool %s is unavailable on connection %s. Call list_tools to see the tools you can call.',
+                    var_export($toolName, true),
+                    var_export($connectionId, true),
+                ));
+            }
+        }
         if (!is_array($arguments)) {
             $arguments = [];
         }

@@ -17,6 +17,7 @@ use Strands\Agent\AgentConfig;
 use Strands\Agent\StateStore;
 use Strands\Mcp\McpClientConfig;
 use Strands\Mcp\McpResolvedServerConfig;
+use Strands\Mcp\McpToolFilter;
 use Strands\Mcp\McpTransport;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\StopReason;
@@ -524,7 +525,7 @@ final class UpstreamVendedToolsRound2Test extends TestCase
     public function testMcpRouterSurfacesPerServerCallFailures(): void
     {
         $transport = self::mcpTransport([
-            'tools/list' => ['tools' => []],
+            'tools/list' => ['tools' => [['name' => 'boom']]],
             'tools/call' => [
                 'content' => [['type' => 'text', 'text' => 'upstream exploded']],
                 'isError' => true,
@@ -553,6 +554,35 @@ final class UpstreamVendedToolsRound2Test extends TestCase
             "Error: `tool_name` is required for command='call_tool'",
             self::assertText($missing, 0)->text,
         );
+    }
+
+    public function testMcpRouterChecksCallsAgainstTheFilteredListAndRefreshesUnknownNames(): void
+    {
+        $transport = self::mcpTransport([
+            'tools/list' => [
+                ['tools' => [['name' => 'public_read'], ['name' => 'private_write']]],
+                ['tools' => [['name' => 'public_read'], ['name' => 'public_new'], ['name' => 'private_write']]],
+            ],
+            'tools/call' => ['content' => [['type' => 'text', 'text' => 'ok']]],
+        ]);
+        $router = McpRouter::make(new McpRouterConfig([
+            'docs' => new McpResolvedServerConfig('docs', $transport, new McpClientConfig(
+                toolFilter: McpToolFilter::allow(['public_*']),
+                useServerDiscovery: false,
+            )),
+        ]));
+        $agent = new Agent(new AgentConfig(model: new ScriptedModel([])));
+        $this->connect($router, 'docs', 'docs-connection', $agent);
+        $common = ['command' => 'call_tool', 'connection_id' => 'docs-connection'];
+        $denied = $this->runRouter($router, $common + ['tool_name' => 'private_write'], $agent);
+        self::assertSame('error', $denied->status);
+        self::assertStringContainsString("Tool 'private_write' is unavailable on connection 'docs-connection'", self::assertText($denied, 0)->text);
+        self::assertSame(['initialize', 'tools/list'], array_column($transport->requests, 'method'));
+
+        self::assertSame('ok', self::assertText($this->runRouter($router, $common + ['tool_name' => 'public_read'], $agent), 0)->text);
+        self::assertSame('ok', self::assertText($this->runRouter($router, $common + ['tool_name' => 'public_new'], $agent), 0)->text);
+        self::assertSame(['initialize', 'tools/list', 'tools/call', 'tools/list', 'tools/call'], array_column($transport->requests, 'method'));
+        self::assertSame('public_new', self::toolsCallParams($transport, 1)['name']);
     }
 
     public function testMcpRouterDrivesARealAgentLoop(): void
