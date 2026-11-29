@@ -9,6 +9,8 @@ declare(strict_types=1);
 
 namespace Strands\Harness;
 
+use Amp\Future;
+use Strands\Agent\Agent;
 use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\Harness\Internal\Paths;
 use Strands\Memory\MemoryManager;
@@ -28,13 +30,27 @@ final readonly class Options
     {
     }
 
-    /** @param array<string, string>|null $environment */
-    public static function fromConfig(Config $config, ?string $baseDir = null, ?array $environment = null): self
-    {
+    /**
+     * @param array<string, string>|null $environment
+     * @param (callable(\stdClass, string): mixed)|null $moduleResolver
+     */
+    public static function fromConfig(
+        Config $config,
+        ?string $baseDir = null,
+        ?array $environment = null,
+        ?callable $moduleResolver = null,
+    ): self {
         $data = $config->jsonSerialize();
-        self::rejectReferences($data);
+        if ($moduleResolver === null) {
+            self::rejectReferences($data);
+        }
         $paths = new Paths($baseDir, $environment);
         $options = get_object_vars($data->agentConfig);
+        if ($moduleResolver !== null) {
+            foreach (get_object_vars($data->agentConfigModules) as $key => $reference) {
+                $options[$key] = $moduleResolver($reference, $paths->baseDir());
+            }
+        }
         foreach (['name', 'model', 'effort', 'contextManager'] as $key) {
             $options[$key] = $data->{$key};
         }
@@ -76,6 +92,12 @@ final readonly class Options
                     ? $paths->resolve(trim($value)) : $value,
                 $interventions,
             );
+        }
+        if ($moduleResolver !== null) {
+            self::resolveRuntimeModules($options, $data, $paths, $moduleResolver);
+            array_push($interventions, ...self::loadModules($data->interventionModules, $paths, $moduleResolver));
+        }
+        if ($interventions !== []) {
             $options['interventions'] = count($interventions) === 1 ? $interventions[0] : $interventions;
         }
         $mcpServers = self::mcpServers($data->mcpServers, $paths);
@@ -84,6 +106,70 @@ final readonly class Options
         }
 
         return new self($options, $paths->baseDir());
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     * @param callable(\stdClass, string): mixed $resolve
+     */
+    private static function resolveRuntimeModules(array &$options, \stdClass $data, Paths $paths, callable $resolve): void
+    {
+        $base = $paths->baseDir();
+        if ($data->modelModule !== null) {
+            $options['model'] = $resolve($data->modelModule, $base) ?? $options['model'];
+        }
+        if ($data->sandbox !== null) {
+            $options['sandbox'] = $resolve($data->sandbox, $base);
+        }
+        $tools = self::loadModules($data->tools, $paths, $resolve);
+        foreach (self::loadModules($data->subagents, $paths, $resolve, invoke: true) as $agent) {
+            if (!$agent instanceof Agent) {
+                throw new \InvalidArgumentException('Subagent modules must export agents or agent factories.');
+            }
+            $tools[] = $agent->asTool();
+        }
+        if ($tools !== []) {
+            $options['tools'] = $tools;
+        }
+        $plugins = self::loadModules($data->plugins, $paths, $resolve);
+        if ($plugins !== []) {
+            $options['plugins'] = $plugins;
+        }
+        if ($data->memory !== false) {
+            $stores = self::loadModules($data->memoryStores, $paths, $resolve);
+            if ($stores !== []) {
+                $options['memoryStores'] = $stores;
+            }
+        }
+        $builtins = $options['builtinTools'] ?? null;
+        if (
+            $builtins instanceof \stdClass && ($builtins->web_fetch ?? null) instanceof \stdClass &&
+            ($builtins->web_fetch->model ?? null) instanceof \stdClass
+        ) {
+            $builtins->web_fetch->model = $resolve($builtins->web_fetch->model, $base);
+        }
+    }
+
+    /**
+     * @param list<\stdClass> $references
+     * @param callable(\stdClass, string): mixed $resolve
+     * @return list<mixed>
+     */
+    private static function loadModules(array $references, Paths $paths, callable $resolve, bool $invoke = false): array
+    {
+        $values = [];
+        foreach ($references as $reference) {
+            $value = $resolve($reference, $paths->baseDir());
+            if ($invoke && is_callable($value)) {
+                $value = $value();
+                if ($value instanceof Future) {
+                    $value = $value->await();
+                }
+            }
+            array_push($values, ...(is_array($value) && array_is_list($value) ? $value : [$value]));
+        }
+
+        return $values;
     }
 
     /**

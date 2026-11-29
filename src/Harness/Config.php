@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Harness;
 
 use Strands\Harness\Internal\ConfigValidator;
+use Strands\Harness\Internal\PhpModuleResolver;
 
 /**
  * Immutable portable harness definition at Defaults::UPSTREAM_REVISION.
@@ -99,5 +100,19 @@ final readonly class Config implements \JsonSerializable
     public function toOptions(?string $baseDir = null, ?array $environment = null): Options
     {
         return Options::fromConfig($this, $baseDir, $environment);
+    }
+
+    /**
+     * Resolve executable references from a trusted configuration.
+     *
+     * Native .php files return a default value or an array of named exports. Supply a
+     * resolver to map other module references to SDK objects available to the process.
+     *
+     * @param (callable(\stdClass, string): mixed)|null $moduleResolver Receives a reference and the absolute project directory.
+     * @param array<string, string>|null $environment
+     */
+    public function toRuntimeOptions(?string $baseDir = null, ?callable $moduleResolver = null, ?array $environment = null): Options
+    {
+        return Options::fromConfig($this, $baseDir, $environment, $moduleResolver ?? new PhpModuleResolver());
     }
 }

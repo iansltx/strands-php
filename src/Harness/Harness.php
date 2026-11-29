@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Harness;
 
+use ReflectionClass;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentBase;
 use Strands\Agent\AgentConfig;
@@ -17,9 +18,11 @@ use Strands\Harness\Tools\ProgrammaticToolCaller;
 use Strands\Harness\Tools\WebFetch;
 use Strands\Harness\Tools\WebSearch;
 use Strands\Harness\Internal\Paths;
+use Strands\Harness\Internal\RecallOnlyMemoryStore;
 use Strands\Harness\Internal\TelemetrySetup;
 use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
+use Strands\Memory\MemoryStore;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\ContentBlockFactory;
 use Strands\Models\Model;
@@ -70,11 +73,14 @@ final class Harness
         $values = $options->toArray();
         $requestedTools = $values['builtinTools'] ?? null;
         $selection = self::toolSelection($requestedTools);
-        $modelSpec = (string) $values['model'];
+        $modelSpec = $values['model'] ?? Defaults::DEFAULT_MODEL;
+        if (!is_string($modelSpec) && !$modelSpec instanceof Model) {
+            throw new ConfigValidationException(['A model module must export a Model or a model identifier.']);
+        }
         $main = $model ?? $modelSpec;
         $webSearch = self::webSearchMode($selection['web_search'], $requestedTools, $main);
         $cooperativeHttp = ($values['backgroundTasks'] ?? true) !== false;
-        $model ??= ModelResolver::resolve(
+        $model ??= $modelSpec instanceof Model ? $modelSpec : ModelResolver::resolve(
             $modelSpec,
             effort: (string) $values['effort'],
             webSearch: $webSearch === 'native',
@@ -83,21 +89,28 @@ final class Harness
         );
         $webFetch = $selection['web_fetch'];
         $configuredAnalyst = $webFetch instanceof \stdClass ? ($webFetch->model ?? null) : null;
+        if ($configuredAnalyst !== null && !is_string($configuredAnalyst) && !$configuredAnalyst instanceof Model) {
+            throw new ConfigValidationException(['A web_fetch model module must export a Model or a model identifier.']);
+        }
         $webFetchModel = $webFetch === false ? null : ModelResolver::resolveWebFetch(
             $main,
-            is_string($configuredAnalyst) ? $configuredAnalyst : null,
+            $configuredAnalyst,
             $cooperativeHttp,
         );
         $servers = $values['mcpServers'] ?? null;
         $mcp = is_string($servers) || $servers instanceof \stdClass ? McpServers::load($servers) : [];
+        $configuredSandbox = $values['sandbox'] ?? null;
+        if ($configuredSandbox !== null && !$configuredSandbox instanceof Sandbox) {
+            throw new ConfigValidationException(['A sandbox module must export a Sandbox.']);
+        }
 
         return self::assemble(
             $options,
             $model,
             $selection,
-            [...$tools, ...$mcp],
-            $plugins,
-            $sandbox ?? new NotASandboxLocalEnvironment(),
+            [...self::configuredTools($values['tools'] ?? []), ...$tools, ...$mcp],
+            [...self::configuredPlugins($values['plugins'] ?? []), ...$plugins],
+            $sandbox ?? $configuredSandbox ?? new NotASandboxLocalEnvironment(),
             $storage,
             webSearch: $webSearch,
             webFetchModel: $webFetchModel,
@@ -183,33 +196,88 @@ final class Harness
         $description = $values['description'] ?? null;
         $id = $values['id'] ?? 'agent';
         $maxIterations = $values['maxIterations'] ?? 20;
-        $appState = $values['appState'] ?? null;
-        $modelState = $values['modelState'] ?? null;
-
-        return new Agent(new AgentConfig(
-            $model,
-            tools: [...$tools, ...array_values($builtins)],
-            systemPrompt: $child === null ? self::systemPrompt($options) : Prompt::buildSystemPrompt(
+        $configuration = [
+            'model' => $model,
+            'tools' => [...$tools, ...array_values($builtins)],
+            'systemPrompt' => $child === null ? self::systemPrompt($options) : Prompt::buildSystemPrompt(
                 is_string($child->instructions) ? $child->instructions : null,
             ),
-            appState: $child === null && $appState instanceof \stdClass ? get_object_vars($appState) : [],
-            modelState: $child === null && $modelState instanceof \stdClass ? get_object_vars($modelState) : [],
-            contextManager: self::context($values['contextManager'] ?? null),
-            displayOutput: ($values['displayOutput'] ?? false) === true,
-            name: $child->name ?? (string) $values['name'],
-            id: $child->name ?? (is_string($id) ? $id : 'agent'),
-            description: $child === null && is_string($description) ? $description : null,
-            maxIterations: is_int($maxIterations) ? $maxIterations : 20,
-            sessionManager: $session,
-            plugins: $plugins,
-            autoLoadSession: ($values['autoLoadSession'] ?? true) === true,
-            autoSaveSession: ($values['autoSaveSession'] ?? true) === true,
-            storage: $storage ?? $sessionStorage,
-            memoryManager: self::memory($options->memory(), readOnly: $child !== null),
-            checkpointing: $child === null && ($values['checkpointing'] ?? false) === true,
-            sandbox: $sandbox,
-            backgroundTasks: self::backgroundTasks($values['backgroundTasks'] ?? true, $builtins['subagent'] ?? null),
-        ));
+            'appState' => $child === null ? self::state($values['appState'] ?? null) : [],
+            'modelState' => $child === null ? self::state($values['modelState'] ?? null) : [],
+            'contextManager' => self::context($values['contextManager'] ?? null),
+            'displayOutput' => ($values['displayOutput'] ?? false) === true,
+            'name' => $child->name ?? (string) $values['name'],
+            'id' => $child->name ?? (is_string($id) ? $id : 'agent'),
+            'description' => $child === null && is_string($description) ? $description : null,
+            'maxIterations' => is_int($maxIterations) ? $maxIterations : 20,
+            'sessionManager' => $session,
+            'plugins' => $plugins,
+            'autoLoadSession' => ($values['autoLoadSession'] ?? true) === true,
+            'autoSaveSession' => ($values['autoSaveSession'] ?? true) === true,
+            'storage' => $storage ?? $sessionStorage,
+            'memoryManager' => self::memory($options->memory(), $values['memoryStores'] ?? [], readOnly: $child !== null),
+            'checkpointing' => $child === null && ($values['checkpointing'] ?? false) === true,
+            'sandbox' => $sandbox,
+            'backgroundTasks' => self::backgroundTasks($values['backgroundTasks'] ?? true, $builtins['subagent'] ?? null),
+            'interventions' => [],
+        ];
+
+        return new Agent(self::agentConfig($configuration, $child === null ? $values : []));
+    }
+
+    /**
+     * @param array<string, mixed> $configuration
+     * @param array<string, mixed> $overrides
+     */
+    private static function agentConfig(array $configuration, array $overrides): AgentConfig
+    {
+        $type = new ReflectionClass(AgentConfig::class);
+        $fields = $type->getConstructor()?->getParameters() ?? [];
+        $allowed = array_fill_keys(array_map(static fn (\ReflectionParameter $field): string => $field->getName(), $fields), true);
+
+        return $type->newInstanceArgs($configuration + array_intersect_key($overrides, $allowed));
+    }
+
+    /** @return array<string, mixed> */
+    private static function state(mixed $state): array
+    {
+        $state = $state instanceof \stdClass ? get_object_vars($state) : $state;
+
+        return is_array($state) ? array_filter($state, is_string(...), ARRAY_FILTER_USE_KEY) : [];
+    }
+
+    /** @return list<Tool|callable|AgentBase|McpClient> */
+    private static function configuredTools(mixed $values): array
+    {
+        if (!is_array($values) || !array_is_list($values)) {
+            throw new ConfigValidationException(['Tool modules must export a callable, SDK tool, agent, MCP client, or list of them.']);
+        }
+        $tools = [];
+        foreach ($values as $value) {
+            if (!$value instanceof Tool && !$value instanceof AgentBase && !$value instanceof McpClient && !is_callable($value)) {
+                throw new ConfigValidationException(['Tool modules must export a callable, SDK tool, agent, MCP client, or list of them.']);
+            }
+            $tools[] = $value;
+        }
+
+        return $tools;
+    }
+
+    /** @return list<Plugin> */
+    private static function configuredPlugins(mixed $values): array
+    {
+        if (!is_array($values) || !array_is_list($values)) {
+            throw new ConfigValidationException(['Plugin modules must export a Plugin or a list of plugins.']);
+        }
+        $plugins = [];
+        foreach ($values as $value) {
+            if (!$value instanceof Plugin) {
+                throw new ConfigValidationException(['Plugin modules must export a Plugin or a list of plugins.']);
+            }
+            $plugins[] = $value;
+        }
+
+        return $plugins;
     }
 
     private static function backgroundTasks(mixed $settings, ?Tool $forced): BackgroundTasksConfig|false
@@ -438,13 +506,26 @@ final class Harness
         return [new SnapshotSessionManager($id, $storage, SaveLatestStrategy::Message), $storage];
     }
 
-    private static function memory(bool|\stdClass|MemoryManager $option, bool $readOnly = false): ?MemoryManager
+    private static function memory(bool|\stdClass|MemoryManager $option, mixed $configuredStores = [], bool $readOnly = false): ?MemoryManager
     {
         if ($option instanceof MemoryManager) {
             return $readOnly ? null : $option;
         }
         if ($option === false) {
             return null;
+        }
+        if (!is_array($configuredStores) || !array_is_list($configuredStores)) {
+            throw new ConfigValidationException(['Memory modules must export a MemoryStore or a list of stores.']);
+        }
+        $stores = [];
+        foreach ($configuredStores as $store) {
+            if (!$store instanceof MemoryStore) {
+                throw new ConfigValidationException(['Memory modules must export a MemoryStore or a list of stores.']);
+            }
+            $stores[] = $readOnly ? new RecallOnlyMemoryStore($store) : $store;
+        }
+        if ($stores !== []) {
+            return new MemoryManager($stores);
         }
         $storage = new LocalFileStorage((string) ($option->dir ?? Defaults::DEFAULT_MEMORY_DIR));
 
