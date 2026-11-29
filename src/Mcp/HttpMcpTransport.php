@@ -177,16 +177,17 @@ class HttpMcpTransport implements
             $session = $this->sessionId;
             $headerValues = array_change_key_case($headers);
             $cancellation->throwIfRequested();
+            $subscription = $options->toolListSubscription;
             $transportTimeout = $options->maxTotalTimeoutMilliseconds
-                ?? ($options->resetTimeoutOnProgress ? 0 : $options->timeoutMilliseconds);
+                ?? ($options->resetTimeoutOnProgress || $subscription !== null ? 0 : $options->timeoutMilliseconds);
+            $readOptions = $subscription === null ? ['read_timeout' => $options->timeoutMilliseconds / 1_000] : [];
             $sent = true;
             $response = self::sendHttp($this->client, 'POST', $this->endpoint, [
                 'headers' => $headers, 'body' => Json::encode($payload), 'http_errors' => false,
                 'allow_redirects' => false, 'stream' => true,
                 'timeout' => $transportTimeout / 1_000,
                 'connect_timeout' => $options->timeoutMilliseconds / 1_000,
-                'read_timeout' => $options->timeoutMilliseconds / 1_000,
-            ], $cancellation);
+            ] + $readOptions, $cancellation);
             $body = $response->getBody();
             $status = $response->getStatusCode();
             if ($status === 404 && $session !== null && ($headerValues['mcp-session-id'] ?? null) === $session) {
@@ -369,7 +370,11 @@ class HttpMcpTransport implements
                 $data = $packet['params'] ?? [];
                 if (is_array($data)) {
                     /** @var array<string, mixed> $data */
-                    $this->receiveNotification($method, $data, $token, $options, $deadline);
+                    if ($options->toolListSubscription !== null && $requestId !== null) {
+                        $options->toolListSubscription->receive($requestId, $method, $data, $deadline);
+                    } elseif (McpToolListSubscription::subscriptionId($data) === null) {
+                        $this->receiveNotification($method, $data, $token, $options, $deadline);
+                    }
                 }
             } elseif ($requestId === null || ($packet['id'] ?? null) === $requestId) {
                 return $packet;

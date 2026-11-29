@@ -47,6 +47,7 @@ final class TransportMcpClient implements McpTaskClient
     private ?\Fiber $initializationFiber = null;
     private ?DeferredCancellation $disconnection = null;
     private ?\Throwable $connectionFailure = null;
+    private ?McpToolListSubscription $toolListSubscription = null;
     private int $connectionGeneration = 0;
     private bool $closing = false;
 
@@ -75,6 +76,11 @@ final class TransportMcpClient implements McpTaskClient
         public McpClientConfig $config = new McpClientConfig(),
         private McpTaskRuntime $taskRuntime = new McpSystemTaskRuntime(),
     ) {
+    }
+
+    public function __destruct()
+    {
+        $this->stopToolListSubscription();
     }
 
     public function start(): self
@@ -170,6 +176,7 @@ final class TransportMcpClient implements McpTaskClient
 
     private function initializeTransport(int $generation, ?float $deadline): McpInitializeResult
     {
+        $started = hrtime(true);
         try {
             $this->assertConnectionGeneration($generation);
             $this->initializationFiber = \Fiber::getCurrent();
@@ -182,6 +189,18 @@ final class TransportMcpClient implements McpTaskClient
             if ($deadline !== null) {
                 $this->taskRemaining($deadline);
             }
+            if (
+                !$negotiated['legacy'] && $negotiated['result']->protocolVersion === McpClientConfig::MODERN_PROTOCOL_VERSION
+                && $this->config->onToolsChanged !== null && $this->transport instanceof McpRequestOptionsTransport
+            ) {
+                $startupRemaining = $this->config->startupTimeoutSeconds * 1_000 - (int) ceil((hrtime(true) - $started) / 1e6);
+                if ($startupRemaining <= 0) {
+                    throw new McpConnectionException('Timed out opening the tools list-changed subscription.');
+                }
+                $timeout = $deadline === null ? $startupRemaining : min($startupRemaining, $this->taskRemaining($deadline));
+                $this->openToolListSubscription($this->transport, $timeout, $generation);
+            }
+            $this->assertConnectionGeneration($generation);
             $this->legacySession = $negotiated['legacy'];
             $result = $this->initializeResult = $negotiated['result'];
             $this->dispatchEvent('mcp.client.initialized', result: $result->toArray());
@@ -191,6 +210,7 @@ final class TransportMcpClient implements McpTaskClient
         } catch (\Throwable $error) {
             if ($generation === $this->connectionGeneration) {
                 $this->initializeResult = null;
+                $this->stopToolListSubscription();
                 if ($this->config->continueOnError) {
                     $this->connectionFailure = $error;
                 }
@@ -209,6 +229,40 @@ final class TransportMcpClient implements McpTaskClient
                 $this->initializationFiber = null;
             }
         }
+    }
+
+    private function openToolListSubscription(McpRequestOptionsTransport $transport, int $timeout, int $generation): void
+    {
+        $owner = \WeakReference::create($this);
+        $subscription = $this->toolListSubscription = new McpToolListSubscription(
+            static function (array $params) use ($owner, $generation): void {
+                $client = $owner->get();
+                if ($client === null || $client->connectionGeneration !== $generation) {
+                    return;
+                }
+                $client->initializeSession();
+                $client->assertConnectionGeneration($generation);
+                $client->dispatchEvent('mcp.server.notification', McpToolListSubscription::CHANGED, $params);
+                $client->handleServerNotification(McpToolListSubscription::CHANGED, $params);
+            },
+        );
+        $params = ['notifications' => ['toolsListChanged' => true], '_meta' => $this->modernMetadata()];
+        $options = new McpRequestOptions($timeout, cancellation: $subscription->cancellation, toolListSubscription: $subscription);
+        async(static function () use ($transport, $subscription, $params, $options): void {
+            try {
+                $transport->requestWithOptions(McpToolListSubscription::METHOD, $params, $options);
+                $subscription->finish();
+            } catch (\Throwable $error) {
+                $subscription->finish($error);
+            }
+        })->ignore();
+        $subscription->awaitReady();
+    }
+
+    private function stopToolListSubscription(): void
+    {
+        $this->toolListSubscription?->cancellation->cancel();
+        $this->toolListSubscription = null;
     }
 
     private function assertConnectionGeneration(int $generation): void
@@ -296,6 +350,7 @@ final class TransportMcpClient implements McpTaskClient
         $this->closed = true;
         $this->closing = true;
         $this->connectionGeneration++;
+        $this->stopToolListSubscription();
         $this->disconnection?->cancel();
         $this->disconnection = null;
         $this->initialization = null;

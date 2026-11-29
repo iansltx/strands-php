@@ -17,7 +17,8 @@ final class McpPendingRequests
      *     reply: DeferredFuture<array<string, mixed>>,
      *     deadline: McpResponseDeadline,
      *     token: int|string|null,
-     *     onProgress: (\Closure(array<string, mixed>): void)|null
+     *     onProgress: (\Closure(array<string, mixed>): void)|null,
+     *     subscription: ?McpToolListSubscription
      * }>
      */
     private array $requests = [];
@@ -31,9 +32,25 @@ final class McpPendingRequests
             'deadline' => $deadline,
             'token' => is_int($token) || is_string($token) ? $token : null,
             'onProgress' => $options->onProgress,
+            'subscription' => $options->toolListSubscription,
         ];
 
         return $reply->getFuture();
+    }
+
+    /** @param array<string, mixed> $params */
+    public function subscriptionNotification(string $method, array $params): bool
+    {
+        $id = McpToolListSubscription::subscriptionId($params);
+        if ($id === null) {
+            return false;
+        }
+        $pending = is_int($id) ? ($this->requests[$id] ?? null) : null;
+        if ($pending !== null && !$pending['reply']->isComplete()) {
+            $pending['subscription']?->receive($id, $method, $params, $pending['deadline']);
+        }
+
+        return true;
     }
 
     public function remove(int $id): void

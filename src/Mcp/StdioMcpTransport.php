@@ -274,6 +274,9 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
     /** @param array<string, mixed> $params */
     private function receiveNotification(string $method, array $params): void
     {
+        if ($this->pending->subscriptionNotification($method, $params)) {
+            return;
+        }
         if ($method === 'notifications/progress' && $this->pending->progress($params)) {
             return;
         }

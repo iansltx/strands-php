@@ -41,12 +41,17 @@ final class McpResponseDeadline
         }
     }
 
+    public function acknowledgeSubscription(): void
+    {
+        $this->cancelTimer();
+        if (is_finite($this->end)) {
+            $this->schedule($this->end - self::now());
+        }
+    }
+
     public function close(): void
     {
-        if ($this->watcher !== null) {
-            EventLoop::cancel($this->watcher);
-            $this->watcher = null;
-        }
+        $this->cancelTimer();
         $this->bridge?->close();
     }
 
@@ -57,10 +62,20 @@ final class McpResponseDeadline
 
     private function arm(): void
     {
+        $this->cancelTimer();
+        $this->schedule(min($this->options->timeoutMilliseconds / 1_000, $this->end - self::now()));
+    }
+
+    private function cancelTimer(): void
+    {
         if ($this->watcher !== null) {
             EventLoop::cancel($this->watcher);
+            $this->watcher = null;
         }
-        $delay = min($this->options->timeoutMilliseconds / 1_000, $this->end - self::now());
+    }
+
+    private function schedule(float $delay): void
+    {
         if ($delay <= 0) {
             $this->timeout->cancel();
             return;
