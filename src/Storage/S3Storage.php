@@ -8,7 +8,9 @@ use Closure;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Psr\Http\Message\ResponseInterface;
+use Strands\Memory\AwsHttpClient;
 use Strands\Storage\Search\KeywordSearchStrategy;
+use Strands\Storage\Search\RemovableSearchStrategy;
 use Strands\Storage\Search\SearchStrategy;
 
 final class S3Storage extends AbstractStorage implements ScopedStorage
@@ -72,7 +74,27 @@ final class S3Storage extends AbstractStorage implements ScopedStorage
 
     public function delete(string $key): void
     {
-        $this->request('DELETE', $this->objectPath(StorageKey::normalize($key)), allowMissing: true);
+        $key = StorageKey::normalize($key);
+        $this->request('DELETE', $this->objectPath($key), allowMissing: true);
+        if ($this->searchStrategy instanceof RemovableSearchStrategy) {
+            $this->searchStrategy->remove($this, $key);
+        }
+    }
+
+    public function region(): string
+    {
+        return $this->region;
+    }
+
+    public function prefix(): string
+    {
+        return $this->prefix;
+    }
+
+    /** @internal Share the regional AWS credentials and transport with derived indexes. */
+    public function awsClient(): AwsHttpClient
+    {
+        return new AwsHttpClient($this->client, $this->region, $this->accessKeyId, $this->secretAccessKey, $this->sessionToken);
     }
 
     /** @return list<string> */

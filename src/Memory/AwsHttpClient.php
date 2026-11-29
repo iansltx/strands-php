@@ -6,8 +6,10 @@ namespace Strands\Memory;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Psr7\Request;
 use Psr\Http\Message\ResponseInterface;
 use Strands\Support\Json;
+use Strands\Support\AwsSignatureV4;
 
 final readonly class AwsHttpClient
 {
@@ -59,41 +61,9 @@ final readonly class AwsHttpClient
         array $additionalHeaders = [],
         bool $stream = false,
     ): ResponseInterface {
-        if ($this->accessKeyId === '' || $this->secretAccessKey === '') {
-            throw new \InvalidArgumentException('AWS credentials must be passed or set in the environment.');
-        }
-        $host = parse_url($endpoint, PHP_URL_HOST);
-        if (!is_string($host)) {
-            throw new \InvalidArgumentException('AWS endpoint must contain a host.');
-        }
-        $timestamp = gmdate('Ymd\THis\Z');
-        $date = substr($timestamp, 0, 8);
-        $headers = ['content-type' => $contentType, 'host' => $host, 'x-amz-date' => $timestamp,
-            'x-amz-content-sha256' => hash('sha256', $body)];
-        $headers += array_change_key_case($additionalHeaders);
-        if ($this->sessionToken !== null) {
-            $headers['x-amz-security-token'] = $this->sessionToken;
-        }
-        ksort($headers);
-        $canonicalHeaders = '';
-        foreach ($headers as $name => $value) {
-            $canonicalHeaders .= $name . ':' . trim($value) . "\n";
-        }
-        $signedHeaders = implode(';', array_keys($headers));
-        $canonicalRequest = implode("\n", [$method, $path, '', $canonicalHeaders, $signedHeaders, hash('sha256', $body)]);
-        $scope = $date . '/' . $this->region . '/' . $service . '/aws4_request';
-        $toSign = implode("\n", ['AWS4-HMAC-SHA256', $timestamp, $scope, hash('sha256', $canonicalRequest)]);
-        $key = hash_hmac('sha256', $date, 'AWS4' . $this->secretAccessKey, true);
-        $key = hash_hmac('sha256', $this->region, $key, true);
-        $key = hash_hmac('sha256', $service, $key, true);
-        $key = hash_hmac('sha256', 'aws4_request', $key, true);
-        $headers['authorization'] = 'AWS4-HMAC-SHA256 Credential=' . $this->accessKeyId . '/' . $scope .
-            ', SignedHeaders=' . $signedHeaders . ', Signature=' . hash_hmac('sha256', $toSign, $key);
+        $request = new Request($method, rtrim($endpoint, '/') . $path, ['content-type' => $contentType] + array_change_key_case($additionalHeaders), $body);
+        $signer = new AwsSignatureV4($service, $this->region, $this->accessKeyId, $this->secretAccessKey, $this->sessionToken);
 
-        return $this->client->request(
-            $method,
-            rtrim($endpoint, '/') . $path,
-            ['headers' => $headers, 'body' => $body, 'stream' => $stream],
-        );
+        return $this->client->send($signer->sign($request), ['allow_redirects' => false, 'stream' => $stream]);
     }
 }
