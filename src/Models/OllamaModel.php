@@ -28,6 +28,11 @@ final class OllamaModel extends Model
         $this->client = $client ?? $this->createHttpClient($baseUri);
     }
 
+    public function supportsStructuredOutput(): bool
+    {
+        return true;
+    }
+
     /**
      * @param list<Message> $messages
      * @return iterable<ModelStreamEvent>
@@ -91,6 +96,10 @@ final class OllamaModel extends Model
             $this->additionalRequestFields(),
             $this->configArray("additionalArgs", "additional_args"),
         );
+        if ($options?->structuredOutput !== null) {
+            $payload['format'] = $options->structuredOutput->schema;
+            $payload['stream'] = false;
+        }
 
         return $payload;
     }
@@ -129,10 +138,14 @@ final class OllamaModel extends Model
     ): array {
         $messages = ModelRequest::withoutUnknownContent($messages);
         $formatted = [];
-        if (is_string($options?->systemPrompt)) {
+        $systemPrompt = $options?->systemPrompt;
+        if ($options?->structuredOutput !== null) {
+            $systemPrompt = $options->structuredOutput->schemaInstructions($systemPrompt);
+        }
+        if (is_string($systemPrompt)) {
             $formatted[] = [
                 "role" => "system",
-                "content" => $options->systemPrompt,
+                "content" => $systemPrompt,
             ];
         }
 

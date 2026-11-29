@@ -9,23 +9,109 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Agent\InvokeOptions;
+use Strands\Exceptions\StructuredOutputError;
+use Strands\Messages\CachePointBlock;
+use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
+use Strands\Messages\TextBlock;
+use Strands\Models\LlamaCppModel;
 use Strands\Models\ModelContentBlockDeltaEvent;
 use Strands\Models\ModelContentBlockStartEvent;
 use Strands\Models\ModelContentBlockStopEvent;
 use Strands\Models\ModelMessageStartEvent;
 use Strands\Models\ModelMessageStopEvent;
+use Strands\Models\OllamaModel;
 use Strands\Models\OpenAIResponsesModel;
+use Strands\Models\StreamOptions;
+use Strands\Models\StructuredOutputRequest;
+use Strands\Tests\Fixtures\CatalogReport;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
 
 final class StructuredOutputAndStatefulModelTest extends TestCase
 {
+    /** @return iterable<string, array{bool, string}> */
+    public static function localFormats(): iterable
+    {
+        yield 'ollama' => [true, 'format'];
+        yield 'llama.cpp' => [false, 'json_schema'];
+    }
+
+    #[DataProvider('localFormats')]
+    public function testLocalStructuredOutputSendsTheSchemaToBothTheDecoderAndModel(bool $ollama, string $format): void
+    {
+        $history = [];
+        $schema = [
+            'type' => 'object',
+            'required' => ['label'],
+            'properties' => ['label' => ['type' => 'string', 'description' => 'Use the French film title.']],
+        ];
+        $response = static function (string $text) use ($ollama): Response {
+            $message = ['role' => 'assistant', 'content' => $text];
+            $body = $ollama ? ['done' => true, 'message' => $message] : ['choices' => [['message' => $message, 'finish_reason' => 'stop']]];
+
+            return new Response(200, [], json_encode($body, JSON_THROW_ON_ERROR));
+        };
+        $client = $this->mockClient([$response('{"label":"Amélie"}'), $response('{"label":"Nikita"}'), $response('plain text')], $history);
+        $model = $ollama ? new OllamaModel(client: $client) : new LlamaCppModel(client: $client, additionalConfig: ['params' => ['grammar' => 'root ::= "plain text"']]);
+        $system = [new TextBlock('Catalog films.'), new CachePointBlock(), new TextBlock('Use the original language.')];
+        $stream = $model->structuredOutput(
+            new StructuredOutputRequest('Film', $schema, CatalogReport::class),
+            [Message::user('Catalog Amélie')],
+            new StreamOptions(systemPrompt: $system),
+        );
+        iterator_to_array($stream, false);
+        $result = $stream->getReturn();
+        self::assertInstanceOf(CatalogReport::class, $result);
+        self::assertSame('Amélie', $result->label);
+
+        $agent = new Agent(new AgentConfig($model, systemPrompt: $system, structuredOutputSchema: $schema));
+        self::assertSame(['label' => 'Nikita'], $agent->invoke('Catalog Nikita')->structuredOutput);
+        iterator_to_array($model->stream([Message::user('ordinary request')]), false);
+        foreach ([0, 1] as $index) {
+            $body = json_decode((string) $history[$index]['request']->getBody(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame($schema, $body[$format]);
+            self::assertStringStartsWith("Catalog films.\n\nUse the original language.\n\nRespond with JSON", $body['messages'][0]['content']);
+            self::assertStringContainsString('Use the French film title.', $body['messages'][0]['content']);
+            if ($ollama) {
+                self::assertFalse($body['stream']);
+            } else {
+                self::assertTrue($body['cache_prompt']);
+                self::assertArrayNotHasKey('grammar', $body);
+                self::assertArrayNotHasKey('response_format', $body);
+            }
+        }
+        $plain = json_decode((string) $history[2]['request']->getBody(), true, 512, JSON_THROW_ON_ERROR);
+        self::assertArrayNotHasKey($format, $plain);
+        if (!$ollama) {
+            self::assertSame('root ::= "plain text"', $plain['grammar']);
+        }
+    }
+
+    public function testDirectStructuredOutputValidatesToolPayloadAndRejectsFilteredContent(): void
+    {
+        $model = new ScriptedModel([
+            Events::toolUse('structured_output', 'result', '{"label":"valid"}'),
+            Events::text('{"label":"filtered"}', StopReason::ContentFiltered),
+        ]);
+        $request = new StructuredOutputRequest('result', [
+            'type' => 'object', 'properties' => ['label' => ['type' => 'string']], 'required' => ['label'],
+        ]);
+        $stream = $model->structuredOutput($request, [Message::user('prompt')]);
+        iterator_to_array($stream, false);
+        self::assertSame(['label' => 'valid'], $stream->getReturn());
+
+        $this->expectException(StructuredOutputError::class);
+        $this->expectExceptionMessage(StopReason::ContentFiltered->value);
+        iterator_to_array($model->structuredOutput($request, [Message::user('prompt')]), false);
+    }
+
     public function testInvocationSchemaOverridesTheAgentDefault(): void
     {
         $default = ['type' => 'object', 'required' => ['value'], 'properties' => ['value' => ['type' => 'integer']]];

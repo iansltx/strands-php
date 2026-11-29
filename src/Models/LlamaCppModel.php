@@ -47,7 +47,19 @@ final class LlamaCppModel extends OpenAICompatibleModel
      */
     protected function chatCompletionRequest(array $messages, ?StreamOptions $options): array
     {
-        return $this->hoistSamplerParameters(parent::chatCompletionRequest($messages, $options));
+        $request = $options?->structuredOutput;
+        if ($request === null) {
+            return $this->hoistSamplerParameters(parent::chatCompletionRequest($messages, $options));
+        }
+        $body = $this->hoistSamplerParameters(parent::chatCompletionRequest(
+            $messages,
+            $options->withSystemPrompt($request->schemaInstructions($options->systemPrompt)),
+        ));
+        unset($body['response_format'], $body['grammar']);
+        $body['json_schema'] = $request->schema;
+        $body['cache_prompt'] = true;
+
+        return $body;
     }
 
     /**

@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
+use Strands\Exceptions\JsonValidationError;
+use Strands\Messages\ContentBlock;
+use Strands\Messages\JsonBlock;
+use Strands\Messages\Message;
+use Strands\Messages\TextBlock;
+use Strands\Support\Json;
 use Strands\Tools\SchemaValidator;
 
 final readonly class StructuredOutputRequest implements \JsonSerializable
@@ -63,6 +69,58 @@ final readonly class StructuredOutputRequest implements \JsonSerializable
             $this->schema,
             'structured output',
         );
+    }
+
+    /** @param string|list<ContentBlock>|null $systemPrompt */
+    public function schemaInstructions(string|array|null $systemPrompt): string
+    {
+        if (is_array($systemPrompt)) {
+            $text = [];
+            foreach ($systemPrompt as $block) {
+                if ($block instanceof TextBlock) {
+                    $text[] = $block->text;
+                }
+            }
+            $systemPrompt = implode("\n\n", $text);
+        }
+        $instructions = "Respond with JSON that matches this JSON schema:\n" . Json::encode($this->schema);
+
+        return $systemPrompt === null || $systemPrompt === '' ? $instructions : $systemPrompt . "\n\n" . $instructions;
+    }
+
+    /** @internal */
+    public function parseMessage(Message $message): StructuredOutputValidationResult
+    {
+        foreach ($message->content as $block) {
+            if ($block instanceof JsonBlock) {
+                return $this->validateAndHydrate($block->json);
+            }
+        }
+        $text = trim($message->text());
+        if ($text === '') {
+            return StructuredOutputValidationResult::invalid('Structured output was not found in the model response.');
+        }
+        try {
+            $value = Json::decodeObject($text);
+        } catch (JsonValidationError $error) {
+            return StructuredOutputValidationResult::invalid('Structured output must be a JSON object: ' . $error->getMessage());
+        }
+
+        return $this->validateAndHydrate($value);
+    }
+
+    /** @internal */
+    public function validateAndHydrate(mixed $value): StructuredOutputValidationResult
+    {
+        $error = $this->validate($value);
+        if ($error !== null) {
+            return StructuredOutputValidationResult::invalid($error);
+        }
+        try {
+            return StructuredOutputValidationResult::valid($this->hydrate($value));
+        } catch (\Throwable $error) {
+            return StructuredOutputValidationResult::invalid('Structured output could not be hydrated: ' . $error->getMessage());
+        }
     }
 
     public function hydrate(mixed $value): mixed

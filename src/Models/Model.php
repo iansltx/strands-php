@@ -16,6 +16,7 @@ use Strands\Exceptions\ContextWindowOverflowError;
 use Strands\Exceptions\MaxTokensException;
 use Strands\Exceptions\ModelException;
 use Strands\Exceptions\ModelThrottledError;
+use Strands\Exceptions\StructuredOutputError;
 use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
@@ -30,6 +31,8 @@ use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Runtime\CancellationScope;
 use Strands\Support\Json;
+use Strands\Tools\StructuredOutputTool;
+use Strands\Tools\ToolChoice;
 
 abstract class Model
 {
@@ -370,6 +373,53 @@ abstract class Model
     public function summarize(array $messages, ?SummarizeOptions $options = null): SummarizeResult
     {
         return ModelSummarizer::summarize($this, $messages, $options ?? new SummarizeOptions());
+    }
+
+    /**
+     * Generate and validate an output without running an agent turn or executing tools.
+     *
+     * @param list<Message> $messages
+     * @return Generator<int, ModelStreamEvent|ContentBlock, mixed, mixed> The return value is the validated data or DTO.
+     */
+    public function structuredOutput(StructuredOutputRequest $request, array $messages, ?StreamOptions $options = null): Generator
+    {
+        $options ??= new StreamOptions();
+        if ($options->cancellationSignal?->isCancelled()) {
+            throw new StructuredOutputError('Structured output was cancelled.');
+        }
+        $this->prepareModelCall($messages, $options);
+        $native = $this->supportsStructuredOutput();
+        $useTool = !$native || $this->negotiatesStructuredOutput();
+        if ($native) {
+            $options = $options->withStructuredOutput($request);
+        }
+        if ($useTool) {
+            $tool = new StructuredOutputTool($request->schema);
+            $options = $options->withTools([$tool->spec()], ToolChoice::tool($tool->name()), []);
+        }
+
+        $trailing = $options->dynamicTrailingBlocks;
+        $messages = ModelRequest::prepare($this, $messages, $trailing);
+        $result = yield from $this->streamAggregated($messages, $options->withDynamicTrailingBlocks($trailing));
+        if ($options->cancellationSignal?->isCancelled()) {
+            throw new StructuredOutputError('Structured output was cancelled.');
+        }
+        if ($result->stopReason === StopReason::ToolUse && $useTool) {
+            foreach ($result->message->toolUses() as $call) {
+                if ($call->name === StructuredOutputTool::NAME) {
+                    $output = $request->validateAndHydrate($call->input);
+                    break;
+                }
+            }
+        } elseif (in_array($result->stopReason, [StopReason::EndTurn, StopReason::StopSequence], true)) {
+            $output = $request->parseMessage($result->message);
+        }
+        $output ??= StructuredOutputValidationResult::invalid('The model ended structured output with ' . $result->stopReason->value . '.');
+        if (!$output->valid) {
+            throw new StructuredOutputError($output->error ?? 'The model returned an invalid structured output.');
+        }
+
+        return $output->value;
     }
 
     /** @param list<Message> $messages */

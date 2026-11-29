@@ -17,7 +17,6 @@ use Strands\Experimental\Checkpoint\Checkpoint;
 use Strands\Experimental\Checkpoint\CheckpointPosition;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\ContextWindowOverflowException;
-use Strands\Exceptions\JsonValidationError;
 use Strands\Exceptions\ModelException;
 use Strands\Exceptions\StructuredOutputError;
 use Strands\Exceptions\ToolException;
@@ -40,7 +39,6 @@ use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
 use Strands\Interrupt\InterruptState;
 use Strands\Messages\ContentBlock;
-use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
@@ -3175,53 +3173,7 @@ final class Agent implements AgentBase, LocalAgent
         Message $message,
         ?StructuredOutputRequest $request,
     ): StructuredOutputValidationResult {
-        if ($request === null) {
-            return StructuredOutputValidationResult::valid(null);
-        }
-
-        foreach ($message->content as $block) {
-            if ($block instanceof JsonBlock) {
-                return $this->validateStructuredOutputValue(
-                    $block->json,
-                    $request,
-                );
-            }
-        }
-
-        $text = trim($message->text());
-        if ($text === '') {
-            return StructuredOutputValidationResult::invalid(
-                'Structured output was not found in the model response.',
-            );
-        }
-
-        try {
-            $decoded = Json::decodeObject($text);
-        } catch (JsonValidationError $exception) {
-            return StructuredOutputValidationResult::invalid(
-                "Structured output must be a JSON object: " . $exception->getMessage(),
-            );
-        }
-
-        return $this->validateStructuredOutputValue($decoded, $request);
-    }
-
-    private function validateStructuredOutputValue(
-        mixed $value,
-        StructuredOutputRequest $request,
-    ): StructuredOutputValidationResult {
-        $validationError = $request->validate($value);
-        if ($validationError !== null) {
-            return StructuredOutputValidationResult::invalid($validationError);
-        }
-
-        try {
-            return StructuredOutputValidationResult::valid($request->hydrate($value));
-        } catch (\Throwable $exception) {
-            return StructuredOutputValidationResult::invalid(
-                'Structured output could not be hydrated: ' . $exception->getMessage(),
-            );
-        }
+        return $request?->parseMessage($message) ?? StructuredOutputValidationResult::valid(null);
     }
 
     private function shouldRetryStructuredOutput(

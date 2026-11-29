@@ -48,6 +48,17 @@ final readonly class StreamOptions
         );
     }
 
+    /** @param string|list<\Strands\Messages\ContentBlock>|null $systemPrompt */
+    public function withSystemPrompt(string|array|null $systemPrompt): self
+    {
+        return clone($this, ['systemPrompt' => $systemPrompt]);
+    }
+
+    public function withStructuredOutput(StructuredOutputRequest $request): self
+    {
+        return clone($this, ['structuredOutput' => $request]);
+    }
+
     /**
      * @param list<ToolSpec> $toolSpecs
      * @param list<string>|null $deferredTools Null retains the original deferred tools.
