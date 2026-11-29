@@ -31,6 +31,7 @@ final class UpstreamProviderResponsesTest extends TestCase
 {
     public function testHistoryUsesValidAssistantAndTopLevelToolItems(): void
     {
+        $this->expectErrorLog();
         $history = [];
         $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"output":[]}')]));
         $stack->push(Middleware::history($history));
@@ -50,6 +51,7 @@ final class UpstreamProviderResponsesTest extends TestCase
 
     public function testDocumentsAndImagesUseNativePartsAndSkipLocations(): void
     {
+        $this->expectErrorLog();
         $history = [];
         $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"output":[]}')]));
         $stack->push(Middleware::history($history));

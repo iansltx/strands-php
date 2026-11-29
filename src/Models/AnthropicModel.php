@@ -619,7 +619,7 @@ final class AnthropicModel extends Model
             }
         }
         if (!array_key_exists('messages', $merged)) {
-            $merged['messages'] = $this->formatMessages($messages, $options->dynamicTrailingBlocks, $currentApi);
+            $merged['messages'] = $this->formatMessages($messages, $options->dynamicTrailingBlocks, $currentApi, !$countOnly);
         }
         if ($maxTokens !== null) {
             $merged["max_tokens"] = $maxTokens;
@@ -698,7 +698,7 @@ final class AnthropicModel extends Model
      * @param list<Message> $messages
      * @return list<array<string, mixed>>
      */
-    private function formatMessages(array $messages, int $dynamicTrailingBlocks, bool $currentApi): array
+    private function formatMessages(array $messages, int $dynamicTrailingBlocks, bool $currentApi, bool $logSkipped): array
     {
         $messages = ModelRequest::withoutUnknownContent($messages, $dynamicTrailingBlocks);
         if ($this->supportsCompaction()) {
@@ -712,6 +712,7 @@ final class AnthropicModel extends Model
             }
         }
         $formatted = [];
+        $skipped = new SkippedProviderContent();
         $scopedSystems = [];
         $temporary = $this->modelInfo()->capabilities->temporaryMessages === true;
         foreach ($messages as $index => $message) {
@@ -731,7 +732,8 @@ final class AnthropicModel extends Model
                     }
                     continue;
                 }
-                if (($block instanceof ImageBlock || $block instanceof DocumentBlock) && isset($block->source["location"])) {
+                if (SkippedProviderContent::hasLocation($block)) {
+                    $skipped->add('media location sources');
                     continue;
                 }
                 if ($currentApi && $message->role === Role::Assistant && $block instanceof DocumentBlock) {
@@ -740,6 +742,8 @@ final class AnthropicModel extends Model
                 $formattedBlock = $this->formatContentBlock($block);
                 if ($formattedBlock !== null) {
                     $content[] = $formattedBlock;
+                } elseif ($block instanceof ReasoningBlock) {
+                    $skipped->add('unsigned or incompatible reasoning blocks');
                 }
             }
             if ($cache !== null && $cache->messagesTtl !== false && $index === $lastUser && !$marked) {
@@ -753,6 +757,9 @@ final class AnthropicModel extends Model
             }
         }
 
+        if ($logSkipped) {
+            $skipped->log('Anthropic');
+        }
         if ($scopedSystems === []) {
             return $formatted;
         }

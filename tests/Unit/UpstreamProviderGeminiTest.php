@@ -70,6 +70,7 @@ final class UpstreamProviderGeminiTest extends TestCase
 
     public function testHistoryReplaysThoughtsAndResolvesFunctionNamesFromCallIds(): void
     {
+        $this->expectErrorLog();
         $history = [];
         $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"candidates":[]}')]));
         $stack->push(Middleware::history($history));
@@ -91,6 +92,7 @@ final class UpstreamProviderGeminiTest extends TestCase
 
     public function testToolResultsPreserveTypedOutputOrderAndUseUniqueInlineMediaReferences(): void
     {
+        $this->expectErrorLog();
         $history = [];
         $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"candidates":[]}')]));
         $stack->push(Middleware::history($history));

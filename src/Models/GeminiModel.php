@@ -176,7 +176,7 @@ final class GeminiModel extends Model
         ?StreamOptions $options,
     ): array {
         $body = Json::omitNull([
-            "contents" => $this->formatContents($messages),
+            "contents" => $this->formatContents($messages, logSkipped: true),
             "tools" => $this->formatTools($options),
             "toolConfig" => $this->formatToolConfig($options),
         ]);
@@ -235,17 +235,26 @@ final class GeminiModel extends Model
      * @param list<Message> $messages
      * @return list<array<string, mixed>>
      */
-    private function formatContents(array $messages): array
+    private function formatContents(array $messages, bool $logSkipped = false): array
     {
         $contents = [];
         $toolNames = [];
+        $skipped = new SkippedProviderContent();
         foreach (ModelRequest::withoutUnknownContent($messages) as $message) {
             $parts = [];
             foreach ($message->content as $block) {
+                if (SkippedProviderContent::hasLocation($block)) {
+                    $skipped->add('media location sources');
+                    continue;
+                }
+                if ($block instanceof CachePointBlock) {
+                    $skipped->add('cache points');
+                    continue;
+                }
                 if ($block instanceof ToolUseBlock) {
                     $toolNames[$block->toolUseId] = $block->name;
                 }
-                foreach ($this->formatGeminiBlockParts($block) as $part) {
+                foreach ($this->formatGeminiBlockParts($block, $skipped) as $part) {
                     if ($block instanceof ToolResultBlock && isset($part["functionResponse"])) {
                         $part["functionResponse"]["name"] = $toolNames[$block->toolUseId] ?? $block->toolUseId;
                     }
@@ -256,16 +265,16 @@ final class GeminiModel extends Model
                 $contents[] = ["role" => $message->role === Role::Assistant ? "model" : "user", "parts" => $parts];
             }
         }
+        if ($logSkipped) {
+            $skipped->log('Gemini');
+        }
 
         return $contents;
     }
 
     /** @return list<array<string, mixed>> */
-    private function formatGeminiBlockParts(ContentBlock $block): array
+    private function formatGeminiBlockParts(ContentBlock $block, SkippedProviderContent $skipped): array
     {
-        if ($block instanceof CachePointBlock) {
-            return [];
-        }
         if ($block instanceof ReasoningBlock) {
             $block = $block->forProvider('google');
             if ($block === null) {
@@ -317,7 +326,7 @@ final class GeminiModel extends Model
         }
 
         if ($block instanceof ToolResultBlock) {
-            return $this->formatGeminiToolResultParts($block);
+            return $this->formatGeminiToolResultParts($block, $skipped);
         }
 
         return [["text" => Json::encode($block->toArray())]];
@@ -416,7 +425,7 @@ final class GeminiModel extends Model
     }
 
     /** @return list<array<string, mixed>> */
-    private function formatGeminiToolResultParts(ToolResultBlock $block): array
+    private function formatGeminiToolResultParts(ToolResultBlock $block, SkippedProviderContent $skipped): array
     {
         $parts = [];
         $output = [];
@@ -429,6 +438,14 @@ final class GeminiModel extends Model
 
             if ($contentBlock instanceof JsonBlock) {
                 $output[] = ['json' => $contentBlock->json];
+                continue;
+            }
+            if ($contentBlock instanceof VideoBlock) {
+                $skipped->add('tool result video blocks');
+                continue;
+            }
+            if (SkippedProviderContent::hasLocation($contentBlock)) {
+                $skipped->add('tool result media location sources');
                 continue;
             }
 

@@ -250,6 +250,8 @@ class OpenAICompatibleModel extends Model
         ?StreamOptions $options,
     ): array {
         $formatted = [];
+        $skipped = new SkippedProviderContent();
+        $reportSkips = !$this instanceof LiteLLMModel;
         if (is_string($options?->systemPrompt)) {
             $formatted[] = [
                 "role" => "system",
@@ -272,6 +274,19 @@ class OpenAICompatibleModel extends Model
                         }
                     }
                     continue;
+                }
+
+                if ($reportSkips) {
+                    $unsupported = match (true) {
+                        SkippedProviderContent::hasLocation($block) => 'media location sources',
+                        $block instanceof CachePointBlock => 'cache points',
+                        $block instanceof ReasoningBlock => 'reasoning blocks',
+                        default => null,
+                    };
+                    if ($unsupported !== null) {
+                        $skipped->add($unsupported);
+                        continue;
+                    }
                 }
 
                 $messageContent[] = $block;
@@ -310,6 +325,7 @@ class OpenAICompatibleModel extends Model
                 ];
             }
         }
+        $skipped->log($this instanceof OpenAIModel ? 'OpenAI Chat Completions' : ($this->providerName() ?? 'OpenAI-compatible chat'));
 
         return $formatted;
     }

@@ -62,6 +62,7 @@ final class CurrentReasoningReplayTest extends TestCase
 
     public function testReasoningRejectionIsRetriedOnceAndScopedToModelId(): void
     {
+        $this->expectErrorLog();
         $requests = [];
         $model = new OpenAIResponsesModel('key', 'gpt-6-sol', $this->client($requests, [
             new Response(400, [], Json::encode(['error' => ['message' => 'Encrypted reasoning was rejected']])),
@@ -83,6 +84,7 @@ final class CurrentReasoningReplayTest extends TestCase
 
     public function testStatefulAndOtherModelsIgnoreHistoricalReasoningPayloads(): void
     {
+        $this->expectErrorLog();
         $requests = [];
         foreach ([true, false] as $stateful) {
             $model = new OpenAIResponsesModel(

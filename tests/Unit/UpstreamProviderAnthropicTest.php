@@ -188,6 +188,7 @@ final class UpstreamProviderAnthropicTest extends TestCase
 
     public function testRequestsPreserveUrlImagesNativeTextDocumentsAndReasoning(): void
     {
+        $this->expectErrorLog();
         $history = [];
         $model = $this->model($history, ['content' => []]);
         iterator_to_array($model->stream([Message::user([

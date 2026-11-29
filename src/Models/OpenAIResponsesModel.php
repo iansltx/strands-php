@@ -215,6 +215,7 @@ final class OpenAIResponsesModel extends Model
         $explicitCache = false;
         $input = [];
         if (!$nativeInput) {
+            $skipped = new SkippedProviderContent();
             $trailing = max(0, $options->dynamicTrailingBlocks ?? 0);
             $messages = ModelRequest::withoutUnknownContent($messages, $trailing);
             if ($cachePoints && $cache->messagesTtl !== false) {
@@ -223,10 +224,12 @@ final class OpenAIResponsesModel extends Model
                     $modelId,
                     $trailing,
                     $cache->messagesTtl,
+                    $skipped,
                 );
             } else {
-                $input = $this->formatMessages($messages, $modelId);
+                $input = $this->formatMessages($messages, $modelId, $skipped);
             }
+            $skipped->log('OpenAI Responses');
         }
         $systemPrompt = self::systemText($options);
         $body = Json::omitNull([
@@ -323,8 +326,13 @@ final class OpenAIResponsesModel extends Model
      * @param list<Message> $messages
      * @return array{list<array<string, mixed>>, bool}
      */
-    private function formatCacheableMessages(array $messages, ?string $modelId, int $trailing, bool|string|null $ttl): array
-    {
+    private function formatCacheableMessages(
+        array $messages,
+        ?string $modelId,
+        int $trailing,
+        bool|string|null $ttl,
+        SkippedProviderContent $skipped,
+    ): array {
         $input = [];
         $explicit = $trailing > 0;
         $point = ['mode' => 'explicit'];
@@ -336,13 +344,13 @@ final class OpenAIResponsesModel extends Model
             $dynamic = $message->role === Role::User && $index === $lastIndex ? $trailing : 0;
             $boundary = max(0, count($message->content) - $dynamic);
             $durable = $dynamic === 0 ? $message : Message::user(array_slice($message->content, 0, $boundary));
-            $items = $this->formatMessages([$durable], $modelId);
+            $items = $this->formatMessages([$durable], $modelId, $skipped);
             self::normalizeToolOutputs($items);
             if ($message->role === Role::User && self::markLastInputPart($items, $point)) {
                 $explicit = true;
             }
             if ($dynamic > 0) {
-                $tail = $this->formatMessages([Message::user(array_slice($message->content, $boundary))], $modelId);
+                $tail = $this->formatMessages([Message::user(array_slice($message->content, $boundary))], $modelId, $skipped);
                 self::normalizeToolOutputs($tail);
                 self::appendDynamicContent($items, $tail);
             }
@@ -421,7 +429,7 @@ final class OpenAIResponsesModel extends Model
      * @param list<Message> $messages
      * @return list<array<string, mixed>>
      */
-    private function formatMessages(array $messages, ?string $modelId): array
+    private function formatMessages(array $messages, ?string $modelId, SkippedProviderContent $skipped): array
     {
         $formatted = [];
         foreach ($messages as $message) {
@@ -438,7 +446,17 @@ final class OpenAIResponsesModel extends Model
                     ) {
                         $reasoning[] = ['type' => 'reasoning', 'summary' => $source->data['summary'] ?? []]
                             + array_intersect_key($source->data, array_flip(['id', 'content', 'encrypted_content']));
+                    } elseif (!$this->isStateful()) {
+                        $skipped->add('incompatible reasoning blocks');
                     }
+                    continue;
+                }
+                if ($block instanceof CachePointBlock) {
+                    $skipped->add('cache points');
+                    continue;
+                }
+                if (SkippedProviderContent::hasLocation($block)) {
+                    $skipped->add('media location sources');
                     continue;
                 }
                 if ($block instanceof ToolResultBlock) {

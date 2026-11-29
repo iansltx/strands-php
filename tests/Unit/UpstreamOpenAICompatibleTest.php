@@ -32,6 +32,7 @@ final class UpstreamOpenAICompatibleTest extends TestCase
 {
     public function testChatRequestsSkipUnsupportedBlocksAndPreserveToolMedia(): void
     {
+        $this->expectErrorLog();
         $history = [];
         $model = new OpenAICompatibleModel(
             "compat-model",

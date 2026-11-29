@@ -20,11 +20,59 @@ use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Models\AnthropicModel;
 use Strands\Models\BedrockModel;
+use Strands\Models\GeminiModel;
+use Strands\Models\OpenAIModel;
+use Strands\Models\OpenAIResponsesModel;
 use Strands\Models\StreamOptions;
 use Strands\Support\Json;
 
 final class CurrentProviderHistoryParityTest extends TestCase
 {
+    /** @return iterable<string, array{string, array<string, mixed>}> */
+    public static function locationSkippingProviders(): iterable
+    {
+        yield 'Claude' => ['Anthropic', ['content' => [['type' => 'text', 'text' => 'ok']], 'stop_reason' => 'end_turn']];
+        yield 'Gemini' => ['Gemini', ['candidates' => [['content' => ['parts' => [['text' => 'ok']]], 'finishReason' => 'STOP']]]];
+        yield 'Chat Completions' => ['OpenAI Chat Completions', ['choices' => [['message' => ['content' => 'ok'], 'finish_reason' => 'stop']]]];
+        yield 'Responses' => ['OpenAI Responses', ['status' => 'completed', 'output' => []]];
+    }
+
+    /** @param array<string, mixed> $response */
+    #[DataProvider('locationSkippingProviders')]
+    public function testMediaLocationNoticesAreAggregatedAcrossTheRequest(string $provider, array $response): void
+    {
+        $this->expectErrorLog();
+        $history = [];
+        $handler = HandlerStack::create(new MockHandler([new Response(200, [], Json::encode($response))]));
+        $handler->push(Middleware::history($history));
+        $client = new Client(['handler' => $handler]);
+        $model = match ($provider) {
+            'Anthropic' => new AnthropicModel(apiKey: 'test-key', client: $client),
+            'Gemini' => new GeminiModel(apiKey: 'test-key', client: $client),
+            'OpenAI Chat Completions' => new OpenAIModel(client: $client),
+            'OpenAI Responses' => new OpenAIResponsesModel(client: $client),
+            default => throw new \InvalidArgumentException('Unknown provider fixture.'),
+        };
+        $location = new ImageBlock('png', ['location' => ['uri' => 's3://test-fixtures/sample.png']]);
+
+        iterator_to_array($model->stream([
+            Message::user([$location, new TextBlock('starting request')]),
+            Message::assistant('prior reply'),
+            Message::user([new TextBlock('latest request'), $location]),
+        ]), false);
+
+        $body = (string) $history[0]['request']->getBody();
+        self::assertStringContainsString('starting request', $body);
+        self::assertStringContainsString('latest request', $body);
+        self::assertStringNotContainsString('s3://test-fixtures', $body);
+        $logPath = ini_get('error_log');
+        self::assertIsString($logPath);
+        $log = (string) file_get_contents($logPath);
+        self::assertSame(1, substr_count($log, 'media location sources'));
+        self::assertStringContainsString("count=<2> | {$provider} skipped media location sources.", $log);
+        self::assertStringNotContainsString('s3://test-fixtures', $log);
+    }
+
     /** @return iterable<string, array{string, list<string>}> */
     public static function bedrockReasoningModels(): iterable
     {
@@ -157,6 +205,7 @@ final class CurrentProviderHistoryParityTest extends TestCase
 
     public function testAnthropicDropsUnsignedAndEmptyReasoningAndOmitsEmptyMessages(): void
     {
+        $this->expectErrorLog();
         $requests = [];
         $model = new AnthropicModel('test-key', client: $this->mockClient($requests));
         iterator_to_array($model->stream([
@@ -203,6 +252,7 @@ final class CurrentProviderHistoryParityTest extends TestCase
 
     public function testAnthropicCacheMarkersOnlyAttachToSurvivingBlocks(): void
     {
+        $this->expectErrorLog();
         $requests = [];
         $model = new AnthropicModel('test-key', client: $this->mockClient($requests));
         iterator_to_array($model->stream([
