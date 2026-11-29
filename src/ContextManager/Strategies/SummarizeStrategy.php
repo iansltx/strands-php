@@ -47,12 +47,14 @@ final class SummarizeStrategy extends BaseOffloadStrategy
     public function when(
         ?int $threshold = null,
         ?float $utilization = null,
-        int|float|null $preserveRecent = null,
+        int|float|string|null $preserveRecent = null,
+        int|string|null $blockThreshold = null,
+        int|float|string|null $contextUtilization = null,
     ): static {
         return new static(
             $this->target,
             $this->config,
-            self::buildConditions($threshold, $utilization, $preserveRecent),
+            new OffloadConditions($threshold, $utilization, $preserveRecent ?? 0, $blockThreshold, $contextUtilization),
         );
     }
 
@@ -107,7 +109,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
     {
         $agentModel = $context->agent->model();
         if (
-            $this->threshold !== null || $end <= 1 || $model::class !== $agentModel::class
+            $this->conditions->hasThreshold() || $end <= 1 || $model::class !== $agentModel::class
             || $model->modelId() !== $agentModel->modelId()
             || $model->modelInfo()->capabilities->serverSideSummary !== true
             || $agentModel->modelInfo()->capabilities->serverSideSummary !== true

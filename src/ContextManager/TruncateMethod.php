@@ -39,12 +39,7 @@ final class TruncateMethod
             return $fullText;
         }
 
-        $headShare = match ($config->preview) {
-            TruncatePreview::Head => 1.0,
-            TruncatePreview::Tail => 0.0,
-            TruncatePreview::HeadTail => 0.6,
-        };
-        $headChars = (int) ($previewChars * $headShare);
+        $headChars = (int) ($previewChars * $config->preview->headShare());
         $tailChars = $previewChars - $headChars;
         $head = substr($fullText, 0, $headChars);
         $tail = $tailChars > 0 ? substr($fullText, -$tailChars) : '';

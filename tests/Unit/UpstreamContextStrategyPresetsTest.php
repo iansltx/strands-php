@@ -60,8 +60,8 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
     {
         [$strategy] = StrategyPresets::resolvePreset('overflow_protection');
 
-        self::assertInstanceOf(TruncateStrategy::class, $strategy);
-        self::assertSame('offload:truncate', $strategy->name());
+        self::assertInstanceOf(DropStrategy::class, $strategy);
+        self::assertSame('offload:drop', $strategy->name());
         self::assertSame(OffloadTarget::Any, $strategy->target());
         self::assertNull($strategy->threshold());
         self::assertSame(1.0, $strategy->utilizationThreshold());
@@ -106,7 +106,7 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
 
         $strings = StrategyPresets::resolveStrategies(['overflow_protection', 'stale_tool_cleanup']);
         self::assertCount(2, $strings);
-        self::assertInstanceOf(TruncateStrategy::class, $strings[0]);
+        self::assertInstanceOf(DropStrategy::class, $strings[0]);
         self::assertSame(4.0, $strings[0]->preserveRecent());
         self::assertInstanceOf(DropStrategy::class, $strings[1]);
 
@@ -143,7 +143,7 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
         self::assertTrue($strategy->apply($at));
         self::assertCount(6, $at->messages, 'The head and four newest matches survive beside an assistant marker.');
         self::assertSame($messages[0], $at->messages[0]);
-        self::assertSame('[... 3 messages elided ...]', $at->messages[1]->text());
+        self::assertSame('[Dropped: 3 messages]', $at->messages[1]->text());
         self::assertSame('u4', $at->messages[2]->text());
         self::assertSame('a5', $at->messages[3]->text());
         self::assertSame('u6', $at->messages[4]->text());
@@ -174,7 +174,8 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
     public function testStaleToolCleanupPresetDropsAllButTheMostRecentMatchingResults(): void
     {
         [$strategy] = StrategyPresets::resolvePreset('stale_tool_cleanup');
-        $messages = [];
+        $head = Message::user('task');
+        $messages = [$head];
         for ($index = 0; $index < 7; $index++) {
             $messages[] = Message::user(new ToolResultBlock(
                 'tu-' . $index,
@@ -186,20 +187,21 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
 
         self::assertTrue($strategy->apply($context));
 
-        $droppedFirst = $context->messages[0]->content[0];
+        self::assertSame($head, $context->messages[0]);
+        $droppedFirst = $context->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedFirst);
         self::assertSame('[Dropped]', self::resultText($droppedFirst));
-        $droppedSecond = $context->messages[1]->content[0];
+        $droppedSecond = $context->messages[2]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedSecond);
         self::assertSame('[Dropped]', self::resultText($droppedSecond));
-        $keptOldFirst = $context->messages[2]->content[0];
+        $keptOldFirst = $context->messages[3]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $keptOldFirst);
         self::assertSame(
             'result 2',
             self::resultText($keptOldFirst),
             'preserveRecent 5 keeps the newest five matches.',
         );
-        $keptNewest = $context->messages[6]->content[0];
+        $keptNewest = $context->messages[7]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $keptNewest);
         self::assertSame('result 6', self::resultText($keptNewest));
     }

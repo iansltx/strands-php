@@ -26,11 +26,13 @@ final class DropStrategy extends BaseOffloadStrategy
     public function when(
         ?int $threshold = null,
         ?float $utilization = null,
-        int|float|null $preserveRecent = null,
+        int|float|string|null $preserveRecent = null,
+        int|string|null $blockThreshold = null,
+        int|float|string|null $contextUtilization = null,
     ): static {
         return new static(
             $this->target,
-            self::buildConditions($threshold, $utilization, $preserveRecent),
+            new OffloadConditions($threshold, $utilization, $preserveRecent ?? 0, $blockThreshold, $contextUtilization),
         );
     }
 

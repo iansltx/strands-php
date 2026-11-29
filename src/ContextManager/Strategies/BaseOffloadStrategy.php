@@ -17,8 +17,11 @@ use Strands\ContextManager\Stash;
 use Strands\ContextManager\StashRefs;
 use Strands\Conversation\MessagePinning;
 use Strands\Hooks\MessageAddedEvent;
+use Strands\Messages\AudioBlock;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\DocumentBlock;
+use Strands\Messages\ImageBlock;
 use Strands\Messages\Message;
 use Strands\Messages\OffloadedBlock;
 use Strands\Messages\ReasoningBlock;
@@ -27,6 +30,7 @@ use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Messages\VideoBlock;
 use Strands\Models\Model;
 use Strands\Models\ToolReferences;
 
@@ -39,16 +43,7 @@ use Strands\Models\ToolReferences;
  */
 abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrategy
 {
-    /** @var int|null */
-    protected ?int $threshold;
-
-    /** @var float|null */
-    protected ?float $utilizationThreshold;
-
-    protected float $preserveRecent;
-
-    /** @var bool */
-    protected bool $isMessageLevel;
+    protected readonly OffloadConditions $conditions;
 
     /** @var list<string>|null */
     protected ?array $includeFilter;
@@ -56,22 +51,16 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
     /** @var list<string>|null */
     protected ?array $excludeFilter;
 
-    protected ?Archive $stash = null;
-
     public function __construct(
         protected readonly OffloadTarget|OffloadToolFilter|null $target = null,
-        protected ?OffloadConditions $conditions = null,
+        ?OffloadConditions $conditions = null,
     ) {
-        $threshold = $conditions?->threshold;
-        $this->threshold = $threshold === null ? null : max(0, $threshold);
-        $utilization = $conditions?->utilization;
-        $this->utilizationThreshold = $utilization === null ? null : max(0.0, $utilization);
-        $preserveRecent = $conditions->preserveRecent ?? 0;
-        $this->preserveRecent = max(0.0, (float) $preserveRecent);
-
-        $this->isMessageLevel = $this->utilizationThreshold !== null;
+        $this->conditions = $conditions ?? new OffloadConditions();
         $this->includeFilter = $target instanceof OffloadToolFilter ? $target->include : null;
         $this->excludeFilter = $target instanceof OffloadToolFilter ? $target->exclude : null;
+        if ($conditions !== null) {
+            $this->checkRunnable();
+        }
     }
 
     abstract public function name(): string;
@@ -85,90 +74,69 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
     /** Parsed token threshold after clamping, for observability and tests. */
     public function threshold(): ?int
     {
-        return $this->threshold;
+        return $this->conditions->threshold;
     }
 
     /** Parsed utilization threshold after clamping, for observability and tests. */
     public function utilizationThreshold(): ?float
     {
-        return $this->utilizationThreshold;
+        return $this->conditions->utilization;
     }
 
     /** Parsed preserveRecent after clamping, for observability and tests. */
     public function preserveRecent(): float
     {
-        return $this->preserveRecent;
+        return $this->conditions->preserveRecentValue();
     }
 
-    /**
-     * Build conditions from only the provided values, mirroring the upstream
-     * builder: threshold/utilization are included when not null, preserveRecent
-     * is included only when truthy.
-     */
-    protected static function buildConditions(
-        ?int $threshold = null,
-        ?float $utilization = null,
-        int|float|null $preserveRecent = null,
-    ): OffloadConditions {
-        return new OffloadConditions(
-            $threshold,
-            $utilization,
-            $preserveRecent !== null && $preserveRecent != 0 ? $preserveRecent : 0,
-        );
+    private function runsEagerly(): bool
+    {
+        return $this->target !== OffloadTarget::Any && !$this->conditions->defersArrival();
+    }
+
+    private function checkRunnable(): void
+    {
+        if ($this->target === OffloadTarget::Any && !$this->conditions->defersArrival() && !$this->conditions->hasThreshold()) {
+            throw new \InvalidArgumentException('A whole-message offload strategy needs contextUtilization, blockThreshold, or preserveRecent.');
+        }
+        if ($this->target === OffloadTarget::Media && $this->runsEagerly()) {
+            throw new \InvalidArgumentException('A media offload strategy needs contextUtilization or preserveRecent so the model sees new media.');
+        }
     }
 
     /** Register eager hooks when this is a per-block strategy without preserveRecent. */
     public function init(Agent $agent, ?Stash $stash): void
     {
-        $this->stash = $stash;
-
-        if ($this->isMessageLevel) {
-            return;
-        }
-        if ($this->preserveRecent > 0) {
+        $this->checkRunnable();
+        $this->conditions->checkFits($agent->model());
+        if (!$this->runsEagerly()) {
             return;
         }
 
-        $strategy = $this;
         $agent->addHook(
             MessageAddedEvent::class,
-            static function (object $event) use ($strategy): void {
+            function (object $event) use ($stash): void {
                 if (!$event instanceof MessageAddedEvent) {
                     return;
                 }
 
                 try {
                     $messages = $event->agent->messages();
-                    $indexMap = [];
-                    foreach ($messages as $index => $message) {
-                        $indexMap[spl_object_id($message)] = $index;
-                    }
-                    $index = $indexMap[spl_object_id($event->message)] ?? -1;
-                    if ($index >= 0 && MessagePinning::isPinned($messages, $index)) {
+                    $index = array_find_key($messages, static fn (Message $message): bool => $message === $event->message
+                        || ($event->message->trackingId !== null && $message->trackingId === $event->message->trackingId));
+                    if ($index === null || MessagePinning::isPinned($messages, $index)) {
                         return;
                     }
-                    $toolNameMap = BaseOffloadStrategy::buildToolNameMap($messages);
-                    $transformed = $strategy->transformBlocks(
-                        $event->message,
-                        $messages,
-                        $toolNameMap,
+                    $transformed = $this->transformBlocks(
+                        $messages[$index],
+                        self::buildToolNameMap($messages),
                         $event->agent,
+                        $stash,
+                        $this->conditions->thresholdTokens($event->agent->model()),
                     );
-                    if ($transformed === null) {
-                        return;
-                    }
-                    $updated = [];
-                    $replaced = false;
-                    foreach ($messages as $message) {
-                        if ($message === $event->message) {
-                            $updated[] = $transformed;
-                            $replaced = true;
-                            continue;
-                        }
-                        $updated[] = $message;
-                    }
-                    if ($replaced) {
-                        $event->agent->setMessages($updated);
+                    if ($transformed !== null && $event->agent->messages() === $messages) {
+                        array_splice($messages, $index, 1, [$transformed]);
+                        $event->agent->setMessages($messages);
                     }
                 } catch (\Throwable) {
                     // Upstream logs a warning and continues on eager hook failures.
@@ -180,18 +148,12 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
     /** Apply the strategy to the context. */
     public function apply(ContextState $context): bool
     {
-        $this->stash = $context->archive;
-
-        if ($this->isMessageLevel) {
-            $utilizationThreshold = $this->utilizationThreshold ?? 0.0;
-            if (!$context->overflow && $context->utilization < $utilizationThreshold) {
-                return false;
-            }
-
-            return $this->applyPerMessage($context);
+        $this->checkRunnable();
+        if (!$this->conditions->reached($context)) {
+            return false;
         }
 
-        return $this->applyPerBlock($context);
+        return $this->target === OffloadTarget::Any ? $this->applyPerMessage($context) : $this->applyPerBlock($context);
     }
 
     /** Per-block execution: walk each message, transform individual blocks above threshold. */
@@ -200,44 +162,30 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
         $messages = $context->messages;
         $agent = $context->agent;
         $toolNameMap = self::buildToolNameMap($messages);
-        $eligible = $this->preserveRecent > 0
-            ? self::getOldestMatches(
-                $messages,
-                $this->target,
-                $this->preserveRecent,
-                $toolNameMap,
-                $this->includeFilter,
-                $this->excludeFilter,
-            )
-            : array_values($messages);
-
-        $indexMap = [];
-        foreach ($messages as $index => $message) {
-            $indexMap[spl_object_id($message)] = $index;
-        }
+        $eligible = $this->unprotectedIndices($messages, $toolNameMap);
+        $threshold = $this->conditions->thresholdTokens($agent->model());
+        $eager = $this->runsEagerly();
 
         $updated = $messages;
         $acted = false;
-        foreach ($eligible as $message) {
-            $index = $indexMap[spl_object_id($message)] ?? -1;
-            if ($index >= 0 && MessagePinning::isPinned($messages, $index)) {
+        foreach ($eligible as $index => $message) {
+            if (!$eager && ($index === 0 || $index === count($messages) - 1)) {
                 continue;
             }
-            $transformed = $this->transformBlocks($message, $messages, $toolNameMap, $agent);
+            $transformed = $this->transformBlocks($message, $toolNameMap, $agent, $context->archive, $threshold);
             if ($transformed === null) {
                 continue;
             }
-            if (isset($updated[$index])) {
-                $updated[$index] = $transformed;
-            }
+            $updated[$index] = $transformed;
             $acted = true;
         }
 
-        if ($acted) {
-            $context->messages = $updated;
+        if (!$acted || $context->messages !== $messages || $agent->currentCancellationSignal()?->isCancelled()) {
+            return false;
         }
+        $context->messages = array_values($updated);
 
-        return $acted;
+        return true;
     }
 
     /** Message-level execution: archive and replace each contiguous eligible range. */
@@ -383,8 +331,12 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
      *
      * @param array<string, string> $toolNameMap
      */
-    protected function blockMatchesTarget(ContentBlock $block, Message $message, array $toolNameMap): bool
-    {
+    protected function blockMatchesTarget(
+        ContentBlock $block,
+        Message $message,
+        array $toolNameMap,
+        ?Archive $archive,
+    ): bool {
         if (
             $block instanceof ToolUseBlock
             || $block instanceof ReasoningBlock
@@ -401,7 +353,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
                 return false;
             }
             $toolName = $toolNameMap[$block->toolUseId] ?? null;
-            if ($this->stash !== null && $toolName === RetrievalTool::NAME) {
+            if ($archive !== null && $toolName === RetrievalTool::NAME) {
                 return false;
             }
 
@@ -414,37 +366,37 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             );
         }
 
-        return $this->target === null || $this->target === OffloadTarget::Any;
+        return $this->target === null || $this->target === OffloadTarget::Any
+            || ($this->target === OffloadTarget::Media && self::isMedia($block));
     }
 
     /**
      * Process eligible blocks in a message. Returns the transformed Message
      * when any block was replaced, null otherwise.
      *
-     * @param list<Message> $allMessages
      * @param array<string, string> $toolNameMap
      */
     protected function transformBlocks(
         Message $message,
-        array $allMessages,
         array $toolNameMap,
         Agent $agent,
+        ?Archive $archive,
+        ?int $threshold,
     ): ?Message {
-        $effectiveThreshold = $this->threshold ?? 0;
         $acted = false;
         $content = $message->content;
         foreach ($content as $blockIndex => $block) {
-            if (!$this->blockMatchesTarget($block, $message, $toolNameMap)) {
+            if (!$this->blockMatchesTarget($block, $message, $toolNameMap, $archive)) {
                 continue;
             }
 
             $counted = new Message($message->role, [$block]);
             $tokens = $agent->model()->countTokens([$counted]);
-            if ($tokens <= $effectiveThreshold) {
+            if ($threshold !== null && $tokens <= $threshold && !$this->unmeasuredMedia($block, $tokens)) {
                 continue;
             }
 
-            $stashRefs = $this->stash?->refsFor($block, $message, $blockIndex) ?? [];
+            $stashRefs = $archive?->refsFor($block, $message, $blockIndex) ?? [];
             $replacement = $this->replaceBlock($block, $tokens, $message, $agent, $stashRefs);
             if ($replacement === null || $replacement === $block) {
                 continue;
@@ -466,79 +418,55 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
     protected function getEligibleMessages(ContextState $context): array
     {
         $messages = $context->messages;
-        $toolNameMap = self::buildToolNameMap($messages);
-
-        $candidates = [];
-        if ($this->preserveRecent > 0) {
-            $oldest = self::getOldestMatches(
-                $messages,
-                $this->target,
-                $this->preserveRecent,
-                $toolNameMap,
-                $this->includeFilter,
-                $this->excludeFilter,
-            );
-            $indexMap = [];
-            foreach ($messages as $index => $message) {
-                $indexMap[spl_object_id($message)] = $index;
-            }
-            foreach ($oldest as $candidate) {
-                $index = $indexMap[spl_object_id($candidate)] ?? -1;
-                if ($index > 0 && !MessagePinning::isPinned($messages, $index)) {
-                    $candidates[] = $candidate;
-                }
-            }
-        } else {
-            foreach ($messages as $index => $message) {
-                if (
-                    $index > 0
-                    && !MessagePinning::isPinned($messages, $index)
-                    && self::messageMatchesTarget(
-                        $message,
-                        $this->target,
-                        $toolNameMap,
-                        $this->includeFilter,
-                        $this->excludeFilter,
-                    )
-                ) {
-                    $candidates[] = $message;
-                }
-            }
-        }
-
+        $candidates = $this->unprotectedIndices($messages, self::buildToolNameMap($messages));
         $allowed = array_fill_keys(array_map(spl_object_id(...), $candidates), true);
-        $candidates = [];
-        foreach ($messages as $index => $message) {
-            if (!isset($allowed[spl_object_id($message)])) {
+        $model = $context->agent->model();
+        $threshold = $this->conditions->thresholdTokens($model);
+        $eligible = [];
+        foreach ($candidates as $index => $candidate) {
+            $pair = self::collectRemovableWithPair($messages, $index);
+            if ($pair === [] || !array_all($pair, static fn (Message $partner): bool => isset($allowed[spl_object_id($partner)]))) {
                 continue;
             }
-            $pair = self::collectRemovableWithPair($messages, $index);
-            if ($pair !== [] && array_all($pair, static fn (Message $partner): bool => isset($allowed[spl_object_id($partner)]))) {
-                $candidates[] = $message;
-            }
-        }
-
-        $threshold = $this->threshold;
-        if ($threshold === null) {
-            return $candidates;
-        }
-
-        $eligible = [];
-        foreach ($candidates as $candidate) {
-            foreach ($candidate->content as $block) {
-                if (!$this->blockMatchesTarget($block, $candidate, $toolNameMap)) {
-                    continue;
-                }
-                $counted = new Message($candidate->role, [$block]);
-                $tokens = $context->agent->model()->countTokens([$counted]);
-                if ($tokens > $threshold) {
-                    $eligible[] = $candidate;
-                    break;
-                }
+            if ($threshold === null || $model->countTokens([$candidate]) > $threshold) {
+                $eligible[] = $candidate;
             }
         }
 
         return $eligible;
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @param array<string, string> $toolNameMap
+     * @return array<int, Message>
+     */
+    private function unprotectedIndices(array $messages, array $toolNameMap): array
+    {
+        $matching = array_filter($messages, fn (Message $message): bool => self::messageMatchesTarget(
+            $message,
+            $this->target,
+            $toolNameMap,
+            $this->includeFilter,
+            $this->excludeFilter,
+        ));
+        $keep = self::preservedCount(count($matching), $this->preserveRecent());
+        $oldest = array_slice($matching, 0, max(0, count($matching) - $keep), preserve_keys: true);
+
+        return array_filter($oldest, static fn (int $index): bool => !MessagePinning::isPinned($messages, $index), ARRAY_FILTER_USE_KEY);
+    }
+
+    private function unmeasuredMedia(ContentBlock $block, int $measured): bool
+    {
+        return $measured === 0 && !$this->runsEagerly() && ($block instanceof ToolResultBlock
+            ? array_any($block->content, self::isMedia(...))
+            : self::isMedia($block));
+    }
+
+    private static function isMedia(ContentBlock $block): bool
+    {
+        return $block instanceof ImageBlock || $block instanceof DocumentBlock
+            || $block instanceof AudioBlock || $block instanceof VideoBlock;
     }
 
     /**
@@ -649,8 +577,8 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
         if (self::targetMatchesMessage($target, $message)) {
             return true;
         }
-        if ($target === null) {
-            return false;
+        if ($target === OffloadTarget::Media) {
+            return array_any($message->content, self::isMedia(...));
         }
 
         if ($message->role !== Role::User) {
@@ -694,11 +622,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             }
         }
 
-        if ($count > 0 && $count < 1) {
-            $resolved = (int) ceil(count($matching) * $count);
-        } else {
-            $resolved = (int) $count;
-        }
+        $resolved = self::preservedCount(count($matching), $count);
         if ($resolved <= 0) {
             return $matching;
         }
@@ -707,6 +631,11 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
         }
 
         return array_slice($matching, 0, count($matching) - $resolved);
+    }
+
+    private static function preservedCount(int $length, int|float $keep): int
+    {
+        return $keep > 0 && $keep < 1 ? (int) ceil(round($length * $keep, 9)) : (int) $keep;
     }
 
     /**

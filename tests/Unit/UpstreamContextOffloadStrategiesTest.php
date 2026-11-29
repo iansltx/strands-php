@@ -27,6 +27,7 @@ use Strands\Conversation\MessagePinning;
 use Strands\Hooks\HookRegistry;
 use Strands\Hooks\MessageAddedEvent;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
@@ -49,14 +50,15 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame(' [refs: a, b, c]', StashRefs::formatStashRefs(['a', 'b', 'c']));
     }
 
-    public function testDropReplacesEveryBlockWithoutThreshold(): void
+    public function testDropReplacesBothTextTargetsWithoutThreshold(): void
     {
         $model = new TokenCountingModel();
         $m0 = new Message(Role::User, [new TextBlock('one')], null, 'u-1');
         $m1 = new Message(Role::Assistant, [new TextBlock('two')], null, 'a-1');
         $context = new ContextState([$m0, $m1], self::agent($model), 0.1);
 
-        self::assertTrue(Offload::drop(OffloadTarget::Any)->apply($context));
+        self::assertTrue(Offload::drop(OffloadTarget::UserText)->apply($context));
+        self::assertTrue(Offload::drop(OffloadTarget::AssistantText)->apply($context));
 
         $first = $context->messages[0];
         self::assertSame(Role::User, $first->role);
@@ -109,7 +111,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             stash: new Stash(new InMemoryStorage(), 'session-1', 'agent-a'),
         );
 
-        self::assertTrue(Offload::drop(OffloadTarget::Any)->apply($context));
+        self::assertTrue(Offload::drop(OffloadTarget::UserText)->apply($context));
         self::assertSame('[Dropped] [ref: msg-1_0]', $context->messages[0]->text());
     }
 
@@ -121,7 +123,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $message = new Message(Role::User, [$small, $large], null, 'm-1');
         $context = new ContextState([$message], self::agent($model), 0.1);
 
-        self::assertTrue(Offload::drop(OffloadTarget::Any)->when(threshold: 100)->apply($context));
+        self::assertTrue(Offload::drop(OffloadTarget::UserText)->when(blockThreshold: 100)->apply($context));
 
         $content = $context->messages[0]->content;
         self::assertSame($small, $content[0], 'A block at exactly the threshold stays.');
@@ -184,18 +186,18 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame(Role::Assistant, $bypass->messages[1]->role);
     }
 
-    public function testMessageLevelThresholdSelectsMessagesWithOversizedBlocks(): void
+    public function testMessageLevelThresholdUsesTheSumOfTheBlocks(): void
     {
         $model = new TokenCountingModel(static fn (ContentBlock $block): int => str_starts_with(
             $block instanceof TextBlock ? $block->text : '',
             'big',
-        ) ? 2000 : 10);
+        ) ? 600 : 10);
         $agent = self::agent($model);
         $strategy = Offload::drop(OffloadTarget::Any)->when(threshold: 1000, utilization: 0.5);
 
         $belowMessages = [
             Message::user('small one'),
-            new Message(Role::Assistant, [new TextBlock('big one')]),
+            new Message(Role::Assistant, [new TextBlock('big one'), new TextBlock('big again')]),
             Message::user('small two'),
             new Message(Role::Assistant, [new TextBlock('big two')]),
         ];
@@ -206,7 +208,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $context = new ContextState(
             [
                 Message::user('small one'),
-                new Message(Role::Assistant, [new TextBlock('big one')]),
+                new Message(Role::Assistant, [new TextBlock('big one'), new TextBlock('big again')]),
                 Message::user('small two'),
                 new Message(Role::Assistant, [new TextBlock('big two')]),
             ],
@@ -332,7 +334,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $pinnedMessage = $pinned[1];
         $context = new ContextState($pinned, self::agent($model), 0.1);
 
-        self::assertTrue(Offload::drop(OffloadTarget::Any)->apply($context));
+        self::assertTrue(Offload::drop(OffloadTarget::UserText)->apply($context));
         self::assertSame($pinnedMessage, $context->messages[1]);
         self::assertSame('beta', $context->messages[1]->text());
         self::assertSame('[Dropped]', $context->messages[0]->text());
@@ -348,7 +350,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         );
         $context = new ContextState($pinned, self::agent($model), 0.1);
 
-        self::assertFalse(Offload::drop(OffloadTarget::Any)->apply($context));
+        self::assertFalse(Offload::drop(OffloadTarget::ToolResults)->apply($context));
         self::assertSame($pinned[1], $context->messages[1]);
         $toolResult = $context->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $toolResult);
@@ -358,9 +360,11 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
     public function testPreserveRecentCountKeepsTheMostRecentMatchingMessages(): void
     {
         $model = new TokenCountingModel();
+        $head = Message::user('task');
         $keep = new ToolResultBlock('tu-3', 'success', [new TextBlock('result three')]);
         $context = new ContextState(
             [
+                $head,
                 Message::user(new ToolResultBlock('tu-1', 'success', [new TextBlock('result one')])),
                 Message::user(new ToolResultBlock('tu-2', 'success', [new TextBlock('result two')])),
                 Message::user($keep),
@@ -372,23 +376,26 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
 
         self::assertTrue(Offload::drop(OffloadTarget::ToolResults)->when(preserveRecent: 1)->apply($context));
 
-        $droppedOne = $context->messages[0]->content[0];
+        self::assertSame($head, $context->messages[0]);
+        $droppedOne = $context->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedOne);
         self::assertSame('[Dropped]', self::resultText($droppedOne));
-        $droppedTwo = $context->messages[1]->content[0];
+        $droppedTwo = $context->messages[2]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedTwo);
         self::assertSame('[Dropped]', self::resultText($droppedTwo));
-        self::assertSame($keep, $context->messages[2]->content[0], 'The most recent match is preserved.');
-        self::assertSame('notes', $context->messages[3]->text());
+        self::assertSame($keep, $context->messages[3]->content[0], 'The most recent match is preserved.');
+        self::assertSame('notes', $context->messages[4]->text());
     }
 
     public function testPreserveRecentRatioKeepsACeiledShareOfMatches(): void
     {
         $model = new TokenCountingModel();
+        $head = Message::user('task');
         $keptOne = new ToolResultBlock('tu-3', 'success', [new TextBlock('result three')]);
         $keptTwo = new ToolResultBlock('tu-4', 'success', [new TextBlock('result four')]);
         $context = new ContextState(
             [
+                $head,
                 Message::user(new ToolResultBlock('tu-1', 'success', [new TextBlock('result one')])),
                 Message::user(new ToolResultBlock('tu-2', 'success', [new TextBlock('result two')])),
                 Message::user($keptOne),
@@ -398,15 +405,16 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             0.1,
         );
 
-        self::assertTrue(Offload::drop(OffloadTarget::ToolResults)->when(preserveRecent: 0.5)->apply($context));
-        $droppedOne = $context->messages[0]->content[0];
+        self::assertTrue(Offload::drop(OffloadTarget::ToolResults)->when(preserveRecent: '50%')->apply($context));
+        self::assertSame($head, $context->messages[0]);
+        $droppedOne = $context->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedOne);
         self::assertSame('[Dropped]', self::resultText($droppedOne));
-        $droppedTwo = $context->messages[1]->content[0];
+        $droppedTwo = $context->messages[2]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedTwo);
         self::assertSame('[Dropped]', self::resultText($droppedTwo));
-        self::assertSame($keptOne, $context->messages[2]->content[0]);
-        self::assertSame($keptTwo, $context->messages[3]->content[0]);
+        self::assertSame($keptOne, $context->messages[3]->content[0]);
+        self::assertSame($keptTwo, $context->messages[4]->content[0]);
 
         $ratioCoversAll = [
             Message::user(new ToolResultBlock('tu-1', 'success', [new TextBlock('a')])),
@@ -415,7 +423,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         ];
         $untouched = new ContextState($ratioCoversAll, self::agent($model), 0.1);
         self::assertFalse(
-            Offload::drop(OffloadTarget::ToolResults)->when(preserveRecent: 0.7)->apply($untouched),
+            Offload::drop(OffloadTarget::ToolResults)->when(preserveRecent: '70%')->apply($untouched),
             'ceil(3 * 0.7) = 3 preserves every match, so nothing is offloaded.',
         );
         self::assertSame($ratioCoversAll, $untouched->messages);
@@ -432,11 +440,17 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $image = new ImageBlock('png', ['bytes' => 'raw-bytes']);
         $text = new TextBlock(str_repeat('y', 5000));
         $message = new Message(Role::User, [$image, $toolResult, $text], null, 'm-1');
-        $context = new ContextState([$message], self::agent(new TokenCountingModel($counter)), 0.1);
+        $context = new ContextState(
+            [Message::user('task'), $message, Message::assistant('latest')],
+            self::agent(new TokenCountingModel($counter)),
+            0.1,
+        );
 
-        self::assertTrue((new TruncateStrategy(OffloadTarget::Any, $config))->apply($context));
+        self::assertTrue(Offload::truncate(OffloadTarget::UserText, $config)->apply($context));
+        self::assertTrue(Offload::truncate(OffloadTarget::ToolResults, $config)->apply($context));
+        self::assertTrue(Offload::truncate(OffloadTarget::Media, $config)->when(contextUtilization: '10%')->apply($context));
 
-        $replaced = $context->messages[0];
+        $replaced = $context->messages[1];
         self::assertNotSame($message, $replaced);
         self::assertSame('m-1', $replaced->trackingId);
         self::assertSame(Role::User, $replaced->role);
@@ -468,7 +482,8 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             0.1,
         );
 
-        self::assertFalse((new TruncateStrategy(OffloadTarget::Any))->apply($context));
+        self::assertFalse(Offload::truncate(OffloadTarget::UserText)->apply($context));
+        self::assertFalse(Offload::truncate(OffloadTarget::ToolResults)->apply($context));
         self::assertSame($message, $context->messages[0], 'Nothing changed, so no message was replaced.');
     }
 
@@ -479,7 +494,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $message = new Message(Role::User, [new TextBlock(str_repeat('x', 8000))], null, 'msg-1');
         $context = new ContextState([$message], self::agent($model), 0.1, stash: $stash);
 
-        self::assertTrue((new TruncateStrategy(OffloadTarget::Any))->apply($context));
+        self::assertTrue(Offload::truncate(OffloadTarget::UserText)->apply($context));
 
         $text = $context->messages[0]->content[0];
         self::assertInstanceOf(TextBlock::class, $text);
@@ -492,7 +507,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         ]);
         $messageTwo = new Message(Role::User, [$resultOne], null, 'msg-2');
         $contextTwo = new ContextState([$messageTwo], self::agent($model), 0.1, stash: $stash);
-        self::assertTrue((new TruncateStrategy(OffloadTarget::Any))->apply($contextTwo));
+        self::assertTrue(Offload::truncate(OffloadTarget::ToolResults)->apply($contextTwo));
 
         $truncated = $contextTwo->messages[0]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $truncated);
@@ -506,7 +521,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
     {
         try {
             new TruncateStrategy(
-                OffloadTarget::Any,
+                OffloadTarget::ToolResults,
                 new TruncateConfig(previewTokens: 1000),
                 new OffloadConditions(threshold: 1000),
             );
@@ -529,7 +544,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         }
 
         $valid = new TruncateStrategy(
-            OffloadTarget::Any,
+            OffloadTarget::ToolResults,
             new TruncateConfig(previewTokens: 1000),
             new OffloadConditions(threshold: 1001),
         );
@@ -549,7 +564,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             0.1,
             stash: $stash,
         );
-        self::assertTrue(Offload::drop(OffloadTarget::Any)->when(threshold: 100)->apply($withStash));
+        self::assertTrue(Offload::drop(OffloadTarget::ToolResults)->when(blockThreshold: 100)->apply($withStash));
         $keptResult = $withStash->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $keptResult);
         self::assertSame('huge retrieval output', self::resultText($keptResult));
@@ -558,7 +573,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame('[Dropped] [ref: tu-2_0]', self::resultText($droppedLookup));
 
         $withoutStash = new ContextState([$useRetrieval, $resultRetrieval], self::agent($model), 0.1);
-        self::assertTrue(Offload::drop(OffloadTarget::Any)->when(threshold: 100)->apply($withoutStash));
+        self::assertTrue(Offload::drop(OffloadTarget::ToolResults)->when(blockThreshold: 100)->apply($withoutStash));
         $droppedRetrieval = $withoutStash->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedRetrieval);
         self::assertSame('[Dropped]', self::resultText($droppedRetrieval));
@@ -665,18 +680,18 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $counter = static fn (ContentBlock $block): int => match (true) {
             $block instanceof ToolResultBlock => 5000,
             $block instanceof ImageBlock => 400,
-            $block instanceof JsonBlock => 150,
+            $block instanceof DocumentBlock => 150,
             default => 3000,
         };
         $scripts = [
             [],
             Events::text('T-SUMMARY'),
             [],
-            Events::text('J-SUMMARY'),
+            Events::text('D-SUMMARY'),
             Events::text('R-SUMMARY'),
         ];
         $agent = self::agent(new TokenCountingModel($counter, $scripts));
-        $strategy = Offload::summarize(OffloadTarget::Any);
+        $strategy = Offload::summarize(OffloadTarget::UserText);
 
         $noSummary = new ContextState(
             [new Message(Role::User, [new TextBlock(str_repeat('x', 4000))])],
@@ -692,10 +707,11 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
 
         $context = new ContextState(
             [
+                Message::user('task'),
                 new Message(Role::User, [
                     new TextBlock(str_repeat('x', 4000)),
                     new ImageBlock('png', ['bytes' => 'raw-bytes']),
-                    new JsonBlock(['a' => 1]),
+                    new DocumentBlock('notes', 'txt', ['text' => 'source']),
                 ]),
                 Message::user(new ToolResultBlock('tu-1', 'success', [
                     new TextBlock('result body'),
@@ -705,19 +721,21 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             $agent,
             0.1,
         );
-        self::assertTrue($strategy->apply($context));
+        self::assertTrue($strategy->when(contextUtilization: '10%')->apply($context));
+        self::assertTrue(Offload::summarize(OffloadTarget::Media)->when(contextUtilization: '10%')->apply($context));
+        self::assertTrue(Offload::summarize(OffloadTarget::ToolResults)->apply($context));
 
-        $summaryMessage = $context->messages[0];
+        $summaryMessage = $context->messages[1];
         self::assertSame(
             "[Summarized: text block, ~3,000 tokens]\n\nT-SUMMARY",
             self::textOf($summaryMessage, 0),
         );
         self::assertSame('[Offloaded: ~400 tokens]', self::textOf($summaryMessage, 1));
         self::assertSame(
-            "[Summarized: media block, ~150 tokens]\n\nJ-SUMMARY",
+            "[Summarized: media block, ~150 tokens]\n\nD-SUMMARY",
             self::textOf($summaryMessage, 2),
         );
-        $summarizedResult = $context->messages[1]->content[0];
+        $summarizedResult = $context->messages[2]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $summarizedResult);
         self::assertSame('tu-1', $summarizedResult->toolUseId);
         self::assertSame('success', $summarizedResult->status);
@@ -795,7 +813,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $big = new Message(Role::Assistant, [new TextBlock(str_repeat('x', 250))], null, 'big-1');
         $agent = new Agent(new AgentConfig(new TokenCountingModel($counter), messages: [$keep, $big]));
 
-        Offload::drop(OffloadTarget::Any)->when(threshold: 100)->init($agent, null);
+        Offload::drop(OffloadTarget::AssistantText)->when(blockThreshold: 100)->init($agent, null);
 
         self::dispatchMessageAdded($agent, $big);
 
@@ -813,7 +831,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $keep = new Message(Role::Assistant, [new TextBlock('lead')], null, 'lead-1');
         $agent = new Agent(new AgentConfig(new TokenCountingModel(static fn (): int => 5000), messages: [$keep, $pinned[0]]));
 
-        Offload::drop(OffloadTarget::Any)->when(threshold: 100)->init($agent, null);
+        Offload::drop(OffloadTarget::UserText)->when(blockThreshold: 100)->init($agent, null);
 
         self::dispatchMessageAdded($agent, $pinned[0]);
 
@@ -829,7 +847,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $preserveRecent = new Agent(new AgentConfig(new TokenCountingModel($counter), messages: [$keep, $big]));
 
         Offload::drop(OffloadTarget::Any)->when(utilization: 0.5)->init($messageLevel, null);
-        Offload::drop(OffloadTarget::Any)->when(preserveRecent: 1)->init($preserveRecent, null);
+        Offload::drop(OffloadTarget::AssistantText)->when(preserveRecent: 1)->init($preserveRecent, null);
 
         self::dispatchMessageAdded($messageLevel, $big);
         self::dispatchMessageAdded($preserveRecent, $big);
@@ -846,7 +864,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $model = new TokenCountingModel($counter, [Events::text('done')], 10_000);
         $agent = new Agent(new AgentConfig($model));
 
-        Offload::drop(OffloadTarget::Any)->when(threshold: 100)->init($agent, null);
+        Offload::drop(OffloadTarget::UserText)->when(blockThreshold: 100)->init($agent, null);
 
         $result = $agent->invoke(str_repeat('huge ', 50));
 

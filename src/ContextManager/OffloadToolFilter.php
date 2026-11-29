@@ -7,19 +7,30 @@ namespace Strands\ContextManager;
 /**
  * A tool-name filter used as an offload target, mirroring the upstream
  * "tool::name" / "!tool::name" list syntax. Entries prefixed with "!" are
- * excluded; the remaining entries are included. When both are present the
- * includes win and the excludes are ignored, matching upstream behavior.
+ * excluded; the remaining entries are included. Exclusions narrow any
+ * explicit inclusions, or match every other tool when used on their own.
  */
 final readonly class OffloadToolFilter
 {
+    /** @var list<string>|null */
+    public ?array $include;
+
+    /** @var list<string>|null */
+    public ?array $exclude;
+
     /**
      * @param list<string>|null $include
      * @param list<string>|null $exclude
      */
     public function __construct(
-        public ?array $include,
-        public ?array $exclude,
+        ?array $include,
+        ?array $exclude,
     ) {
+        $this->include = $include === null ? null : array_values(array_diff($include, $exclude ?? []));
+        if ($this->include === []) {
+            throw new \InvalidArgumentException('The tool target excludes every tool it includes.');
+        }
+        $this->exclude = $include === null ? $exclude : null;
     }
 
     /**
@@ -44,15 +55,7 @@ final readonly class OffloadToolFilter
             }
         }
 
-        if ($excludes !== [] && $includes !== []) {
-            return new self($includes, null);
-        }
-
-        if ($excludes !== []) {
-            return new self(null, $excludes);
-        }
-
-        return new self($includes !== [] ? $includes : null, null);
+        return new self($includes !== [] ? $includes : null, $excludes !== [] ? $excludes : null);
     }
 
     public function matches(?string $toolName): bool

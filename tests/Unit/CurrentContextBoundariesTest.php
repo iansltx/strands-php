@@ -17,6 +17,7 @@ use Strands\ContextManager\Strategies\BaseOffloadStrategy;
 use Strands\ContextManager\Strategies\EmergencyTruncateStrategy;
 use Strands\ContextManager\SummarizeConfig;
 use Strands\ContextManager\SummarizeMethod;
+use Strands\ContextManager\TruncateConfig;
 use Strands\Injection\MessageInjection;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
@@ -508,7 +509,8 @@ final class CurrentContextBoundariesTest extends TestCase
     {
         return match ($kind) {
             'drop' => Offload::drop(OffloadTarget::Any)->when(utilization: 0.7, preserveRecent: $preserveRecent),
-            'truncate' => Offload::truncate(OffloadTarget::Any)->when(utilization: 0.7, preserveRecent: $preserveRecent),
+            'truncate' => Offload::truncate(OffloadTarget::Any, new TruncateConfig(0))
+                ->when(utilization: 0.7, preserveRecent: $preserveRecent),
             'summarize' => Offload::summarize(OffloadTarget::Any)->when(utilization: 0.7, preserveRecent: $preserveRecent),
             'emergency' => new EmergencyTruncateStrategy(),
             default => throw new \InvalidArgumentException('Unknown reduction strategy: ' . $kind),

@@ -15,4 +15,5 @@ enum OffloadTarget: string
     case ToolResultErrors = 'tool_result_errors';
     case AssistantText = 'assistant_text';
     case UserText = 'user_text';
+    case Media = 'media';
 }

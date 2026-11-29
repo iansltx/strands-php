@@ -13,9 +13,9 @@ use Strands\ContextManager\Strategies\TruncateStrategy;
  * Factory for creating offload strategies via Offload::truncate(), Offload::drop(), etc.
  *
  * Example:
- *   Offload::truncate(OffloadTarget::ToolResults, new TruncateConfig(previewTokens: 750))->when(threshold: 1500);
- *   Offload::summarize(OffloadTarget::Any)->when(utilization: 0.85, preserveRecent: 2);
- *   Offload::drop(OffloadTarget::ToolResultErrors)->when(threshold: 500);
+ *   Offload::truncate(OffloadTarget::ToolResults, new TruncateConfig(previewTokens: 750))->when(blockThreshold: 1500);
+ *   Offload::summarize(OffloadTarget::Any)->when(contextUtilization: '85%', preserveRecent: 2);
+ *   Offload::drop(OffloadTarget::ToolResultErrors)->when(blockThreshold: 500);
  */
 final class Offload
 {
@@ -23,26 +23,26 @@ final class Offload
     {
     }
 
-    /** Drop matching content from the context window entirely. */
-    public static function drop(OffloadTarget|OffloadToolFilter $target): DropStrategy
+    /** @param OffloadTarget|OffloadToolFilter|list<string> $target */
+    public static function drop(OffloadTarget|OffloadToolFilter|array $target): DropStrategy
     {
-        return new DropStrategy($target);
+        return new DropStrategy(is_array($target) ? OffloadToolFilter::parse($target) : $target);
     }
 
-    /** Replace oversized content with a preview. */
+    /** @param OffloadTarget|OffloadToolFilter|list<string> $target */
     public static function truncate(
-        OffloadTarget|OffloadToolFilter $target,
+        OffloadTarget|OffloadToolFilter|array $target,
         ?TruncateConfig $config = null,
     ): TruncateStrategy {
-        return new TruncateStrategy($target, $config);
+        return new TruncateStrategy(is_array($target) ? OffloadToolFilter::parse($target) : $target, $config);
     }
 
-    /** Replace oversized content with an LLM-generated summary. */
+    /** @param OffloadTarget|OffloadToolFilter|list<string> $target */
     public static function summarize(
-        OffloadTarget|OffloadToolFilter $target,
+        OffloadTarget|OffloadToolFilter|array $target,
         ?SummarizeConfig $config = null,
     ): SummarizeStrategy {
-        return new SummarizeStrategy($target, $config);
+        return new SummarizeStrategy(is_array($target) ? OffloadToolFilter::parse($target) : $target, $config);
     }
 
     /** @param 'toolSpecs'|list<string> $target */

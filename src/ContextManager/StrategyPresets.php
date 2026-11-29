@@ -4,10 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\ContextManager;
 
-use Strands\ContextManager\Strategies\DropStrategy;
-use Strands\ContextManager\Strategies\SummarizeStrategy;
-use Strands\ContextManager\Strategies\TruncateStrategy;
-
 /**
  * Named building blocks that resolve to concrete strategy configurations.
  *
@@ -38,17 +34,17 @@ final class StrategyPresets
     public static function resolvePreset(string $name): array
     {
         return match ($name) {
-            'proactive_summarization' => [
-                Offload::summarize(OffloadTarget::Any)->when(utilization: 0.7, preserveRecent: 0.7),
+            'proactive_summarization', 'proactiveSummarization' => [
+                Offload::summarize(OffloadTarget::Any)->when(contextUtilization: '70%', preserveRecent: '70%'),
             ],
-            'large_tool_offloading' => [
+            'large_tool_offloading', 'largeToolOffloading' => [
                 Offload::truncate(OffloadTarget::ToolResults, new TruncateConfig(previewTokens: 1000))
-                    ->when(threshold: 2500),
+                    ->when(blockThreshold: 2500),
             ],
-            'overflow_protection' => [
-                Offload::truncate(OffloadTarget::Any)->when(utilization: 1.0, preserveRecent: 4),
+            'overflow_protection', 'overflowProtection' => [
+                Offload::drop(OffloadTarget::Any)->when(contextUtilization: '100%', preserveRecent: 4),
             ],
-            'stale_tool_cleanup' => [
+            'stale_tool_cleanup', 'staleToolCleanup' => [
                 Offload::drop(OffloadTarget::ToolResults)->when(preserveRecent: 5),
             ],
             'deferred_tool_loading', 'deferredToolLoading' => [

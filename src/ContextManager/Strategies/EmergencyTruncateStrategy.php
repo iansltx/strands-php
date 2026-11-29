@@ -41,7 +41,6 @@ class EmergencyTruncateStrategy extends TruncateStrategy
     /** No eager hooks for emergency truncation. */
     public function init(Agent $agent, ?Stash $stash): void
     {
-        $this->stash = $stash;
     }
 
 

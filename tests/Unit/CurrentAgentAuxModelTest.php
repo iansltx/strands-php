@@ -207,7 +207,8 @@ final class CurrentAgentAuxModelTest extends TestCase
         $aux = new TokenCountingModel(null, [Events::text('aux summary')]);
         $explicit = new TokenCountingModel(null, [Events::text('explicit summary')]);
         $agent = new Agent(new AgentConfig($main, auxModel: $configureAux ? $aux : null));
-        $strategy = Offload::summarize(OffloadTarget::AssistantText, new SummarizeConfig(
+        $target = $messageLevel ? OffloadTarget::Any : OffloadTarget::AssistantText;
+        $strategy = Offload::summarize($target, new SummarizeConfig(
             model: $configureExplicit ? $explicit : null,
         ));
         $strategy = $messageLevel ? $strategy->when(utilization: 0.7) : $strategy->when(threshold: 0);
