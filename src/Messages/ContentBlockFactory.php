@@ -26,6 +26,18 @@ final class ContentBlockFactory
             return new InjectedBlock($block['text'], $block['source']);
         }
 
+        if (array_key_exists('summary', $data)) {
+            $block = $data['summary'];
+            if (
+                !is_array($block) || !is_string($block['text'] ?? null)
+                || (isset($block['provider']) && !is_string($block['provider']))
+                || (isset($block['signature']) && !is_string($block['signature']))
+            ) {
+                throw new \InvalidArgumentException('A summary requires text and may carry a string provider and signature.');
+            }
+            return new SummaryBlock($block['text'], $block['provider'] ?? null, $block['signature'] ?? null);
+        }
+
         if (array_key_exists("toolUse", $data)) {
             /** @var array{toolUse: array<string, mixed>} $data */
             return ToolUseBlock::fromArray($data);

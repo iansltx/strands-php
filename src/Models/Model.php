@@ -19,6 +19,7 @@ use Strands\Messages\ReasoningBlock;
 use Strands\Messages\ReasoningProviderData;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
+use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
@@ -316,6 +317,12 @@ abstract class Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable;
+
+    /** @param list<Message> $messages */
+    public function summarize(array $messages, ?SummarizeOptions $options = null): SummarizeResult
+    {
+        return ModelSummarizer::summarize($this, $messages, $options ?? new SummarizeOptions());
+    }
 
     /** @param list<Message> $messages */
     public function countTokens(
@@ -907,7 +914,7 @@ abstract class Model
 
     private function estimateBlockTokens(ContentBlock $block): int
     {
-        if ($block instanceof TextBlock) {
+        if ($block instanceof TextBlock || $block instanceof SummaryBlock) {
             return (int) ceil(strlen($block->text) / 4);
         }
 

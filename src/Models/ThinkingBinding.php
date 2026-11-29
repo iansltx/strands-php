@@ -28,7 +28,7 @@ final class ThinkingBinding
         return str_contains($error->getMessage() . $body, 'bound to a different conversation');
     }
 
-    public static function betaHeader(mixed $configured): string
+    public static function betaHeader(mixed $configured, string $required = self::BETA): string
     {
         $betas = [];
         foreach (is_array($configured) ? $configured : [$configured] as $value) {
@@ -41,8 +41,8 @@ final class ThinkingBinding
                 }
             }
         }
-        if (!in_array(self::BETA, $betas, true)) {
-            $betas[] = self::BETA;
+        if (!in_array($required, $betas, true)) {
+            $betas[] = $required;
         }
 
         return implode(',', $betas);

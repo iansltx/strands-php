@@ -12,6 +12,7 @@ use Strands\Messages\InjectedBlock;
 use Strands\Messages\Message;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\Role;
+use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\VideoBlock;
@@ -52,6 +53,10 @@ final class ModelRequest
                     if ($candidate !== null) {
                         $content[] = $candidate;
                     }
+                } elseif ($block instanceof SummaryBlock) {
+                    $capabilities ??= $model->modelInfo()->capabilities;
+                    $content[] = $block->provider !== null && $block->provider === $model->providerName() && $capabilities->serverSideSummary === true
+                        ? $block : new TextBlock($block->text);
                 } elseif ($block instanceof ToolResultBlock) {
                     $items = [];
                     foreach ($block->content as $item) {

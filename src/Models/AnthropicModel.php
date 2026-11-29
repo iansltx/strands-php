@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Exception\RequestException;
 use Psr\Http\Message\ResponseInterface;
 use Strands\Exceptions\ConfigurationException;
@@ -21,6 +22,7 @@ use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
 use Strands\Messages\StopReason;
+use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
@@ -111,7 +113,7 @@ final class AnthropicModel extends Model
         return new ModelCapabilities(
             reasoningProvider: 'anthropic',
             temporaryMessages: $known->capabilities->temporaryMessages ?? false,
-            serverSideSummary: false,
+            serverSideSummary: $known->capabilities->serverSideSummary ?? false,
         );
     }
 
@@ -123,6 +125,95 @@ final class AnthropicModel extends Model
     public function negotiatesStructuredOutput(): bool
     {
         return true;
+    }
+
+    /** @param list<Message> $messages */
+    public function summarize(array $messages, ?SummarizeOptions $options = null): SummarizeResult
+    {
+        $options ??= new SummarizeOptions();
+        if (!$this->supportsCompaction() || $options->cancellationSignal?->isCancelled()) {
+            return parent::summarize($messages, $options);
+        }
+        try {
+            $compaction = $this->compact($messages, $options);
+        } catch (GuzzleException | ModelException | \Amp\ByteStream\StreamException) {
+            $compaction = new SummarizeResult();
+        }
+        if ($compaction->content !== [] && !$options->cancellationSignal?->isCancelled()) {
+            return $compaction;
+        }
+
+        $fallback = parent::summarize($messages, $options);
+        return new SummarizeResult(
+            $fallback->content,
+            $compaction->usage === null ? $fallback->usage
+                : $compaction->usage->plus($fallback->usage ?? new Usage()),
+        );
+    }
+
+    /** @param list<Message> $messages */
+    private function compact(array $messages, SummarizeOptions $options): SummarizeResult
+    {
+        $body = $this->anthropicRequest(ModelRequest::prepare($this, $messages), $options->streamOptions(), $this->streamingEnabled());
+        unset($body['stop_sequences'], $body['context_management']);
+        $choice = $body['tool_choice'] ?? null;
+        if (is_array($choice) && in_array($choice['type'] ?? null, ['any', 'tool'], true)) {
+            unset($body['tool_choice']);
+        }
+        if (is_array($body['output_config'] ?? null)) {
+            unset($body['output_config']['format']);
+            if ($body['output_config'] === []) {
+                unset($body['output_config']);
+            }
+        }
+        $body['compaction'] = ['type' => 'summarize'];
+        if ($options->instructions !== null && $options->instructions !== '') {
+            $body['compaction']['instructions'] = $options->instructions;
+        }
+        $response = $this->sendRequest('/v1/messages', $this->withBeta($body, AnthropicCompaction::BETA));
+        $raw = $response->getBody()->getContents();
+        if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($raw, $response->getHeaderLine('Content-Type'))) {
+            $data = AnthropicCompaction::assemble($this->bedrockEvents($raw));
+        } elseif (ProviderStreamDecoder::isSse($raw)) {
+            $data = AnthropicCompaction::assemble(ProviderStreamDecoder::sseEvents($raw));
+        } else {
+            $data = Json::decodeObject($raw);
+            $this->throwIfProviderErrorResponse($data, 'anthropic');
+        }
+        $usage = is_array($data['usage'] ?? null) && $data['usage'] !== [] ? $this->compactionUsage($data['usage']) : null;
+        if (($data['stop_reason'] ?? null) === 'compaction' && is_array($data['content'] ?? null)) {
+            foreach ($data['content'] as $block) {
+                if (!is_array($block) || ($block['type'] ?? null) !== 'compaction' || !is_string($block['content'] ?? null) || $block['content'] === '') {
+                    continue;
+                }
+                $signature = $block['signature'] ?? null;
+                return new SummarizeResult([new SummaryBlock($block['content'], 'anthropic', is_string($signature) ? $signature : null)], $usage);
+            }
+        }
+
+        return new SummarizeResult(usage: $usage);
+    }
+
+    /** @param array<string, mixed> $data */
+    private function compactionUsage(array $data): Usage
+    {
+        $parts = $data['iterations'] ?? null;
+        if (!is_array($parts) || $parts === []) {
+            return $this->anthropicUsage($data);
+        }
+        $usage = new Usage();
+        foreach ($parts as $part) {
+            if (is_array($part)) {
+                $usage = $usage->plus($this->anthropicUsage($part));
+            }
+        }
+
+        return $usage;
+    }
+
+    private function supportsCompaction(): bool
+    {
+        return $this->modelInfo()->capabilities->serverSideSummary === true;
     }
 
     /** @param list<Message> $messages */
@@ -356,6 +447,17 @@ final class AnthropicModel extends Model
         if ($thinking === null) {
             return null;
         }
+        $request['thinking'] = $thinking;
+
+        return $this->withBeta($request, ThinkingBinding::BETA);
+    }
+
+    /**
+     * @param array<string, mixed> $request
+     * @return array<string, mixed>
+     */
+    private function withBeta(array $request, string $beta): array
+    {
         $configured = $this->headers($request)["anthropic-beta"] ?? null;
         if ($configured === null || $configured === "" || $configured === []) {
             $clientHeaders = $this->client->getConfig("headers");
@@ -372,8 +474,7 @@ final class AnthropicModel extends Model
                 unset($extraHeaders[$name]);
             }
         }
-        $extraHeaders["anthropic-beta"] = ThinkingBinding::betaHeader($configured);
-        $request["thinking"] = $thinking;
+        $extraHeaders["anthropic-beta"] = ThinkingBinding::betaHeader($configured, $beta);
         $request["extra_headers"] = $extraHeaders;
 
         return $request;
@@ -453,6 +554,9 @@ final class AnthropicModel extends Model
             unset($merged["tools"]);
         }
 
+        if (($body['messages'][0]['content'][0]['type'] ?? null) === 'compaction') {
+            $merged = $this->withBeta($merged, AnthropicCompaction::BETA);
+        }
         if ($this->dropStaleThinkingModelId !== null && $this->dropStaleThinkingModelId === $this->modelId()) {
             $merged = $this->requestWithDropBlock($merged) ?? $merged;
         }
@@ -480,6 +584,9 @@ final class AnthropicModel extends Model
      */
     private function formatMessages(array $messages, int $dynamicTrailingBlocks = 0): array
     {
+        if ($this->supportsCompaction()) {
+            $messages = AnthropicCompaction::fromLatest($messages);
+        }
         $cache = CacheConfig::from($this->configValue("cacheConfig", "cache_config"));
         $lastUser = null;
         foreach ($messages as $index => $message) {
@@ -559,6 +666,11 @@ final class AnthropicModel extends Model
     /** @return array<string, mixed>|null */
     private function formatContentBlock(ContentBlock $block): ?array
     {
+        if ($block instanceof SummaryBlock) {
+            return $block->provider === 'anthropic' && $this->supportsCompaction()
+                ? Json::omitNull(['type' => 'compaction', 'content' => $block->text, 'signature' => $block->signature])
+                : ['type' => 'text', 'text' => $block->text];
+        }
         if ($block instanceof ReasoningBlock) {
             $block = $block->forProvider('anthropic');
             if ($block === null) {
