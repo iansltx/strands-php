@@ -58,6 +58,8 @@ abstract class Model
         "exceeds customer model maximum",
         "exceeded customer model maximum",
         "exceeds the maximum number of tokens",
+        "exceeds the available context",
+        "exceeded max context length",
         "request too large",
         "max_tokens exceeded",
         "input_tokens + max_tokens",
