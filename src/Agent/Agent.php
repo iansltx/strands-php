@@ -11,6 +11,7 @@ use Strands\BackgroundTasks\InProcessTaskManager;
 use Strands\BackgroundTasks\TaskExecution;
 use Strands\Conversation\ConversationManager;
 use Strands\Conversation\NullConversationManager;
+use Strands\Conversation\SummarizingConversationManager;
 use Strands\ContextManager\ContextManager;
 use Strands\Exceptions\ConcurrentInvocationException;
 use Strands\Experimental\Checkpoint\Checkpoint;
@@ -250,6 +251,9 @@ final class Agent implements AgentBase, LocalAgent
             : ContextManager::resolveConversationManager($config->contextManager, $config->conversationManager);
         $this->hooks = new HookRegistry();
         $this->registerConfiguredHooks($config->hooks);
+        if ($this->conversationManager instanceof HookProvider) {
+            $this->hooks->addProvider($this->conversationManager);
+        }
         if ($config->retryStrategy !== null) {
             $this->hooks->addProvider($config->retryStrategy);
         }
@@ -879,9 +883,10 @@ final class Agent implements AgentBase, LocalAgent
 
     private function reduceContext(ContextWindowOverflowException $exception): bool
     {
-        /** @var callable(list<Message>, \Throwable|null): list<Message> $reducer */
-        $reducer = [$this->conversationManager, 'reduceContext'];
-        $reduced = $reducer($this->messages, $exception);
+        $manager = $this->conversationManager;
+        $reduced = $manager instanceof SummarizingConversationManager
+            ? $manager->reduceContext($this->messages, $exception, $this->activeInvocationContext, $this->auxModel(), $this->currentCancellationSignal())
+            : $manager->reduceContext($this->messages, $exception);
         if ($reduced === $this->messages) {
             return false;
         }
@@ -1997,12 +2002,19 @@ final class Agent implements AgentBase, LocalAgent
                         continue;
                     }
 
-                    if (
-                        $exception instanceof ContextWindowOverflowException &&
-                        $this->reduceContext($exception)
-                    ) {
-                        $modelAttempt++;
-                        continue;
+                    if ($exception instanceof ContextWindowOverflowException) {
+                        try {
+                            if ($this->reduceContext($exception)) {
+                                $modelAttempt++;
+                                continue;
+                            }
+                        } catch (\Throwable $reductionError) {
+                            if ($this->isCancelled()) {
+                                continue;
+                            }
+                            $this->endModelCycle($cycleTrace, $cycleAttributes, error: $reductionError);
+                            throw $reductionError;
+                        }
                     }
 
                     $this->endModelCycle($cycleTrace, $cycleAttributes, error: $exception);

@@ -4,11 +4,21 @@ declare(strict_types=1);
 
 namespace Strands\Conversation;
 
+use Strands\Agent\CancellationAwareModelStream;
+use Strands\Agent\CancellationSignal;
+use Strands\Agent\InvocationContext;
+use Strands\Exceptions\ContextWindowOverflowException;
+use Strands\Hooks\AfterModelCallEvent;
+use Strands\Hooks\BeforeInvocationEvent;
+use Strands\Hooks\HookProvider;
+use Strands\Hooks\HookRegistry;
 use Strands\Messages\Message;
+use Strands\Messages\StopReason;
 use Strands\Models\Model;
+use Strands\Models\ModelRequest;
 use Strands\Models\StreamOptions;
 
-final class SummarizingConversationManager implements ConversationManager
+final class SummarizingConversationManager implements ConversationManager, HookProvider
 {
     private const DEFAULT_SUMMARIZATION_PROMPT = <<<'PROMPT'
     You are a conversation summarizer. Provide a concise summary of the conversation history.
@@ -44,6 +54,11 @@ final class SummarizingConversationManager implements ConversationManager
     /** @var list<string>|null */
     private ?array $pinnedFingerprints = null;
 
+    private int $truncationBudget = 1;
+
+    /** @var list<Message>|null */
+    private ?array $overflowedRange = null;
+
     /**
      * @param array<string, mixed>|bool|null $proactiveCompression
      */
@@ -72,6 +87,16 @@ final class SummarizingConversationManager implements ConversationManager
         );
     }
 
+    public function registerHooks(HookRegistry $registry): void
+    {
+        $registry->add(BeforeInvocationEvent::class, $this->resetOverflowEpisode(...));
+        $registry->add(AfterModelCallEvent::class, function (object $event): void {
+            if ($event instanceof AfterModelCallEvent && !$event->error instanceof ContextWindowOverflowException) {
+                $this->resetOverflowEpisode();
+            }
+        });
+    }
+
     /**
      * @param list<Message> $messages
      * @return list<Message>
@@ -93,7 +118,7 @@ final class SummarizingConversationManager implements ConversationManager
         }
 
         try {
-            return $this->summarizeOldest($messages, recordRemoval: false);
+            return $this->summarizeOldest($this->withConfiguredPins($messages), recordRemoval: false);
         } catch (\Throwable) {
             return $this->withSummaryMessage($messages);
         }
@@ -101,7 +126,7 @@ final class SummarizingConversationManager implements ConversationManager
 
     /**
      * Reduce context after an overflow signal by replacing older messages with a
-     * summary. Summarization errors are rethrown for reactive overflow recovery.
+     * summary. If the summary itself overflows, shrink the largest unpinned text blocks.
      *
      * @param list<Message> $messages
      * @return list<Message>
@@ -109,23 +134,41 @@ final class SummarizingConversationManager implements ConversationManager
     public function reduceContext(
         array $messages,
         ?\Throwable $overflow = null,
+        ?InvocationContext $invocationContext = null,
+        ?Model $fallbackModel = null,
+        ?CancellationSignal $signal = null,
     ): array {
+        $messages = $this->withConfiguredPins(array_values($messages));
         try {
             return $this->summarizeOldest(
-                array_values($messages),
+                $messages,
                 recordRemoval: true,
+                invocationContext: $invocationContext,
+                fallbackModel: $fallbackModel,
+                signal: $signal,
             );
         } catch (\Throwable $exception) {
-            if ($overflow !== null) {
-                throw new \RuntimeException(
-                    "Unable to summarize conversation context.",
-                    0,
-                    $exception,
-                );
+            if ($overflow === null) {
+                return $messages;
             }
-
-            return array_values($messages);
+            if ($exception instanceof ContextWindowOverflowException && !$signal?->isCancelled()) {
+                $truncated = ConversationOverflowTruncator::truncate($messages, $this->truncationBudget);
+                if ($truncated !== null) {
+                    $this->truncationBudget = min($this->truncationBudget, intdiv(PHP_INT_MAX, 2)) * 2;
+                    return $truncated;
+                }
+            }
+            if (!$overflow instanceof ContextWindowOverflowException) {
+                throw new \RuntimeException('Unable to summarize conversation context.', 0, $exception);
+            }
+            throw $exception;
         }
+    }
+
+    private function resetOverflowEpisode(): void
+    {
+        $this->truncationBudget = 1;
+        $this->overflowedRange = null;
     }
 
     public function summary(): ?string
@@ -178,6 +221,7 @@ final class SummarizingConversationManager implements ConversationManager
     /** @param array<string, mixed> $state */
     public function importState(array $state): void
     {
+        $this->resetOverflowEpisode();
         $windowSizeValue =
             $state["windowSize"] ?? ($state["window_size"] ?? null);
         if (is_numeric($windowSizeValue)) {
@@ -266,36 +310,53 @@ final class SummarizingConversationManager implements ConversationManager
     private function summarizeOldest(
         array $messages,
         bool $recordRemoval,
+        ?InvocationContext $invocationContext = null,
+        ?Model $fallbackModel = null,
+        ?CancellationSignal $signal = null,
     ): array {
         $splitPoint = $this->splitPoint($messages);
         if ($splitPoint <= 0) {
-            throw new \RuntimeException(
+            throw new ContextWindowOverflowException(
                 "Cannot summarize: insufficient messages for summarization.",
             );
         }
 
-        $messages = $this->withConfiguredPins($messages);
         [$protected, $messagesToSummarize] = MessagePinning::partition(
             $messages,
             0,
             $splitPoint,
         );
         if ($messagesToSummarize === []) {
-            throw new \RuntimeException(
+            throw new ContextWindowOverflowException(
                 "Cannot summarize: all messages in the summarize range are pinned.",
             );
         }
-        $remainingMessages = array_values(array_slice($messages, $splitPoint));
+        $previousSummary = $this->summaryMessage;
+        if (count($messagesToSummarize) === 1 && $messagesToSummarize[0] == $previousSummary) {
+            throw new ContextWindowOverflowException('Cannot summarize: only the previous summary is old enough.');
+        }
+        if ($messagesToSummarize === $this->overflowedRange) {
+            throw new ContextWindowOverflowException('Cannot summarize: the summary call itself exceeds the context window.');
+        }
+
+        try {
+            $summary = $this->generateSummary($messagesToSummarize, $invocationContext, $fallbackModel, $signal);
+        } catch (ContextWindowOverflowException $error) {
+            $this->overflowedRange = $messagesToSummarize;
+            throw $error;
+        }
+        $this->overflowedRange = null;
+        $remainingMessages = array_slice($messages, $splitPoint);
 
         if ($recordRemoval) {
             $removed = count($messagesToSummarize);
-            if ($this->summaryMessage instanceof Message) {
-                $removed = max(0, $removed - 1);
+            if ($previousSummary !== null && in_array($previousSummary, $messagesToSummarize)) {
+                $removed--;
             }
             $this->removedMessageCount += $removed;
         }
 
-        $this->summaryMessage = $this->generateSummary($messagesToSummarize);
+        $this->summaryMessage = $summary;
         $this->summary = $this->summaryTextFromMessage($this->summaryMessage);
 
         return array_values(
@@ -315,10 +376,10 @@ final class SummarizingConversationManager implements ConversationManager
 
         [$messages, $this->pinnedFingerprints] = MessagePinning::applyPinFirstOnce(
             $messages,
-            $this->pinnedFingerprints,
+            $this->pinFirstApplied ? $this->pinnedFingerprints : null,
             $this->pinFirst,
         );
-        $this->pinFirstApplied = true;
+        $this->pinFirstApplied = count($messages) >= $this->pinFirst;
 
         return $messages;
     }
@@ -350,10 +411,15 @@ final class SummarizingConversationManager implements ConversationManager
     /**
      * @param list<Message> $messages
      */
-    private function generateSummary(array $messages): Message
-    {
-        if ($this->summarizationModel instanceof Model) {
-            return $this->generateSummaryWithModel($messages);
+    private function generateSummary(
+        array $messages,
+        ?InvocationContext $invocationContext,
+        ?Model $fallbackModel,
+        ?CancellationSignal $signal,
+    ): Message {
+        $model = $this->summarizationModel ?? $fallbackModel;
+        if ($model !== null) {
+            return $this->generateSummaryWithModel($messages, $model, $invocationContext, $signal);
         }
 
         return $this->messageFromSummaryText(
@@ -364,24 +430,25 @@ final class SummarizingConversationManager implements ConversationManager
     /**
      * @param list<Message> $messages
      */
-    private function generateSummaryWithModel(array $messages): Message
-    {
-        $model = $this->summarizationModel;
-        if (!$model instanceof Model) {
-            throw new \LogicException("Summarization model is not configured.");
-        }
-
+    private function generateSummaryWithModel(
+        array $messages,
+        Model $model,
+        ?InvocationContext $invocationContext,
+        ?CancellationSignal $signal,
+    ): Message {
         $summarizationMessages = array_values(
             array_merge($messages, [
                 Message::user("Please summarize this conversation."),
             ]),
         );
 
-        $aggregator = $model->streamAggregated(
-            $summarizationMessages,
+        $aggregator = (new CancellationAwareModelStream($model))->streamAggregated(
+            ModelRequest::prepare($model, $summarizationMessages),
             new StreamOptions(
                 systemPrompt: $this->summarizationSystemPrompt ??
                     self::DEFAULT_SUMMARIZATION_PROMPT,
+                cancellationSignal: $signal,
+                invocationContext: $invocationContext,
             ),
         );
 
@@ -389,11 +456,12 @@ final class SummarizingConversationManager implements ConversationManager
         }
 
         $result = $aggregator->getReturn();
+        if ($result->metadata?->usage !== null) {
+            $invocationContext?->recordUsage($result->metadata->usage, $model->providerName(), $model->modelId());
+        }
         $summary = trim($result->message->text());
-        if ($summary === "") {
-            $summary = ConversationMessageUtils::messagesToSummaryText(
-                $messages,
-            );
+        if ($summary === '' || !in_array($result->stopReason, [StopReason::EndTurn, StopReason::StopSequence], true)) {
+            throw new \RuntimeException('Failed to generate summary: the model did not return a text summary.');
         }
 
         return $this->messageFromSummaryText($summary);
@@ -423,11 +491,7 @@ final class SummarizingConversationManager implements ConversationManager
             return $messages;
         }
 
-        $firstMessage = $messages[0] ?? null;
-        if (
-            $firstMessage instanceof Message &&
-            $firstMessage->toArray() === $this->summaryMessage->toArray()
-        ) {
+        if (in_array($this->summaryMessage, $messages)) {
             return $messages;
         }
 
