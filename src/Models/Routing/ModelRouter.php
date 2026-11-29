@@ -167,7 +167,7 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
 
             $this->selectForCall(
                 $context->invocationState,
-                $this->context($context->messages, $context->systemPrompt, $context->toolSpecs),
+                $this->context($context->messages, $context->systemPrompt, $context->toolSpecs, $context->invocationContext, $context->agent->currentCancellationSignal()),
             );
 
             return $context;
@@ -249,6 +249,8 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
                 $messages,
                 $options?->systemPrompt,
                 $options === null ? [] : $options->toolSpecs,
+                $options?->invocationContext,
+                $options?->cancellationSignal,
             ),
         );
     }
@@ -298,6 +300,8 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
                 $messages,
                 $options?->systemPrompt,
                 $options === null ? [] : $options->toolSpecs,
+                $options?->invocationContext,
+                $options?->cancellationSignal,
             );
             try {
                 $candidate = $this->validated(
@@ -379,6 +383,8 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
             toolSpecs: $context->toolSpecs,
             candidates: $this->candidates,
             attempts: [],
+            invocationContext: $context->invocationContext,
+            cancellationSignal: $context->cancellationSignal,
         );
         $candidate = $this->validated($this->strategy->select($nested), $nested);
         if (!$candidate instanceof RoutingCandidate) {
@@ -415,6 +421,8 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
         array $messages,
         string|array|null $systemPrompt,
         array $toolSpecs,
+        ?\Strands\Agent\InvocationContext $invocationContext = null,
+        ?\Strands\Agent\CancellationSignal $cancellationSignal = null,
     ): RoutingContext {
         if (is_array($systemPrompt)) {
             $systemPrompt = array_values($systemPrompt);
@@ -426,6 +434,8 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
             toolSpecs: array_values($toolSpecs),
             candidates: $this->candidates,
             attempts: $this->attempts,
+            invocationContext: $invocationContext,
+            cancellationSignal: $cancellationSignal,
         );
     }
 

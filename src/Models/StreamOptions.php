@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
+use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
 use Strands\Tools\ToolChoice;
 use Strands\Tools\ToolSpec;
@@ -24,6 +25,7 @@ final readonly class StreamOptions
         public int $dynamicTrailingBlocks = 0,
         public ?\Strands\Agent\CancellationSignal $cancellationSignal = null,
         public ?string $invocationId = null,
+        public ?InvocationContext $invocationContext = null,
     ) {
     }
 
@@ -39,6 +41,7 @@ final readonly class StreamOptions
             dynamicTrailingBlocks: $dynamicTrailingBlocks,
             cancellationSignal: $this->cancellationSignal,
             invocationId: $this->invocationId,
+            invocationContext: $this->invocationContext,
         );
     }
 
@@ -55,6 +58,7 @@ final readonly class StreamOptions
             $this->dynamicTrailingBlocks,
             $this->cancellationSignal,
             $this->invocationId,
+            $this->invocationContext,
         );
     }
 }

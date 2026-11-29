@@ -1683,6 +1683,7 @@ final class Agent implements AgentBase, LocalAgent
                         ? $structuredOutputRequest
                         : null,
                     invocationId: $this->modelInvocationId,
+                    invocationContext: $this->activeInvocationContext,
                 );
                 $hasModelMiddleware = $this->middlewareRegistry->hasHandlers(MiddlewareStages::invokeModel());
                 if (!$hasModelMiddleware) {
@@ -1753,6 +1754,7 @@ final class Agent implements AgentBase, LocalAgent
                         dynamicTrailingBlocks: $dynamicTrailingBlocks,
                         cancellationSignal: $streamOptions->cancellationSignal,
                         invocationId: $streamOptions->invocationId,
+                        invocationContext: $streamOptions->invocationContext,
                     );
                 }
                 if ($interrupts !== []) {
@@ -1862,6 +1864,7 @@ final class Agent implements AgentBase, LocalAgent
                                     structuredOutput: $context->structuredOutputRequest,
                                     invocationId: $streamOptions->invocationId,
                                     dynamicTrailingBlocks: $context->dynamicTrailingBlocks,
+                                    invocationContext: $context->invocationContext,
                                 );
                                 $context->model->prepareModelCall($context->messages, $resolved);
 
