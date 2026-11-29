@@ -230,6 +230,22 @@ final class UpstreamProviderAnthropicTest extends TestCase
         iterator_to_array($this->model($history, ['content' => []])->stream([Message::user(new ImageBlock('bmp', ['bytes' => 'x']))]));
     }
 
+    public function testMessagesCacheOptOutKeepsTheSystemAndCallerPlacedMessagePoints(): void
+    {
+        $history = [];
+        $model = $this->model($history, ['content' => []], ['cacheConfig' => new CacheConfig(messagesTtl: false)]);
+        iterator_to_array($model->stream([
+            Message::user([new TextBlock('manual'), new CachePointBlock(ttl: '1h')]),
+            Message::assistant('answer'),
+            Message::user('latest'),
+        ], new StreamOptions(systemPrompt: 'system')));
+
+        $body = $this->body($history);
+        self::assertSame(['type' => 'ephemeral'], $body['system'][0]['cache_control']);
+        self::assertSame(['type' => 'ephemeral', 'ttl' => '1h'], $body['messages'][0]['content'][0]['cache_control']);
+        self::assertArrayNotHasKey('cache_control', $body['messages'][2]['content'][0]);
+    }
+
     public function testUnsupportedDocumentFormatIsRejectedBeforeHttp(): void
     {
         $history = [];

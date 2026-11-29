@@ -29,6 +29,8 @@ final class OpenAIResponsesModel extends Model
 {
     private const string REASONING_PROVIDER = 'openai_responses';
     private const string ENCRYPTED_REASONING = 'reasoning.encrypted_content';
+    private const array CACHE_LIFETIMES = ['30m', '12h'];
+    private const array CACHEABLE_INPUT_TYPES = ['input_text', 'input_image', 'input_file'];
 
     private ClientInterface $client;
     private string $apiKey;
@@ -183,7 +185,7 @@ final class OpenAIResponsesModel extends Model
                 throw $error;
             }
 
-            $this->rejectedReasoningModelId = $this->modelId();
+            $this->rejectedReasoningModelId = is_string($body['model'] ?? null) ? $body['model'] : $this->modelId();
             $options['json']['input'] = $withoutReasoning;
 
             return $this->client->request('POST', $this->requestPath, $options);
@@ -198,13 +200,39 @@ final class OpenAIResponsesModel extends Model
         array $messages,
         ?StreamOptions $options,
     ): array {
+        $native = $this->nativeResponsesFields();
+        $nativeInput = array_key_exists('input', $native);
+        $modelId = is_string($native['model'] ?? null) ? $native['model'] : $this->modelId();
+        $info = $modelId === $this->modelId() ? $this->modelInfo() : ModelMetadata::lookup($modelId ?? '');
+        $cache = CacheConfig::from($this->configValue('cacheConfig', 'cache_config'));
+        $cachePoints = $cache !== null && $info?->capabilities->promptCaching === 'cachePoints';
+        $explicitCache = false;
+        $input = [];
+        if (!$nativeInput) {
+            if ($cachePoints && $cache->messagesTtl !== false) {
+                [$input, $explicitCache] = $this->formatCacheableMessages(
+                    $messages,
+                    $modelId,
+                    max(0, $options->dynamicTrailingBlocks ?? 0),
+                    $cache->messagesTtl,
+                );
+            } else {
+                $input = $this->formatMessages($messages, $modelId);
+            }
+        }
+        $systemPrompt = self::systemText($options);
         $body = Json::omitNull([
             "model" => $this->modelId(),
-            "input" => $this->formatMessages($messages),
+            "input" => $input,
             "tool_choice" => $this->formatToolChoice($options),
+            'instructions' => $systemPrompt,
         ]);
-        if (is_string($options?->systemPrompt)) {
-            $body["instructions"] = $options->systemPrompt;
+        if (
+            $systemPrompt !== null && $systemPrompt !== '' && !$this->isStateful() && !$nativeInput
+            && !array_key_exists('instructions', $native) && $info?->capabilities->systemPromptPlacement === 'message'
+        ) {
+            unset($body['instructions']);
+            $body['input'] = [['role' => 'developer', 'content' => [['type' => 'input_text', 'text' => $systemPrompt]]], ...$input];
         }
 
         if ($options?->structuredOutput instanceof StructuredOutputRequest) {
@@ -222,7 +250,7 @@ final class OpenAIResponsesModel extends Model
             $body["service_tier"] = $serviceTier;
         }
 
-        $body = $this->mergeProviderRequestFields($body);
+        $body = array_replace($body, $native);
         $tools = $this->formatTools($options);
         if ($tools !== null) {
             $nativeTools = $body['tools'] ?? [];
@@ -243,7 +271,125 @@ final class OpenAIResponsesModel extends Model
             }
         }
 
-        return $this->applyOpenAICacheConfig($body, $options);
+        $body = $this->applyOpenAICacheConfig($body, $options);
+        $cacheDefaults = $explicitCache ? ['mode' => 'explicit'] : [];
+        if ($cachePoints && in_array($cache->ttl, self::CACHE_LIFETIMES, true)) {
+            $cacheDefaults['ttl'] = $cache->ttl;
+        }
+        $nativeCache = $body['prompt_cache_options'] ?? [];
+        if ($cacheDefaults !== [] && is_array($nativeCache)) {
+            $body['prompt_cache_options'] = array_replace($cacheDefaults, $nativeCache);
+        }
+
+        return $body;
+    }
+
+    /** @return array<string, mixed> */
+    private function nativeResponsesFields(): array
+    {
+        $native = $this->mergeProviderRequestFields([]);
+        $extra = $native['extra_body'] ?? null;
+        if (!is_array($extra)) {
+            return $native;
+        }
+        unset($native['extra_body']);
+        if (is_array($native['prompt_cache_options'] ?? null) && is_array($extra['prompt_cache_options'] ?? null)) {
+            $extra['prompt_cache_options'] = array_replace($native['prompt_cache_options'], $extra['prompt_cache_options']);
+        }
+
+        return array_replace($native, $extra);
+    }
+
+    private static function systemText(?StreamOptions $options): ?string
+    {
+        $system = $options?->systemPrompt;
+        if (!is_array($system)) {
+            return $system;
+        }
+        $text = array_filter($system, static fn (ContentBlock $block): bool => $block instanceof TextBlock);
+
+        return $text === [] ? null : implode('', array_map(static fn (TextBlock $block): string => $block->text, $text));
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return array{list<array<string, mixed>>, bool}
+     */
+    private function formatCacheableMessages(array $messages, ?string $modelId, int $trailing, bool|string|null $ttl): array
+    {
+        $input = [];
+        $explicit = $trailing > 0;
+        $point = ['mode' => 'explicit'];
+        if (is_string($ttl) && in_array($ttl, self::CACHE_LIFETIMES, true)) {
+            $point['ttl'] = $ttl;
+        }
+        $lastIndex = array_key_last($messages);
+        foreach ($messages as $index => $message) {
+            $dynamic = $message->role === Role::User && $index === $lastIndex ? $trailing : 0;
+            $boundary = max(0, count($message->content) - $dynamic);
+            $durable = $dynamic === 0 ? $message : Message::user(array_slice($message->content, 0, $boundary));
+            $items = $this->formatMessages([$durable], $modelId);
+            self::normalizeToolOutputs($items);
+            if ($message->role === Role::User && self::markLastInputPart($items, $point)) {
+                $explicit = true;
+            }
+            if ($dynamic > 0) {
+                $tail = $this->formatMessages([Message::user(array_slice($message->content, $boundary))], $modelId);
+                self::normalizeToolOutputs($tail);
+                self::appendDynamicContent($items, $tail);
+            }
+            array_push($input, ...$items);
+        }
+
+        return [$input, $explicit];
+    }
+
+    /** @param list<array<string, mixed>> $items */
+    private static function normalizeToolOutputs(array &$items): void
+    {
+        foreach ($items as &$item) {
+            if (($item['type'] ?? null) === 'function_call_output' && is_string($item['output']) && $item['output'] !== '') {
+                $item['output'] = [['type' => 'input_text', 'text' => $item['output']]];
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string, mixed>> $items
+     * @param array<string, string> $point
+     */
+    private static function markLastInputPart(array &$items, array $point): bool
+    {
+        for ($index = count($items) - 1; $index >= 0; $index--) {
+            $field = ($items[$index]['type'] ?? null) === 'function_call_output' ? 'output' : 'content';
+            $parts = $items[$index][$field] ?? null;
+            if (!is_array($parts)) {
+                continue;
+            }
+            foreach (array_reverse($parts, preserve_keys: true) as $partIndex => $part) {
+                if (is_array($part) && in_array($part['type'] ?? null, self::CACHEABLE_INPUT_TYPES, true)) {
+                    $items[$index][$field][$partIndex]['prompt_cache_breakpoint'] = $point;
+
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $items
+     * @param list<array<string, mixed>> $tail
+     */
+    private static function appendDynamicContent(array &$items, array $tail): void
+    {
+        $last = array_key_last($items);
+        if ($last !== null && isset($items[$last]['role'], $tail[0]['role'])) {
+            $items[$last]['content'] = [...$items[$last]['content'], ...$tail[0]['content']];
+            array_shift($tail);
+        }
+        array_push($items, ...$tail);
     }
 
     private function formatToolChoice(?StreamOptions $options): mixed
@@ -267,10 +413,9 @@ final class OpenAIResponsesModel extends Model
      * @param list<Message> $messages
      * @return list<array<string, mixed>>
      */
-    private function formatMessages(array $messages): array
+    private function formatMessages(array $messages, ?string $modelId): array
     {
         $formatted = [];
-        $modelId = $this->modelId();
         foreach ($messages as $message) {
             $parts = [];
             $toolCalls = [];

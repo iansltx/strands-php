@@ -718,7 +718,7 @@ final class AnthropicModel extends Model
                     continue;
                 }
                 if ($block instanceof CachePointBlock) {
-                    if ($cache === null || ($index === $lastUser && !$marked)) {
+                    if ($cache === null || $cache->messagesTtl === false || ($index === $lastUser && !$marked)) {
                         $marked = $this->attachCacheControl($content, $block->ttl ?? $cache?->ttlForMessages());
                     }
                     continue;
@@ -734,7 +734,7 @@ final class AnthropicModel extends Model
                     $content[] = $formattedBlock;
                 }
             }
-            if ($cache !== null && $index === $lastUser && !$marked) {
+            if ($cache !== null && $cache->messagesTtl !== false && $index === $lastUser && !$marked) {
                 $this->attachCacheControl($content, $cache->ttlForMessages(), $dynamicTrailingBlocks);
             }
             if ($content !== []) {

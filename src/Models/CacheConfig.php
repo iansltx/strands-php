@@ -11,7 +11,7 @@ final readonly class CacheConfig implements \JsonSerializable
         public string $type = "default",
         public ?string $ttl = null,
         public bool|string|null $toolsTtl = null,
-        public ?string $messagesTtl = null,
+        public bool|string|null $messagesTtl = null,
         public string|false|null $cacheKey = null,
         public bool|string $systemPromptTtl = true,
     ) {
@@ -30,7 +30,7 @@ final readonly class CacheConfig implements \JsonSerializable
      *     toolsTtl?: bool|string,
      *     cacheKey?: string|false,
      *     systemPromptTtl?: bool|string,
-     *     messagesTtl?: string
+     *     messagesTtl?: bool|string
      * }
      */
     public function toArray(): array
@@ -68,7 +68,7 @@ final readonly class CacheConfig implements \JsonSerializable
      *     toolsTtl?: bool|string,
      *     cacheKey?: string|false,
      *     systemPromptTtl?: bool|string,
-     *     messagesTtl?: string
+     *     messagesTtl?: bool|string
      * }
      */
     public function jsonSerialize(): array
@@ -97,7 +97,7 @@ final readonly class CacheConfig implements \JsonSerializable
 
     public function ttlForMessages(): ?string
     {
-        return $this->messagesTtl ?? $this->ttl;
+        return is_string($this->messagesTtl) ? $this->messagesTtl : ($this->messagesTtl === false ? null : $this->ttl);
     }
 
     /** @return array{cachePoint: array<string, string>} */
@@ -151,7 +151,7 @@ final readonly class CacheConfig implements \JsonSerializable
             ),
             cacheKey: self::cacheKeyFrom($config),
             systemPromptTtl: self::optionalSection($config, "systemPromptTtl", "system_prompt_ttl") ?? true,
-            messagesTtl: self::optionalString(
+            messagesTtl: self::optionalSection(
                 $config,
                 "messagesTtl",
                 "messagesTTL",

@@ -147,6 +147,16 @@ final class UpstreamProviderCachingTest extends TestCase
         self::assertSame([['text' => 'hi']], $body['messages'][0]['content']);
     }
 
+    public function testBedrockCanDisableMessageCachingWithSystemCachingEnabled(): void
+    {
+        $history = [];
+        $model = $this->bedrock($history, ['cacheConfig' => new CacheConfig(messagesTtl: false)]);
+        $body = $this->request($model, [Message::user('task')], new StreamOptions(systemPrompt: 'system'), $history);
+
+        self::assertArrayHasKey('cachePoint', $body['system'][1]);
+        self::assertSame([['text' => 'task']], $body['messages'][0]['content']);
+    }
+
     public function testBedrockKeepsPlacedBoundaryAndStripsOlderAndExtraPoints(): void
     {
         $history = [];

@@ -1204,7 +1204,7 @@ final class BedrockModel extends Model
     private function injectMessageCachePoint(array &$messages, int $dynamicTrailingBlocks, int $systemCachePoints): void
     {
         $cache = $this->cacheConfig();
-        if ($cache === null || !$this->automaticCachingEnabled()) {
+        if ($cache === null || $cache->messagesTtl === false || !$this->automaticCachingEnabled()) {
             return;
         }
         $lastUserIndex = null;
