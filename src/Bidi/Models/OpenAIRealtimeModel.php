@@ -246,7 +246,13 @@ final class OpenAIRealtimeModel implements BidiModel
     private function sendHistory(array $messages): void
     {
         $calls = [];
-        foreach ($messages as $message) {
+        foreach ($messages as $index => $message) {
+            if (
+                ($message->metadata['custom']['bidi']['kind'] ?? null) === 'tool_dispatch' ||
+                ($messages[$index + 1]->metadata['custom']['bidi']['kind'] ?? null) === 'tool_dispatch'
+            ) {
+                continue;
+            }
             $parts = [];
             foreach ($message->content as $block) {
                 if ($block instanceof TextBlock || $block instanceof ImageBlock) {

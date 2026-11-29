@@ -6,7 +6,8 @@ namespace Strands\Agent;
 
 use Generator;
 use Strands\ContextManager\ContextManager;
-use Strands\Experimental\Bidi\Models\BidiModel;
+use Strands\Bidi\Models\BidiModel;
+use Strands\Experimental\Bidi\Models\BidiModel as LegacyBidiModel;
 use Strands\Hooks\HookOrder;
 use Strands\Hooks\HookRegistry;
 use Strands\Messages\ContentBlock;
@@ -42,7 +43,7 @@ interface LocalAgent
 
     public function hooks(): HookRegistry;
 
-    public function model(): Model|BidiModel;
+    public function model(): Model|BidiModel|LegacyBidiModel;
 
     public function auxModel(): ?Model;
 

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Experimental\Hooks;
 
-use Strands\Experimental\Bidi\Agent\BidiAgent;
+use Strands\Bidi\Agent\LocalBidiAgent;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Tools\Tool;
@@ -13,7 +13,7 @@ final class BidiAfterToolCallEvent extends BidiHookEvent
 {
     /** @param array<string, mixed> $invocationState */
     public function __construct(
-        BidiAgent $agent,
+        LocalBidiAgent $agent,
         public readonly ?Tool $selectedTool,
         public readonly ToolUseBlock $toolUse,
         public readonly array $invocationState,

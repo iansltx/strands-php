@@ -6,6 +6,7 @@ namespace Strands\Experimental\Bidi\Agent;
 
 use Generator;
 use Strands\Agent\StateStore;
+use Strands\Bidi\Agent\LocalBidiAgent;
 use Strands\Experimental\Bidi\Types\BidiOutputEvent;
 use Strands\Experimental\Bidi\Types\BidiToolResultEvent;
 use Strands\Experimental\Bidi\Types\BidiToolStreamEvent;
@@ -22,16 +23,17 @@ final class ToolExecutor
 {
     /** @return Generator<int, BidiOutputEvent, mixed, ToolResultBlock> */
     public function stream(
-        BidiAgent $agent,
+        LocalBidiAgent $agent,
         ToolUseBlock $toolUse,
         StateStore $invocationState,
     ): Generator {
         $selectedTool = $agent->toolRegistry()->get($toolUse->name);
+        $originalState = $invocationState->all();
         $beforeEvent = new BidiBeforeToolCallEvent(
             $agent,
             $selectedTool,
             $toolUse,
-            $invocationState->all(),
+            $originalState,
         );
         $interrupts = $agent->dispatch($beforeEvent);
         if ($interrupts !== []) {
@@ -52,12 +54,19 @@ final class ToolExecutor
 
         $selectedTool = $beforeEvent->selectedTool;
         $toolUse = $beforeEvent->toolUse;
-        $invocationState->replace($beforeEvent->invocationState);
+        foreach (array_diff_key($originalState, $beforeEvent->invocationState) as $key => $_) {
+            $invocationState->delete($key);
+        }
+        foreach ($beforeEvent->invocationState as $key => $value) {
+            if (!array_key_exists($key, $originalState) || $value !== $originalState[$key]) {
+                $invocationState->set($key, $value);
+            }
+        }
 
-        if ($beforeEvent->cancelTool !== false) {
+        if ($beforeEvent->cancelTool !== false || $agent->isCancelled()) {
             $message = is_string($beforeEvent->cancelTool)
                 ? $beforeEvent->cancelTool
-                : "tool cancelled by user";
+                : ($agent->isCancelled() ? 'Tool execution cancelled' : "tool cancelled by user");
             $result = $this->afterHooks(
                 agent: $agent,
                 selectedTool: $selectedTool,
@@ -150,7 +159,7 @@ final class ToolExecutor
     }
 
     private function afterHooks(
-        BidiAgent $agent,
+        LocalBidiAgent $agent,
         ?Tool $selectedTool,
         ToolUseBlock $toolUse,
         StateStore $invocationState,

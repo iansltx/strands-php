@@ -34,6 +34,7 @@ final class BidiEventFactory
             BidiConnectionRestartEvent::TYPE => BidiConnectionRestartEvent::fromArray($data),
             BidiUsageEvent::TYPE => BidiUsageEvent::fromArray($data),
             BidiToolUseBlocksEvent::TYPE => BidiToolUseBlocksEvent::fromArray($data),
+            BidiToolResultMessageEvent::TYPE => BidiToolResultMessageEvent::fromArray($data),
             default => throw new \InvalidArgumentException('Unknown Bidi output event type.'),
         };
     }
