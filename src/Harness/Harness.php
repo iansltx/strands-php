@@ -11,6 +11,9 @@ use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\ContextManager\ContextManagerConfig;
 use Strands\ContextManager\StashConfig;
 use Strands\Harness\Internal\McpServers;
+use Strands\Harness\Tools\MontyRuntime;
+use Strands\Harness\Tools\ProgrammaticRuntime;
+use Strands\Harness\Tools\ProgrammaticToolCaller;
 use Strands\Harness\Tools\WebFetch;
 use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
@@ -52,6 +55,7 @@ final class Harness
         ?Sandbox $sandbox = null,
         ?string $baseDir = null,
         ?Storage $storage = null,
+        ?ProgrammaticRuntime $programmaticRuntime = null,
     ): Agent {
         $options = $config instanceof Options ? $config : ($config ?? Config::define())->toOptions($baseDir);
         $values = $options->toArray();
@@ -85,6 +89,7 @@ final class Harness
             $sandbox ?? new NotASandboxLocalEnvironment(),
             $storage,
             webFetchModel: $webFetchModel,
+            programmaticRuntime: $programmaticRuntime,
         );
     }
 
@@ -104,10 +109,11 @@ final class Harness
         ?Storage $storage = null,
         ?AgentSpec $child = null,
         ?Model $webFetchModel = null,
+        ?ProgrammaticRuntime $programmaticRuntime = null,
     ): Agent {
         $values = $options->toArray();
         $plugins = self::plugins($values, $options, $consumerPlugins);
-        $builtins = self::builtinTools($selection, $webFetchModel ?? $model);
+        $builtins = self::builtinTools($selection, $webFetchModel ?? $model, $programmaticRuntime ?? new MontyRuntime());
         $subagent = $selection['subagent'];
         if ($subagent !== false) {
             $depth = $subagent instanceof \stdClass ? ($subagent->maxDepth ?? null) : null;
@@ -118,7 +124,7 @@ final class Harness
             ));
             $choices = array_values(array_unique([...$builtinNames, ...$namedConsumerTools]));
             $builtins['subagent'] = Subagent::create(
-                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webFetchModel): Agent {
+                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webFetchModel, $programmaticRuntime): Agent {
                     $childTools = $tools;
                     $childSelection = $selection;
                     if ($spec->tools !== null) {
@@ -131,7 +137,17 @@ final class Harness
                             $tool instanceof McpClient || ($tool instanceof Tool && in_array($tool->name(), $spec->tools, true))));
                     }
 
-                    return self::assemble($options, $model, $childSelection, $childTools, $consumerPlugins, $sandbox, child: $spec, webFetchModel: $webFetchModel);
+                    return self::assemble(
+                        $options,
+                        $model,
+                        $childSelection,
+                        $childTools,
+                        $consumerPlugins,
+                        $sandbox,
+                        child: $spec,
+                        webFetchModel: $webFetchModel,
+                        programmaticRuntime: $programmaticRuntime,
+                    );
                 },
                 tools: new Choice($choices, multiple: true),
                 context: new Choice(['none', 'all', 'no_tools']),
@@ -247,7 +263,7 @@ final class Harness
      * @param array<string, bool|\stdClass> $selection
      * @return array<string, Tool>
      */
-    private static function builtinTools(array $selection, Model $webFetchModel): array
+    private static function builtinTools(array $selection, Model $webFetchModel, ProgrammaticRuntime $runtime): array
     {
         $tools = [];
         foreach ($selection as $name => $option) {
@@ -263,6 +279,7 @@ final class Harness
                 'write' => Write::create(),
                 'edit' => Edit::create(),
                 'web_fetch' => WebFetch::make($webFetchModel, is_string($transport) ? $transport : 'curl'),
+                'programmatic_tool_caller' => self::programmatic($settings, $runtime),
                 default => null,
             };
             if ($tool !== null) {
@@ -271,6 +288,21 @@ final class Harness
         }
 
         return $tools;
+    }
+
+    /** @param array<string, mixed> $settings */
+    private static function programmatic(array $settings, ProgrammaticRuntime $runtime): ProgrammaticToolCaller
+    {
+        $allowed = $settings['allowedTools'] ?? null;
+        if ($allowed !== null && (!is_array($allowed) || !array_is_list($allowed) || !array_all($allowed, static fn (mixed $name): bool => is_string($name)))) {
+            throw new ConfigValidationException(['programmatic_tool_caller.allowedTools must list tool names.']);
+        }
+        $timeout = array_key_exists('timeout', $settings) ? $settings['timeout'] : ProgrammaticToolCaller::DEFAULT_TIMEOUT;
+        if ($timeout !== null && !is_int($timeout) && !is_float($timeout)) {
+            throw new ConfigValidationException(['programmatic_tool_caller.timeout must be a number or null.']);
+        }
+
+        return new ProgrammaticToolCaller($allowed, $timeout, $runtime);
     }
 
     /**

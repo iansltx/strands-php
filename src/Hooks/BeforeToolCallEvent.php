@@ -22,7 +22,8 @@ final class BeforeToolCallEvent extends HookEvent
         public ToolUseBlock $toolUse,
         public ?Tool $selectedTool = null,
         public ?StateStore $invocationState = null,
+        ?InvocationContext $invocationContext = null,
     ) {
-        $this->invocationContext = $agent->currentInvocationContext();
+        $this->invocationContext = $invocationContext ?? $agent->currentInvocationContext();
     }
 }

@@ -2479,6 +2479,7 @@ final class Agent implements AgentBase, LocalAgent
     }
 
     /**
+     * @param (\Closure(Tool): bool)|null $allowNestedTool
      * @return Generator<int, object, mixed, ToolResultBlock>
      */
     private function invokeResolvedTool(
@@ -2486,16 +2487,22 @@ final class Agent implements AgentBase, LocalAgent
         ?Tool $tool,
         StateStore $invocationState,
         ?TaskExecution $task = null,
+        ?ToolContext $nested = null,
+        ?\Closure $allowNestedTool = null,
     ): Generator {
-        $interruptState = $task === null ? $this->interruptState : $task->interruptState;
-        $cancelSignal = $task ?? $this->currentCancellationSignal();
-        $invocationContext = $task === null ? $this->activeInvocationContext : $task->invocationContext;
-        $terminal = function (mixed $context) use ($interruptState, $cancelSignal, $invocationContext, $task): Generator {
+        $interruptState = $task->interruptState ?? $nested->interruptState
+            ?? ($nested === null ? $this->interruptState : new InterruptState());
+        $cancelSignal = $task ?? $nested->cancellationSignal ?? $this->currentCancellationSignal();
+        $invocationContext = $task !== null ? $task->invocationContext : ($nested === null ? $this->activeInvocationContext : $nested->invocationContext);
+        $terminal = function (mixed $context) use ($interruptState, $cancelSignal, $invocationContext, $task, $allowNestedTool): Generator {
             if (!$context instanceof ExecuteToolContext) {
                 throw new \TypeError(sprintf('ExecuteTool middleware must pass an ExecuteToolContext, got %s.', get_debug_type($context)));
             }
             if ($task !== null && $this->backgroundTasks?->allowed($context->tool) !== true) {
                 throw new ToolException('ExecuteTool middleware selected a tool that cannot run in the background.');
+            }
+            if ($allowNestedTool !== null && $context->tool !== null && !$allowNestedTool($context->tool)) {
+                throw new ToolException('The selected tool cannot run inside a programmatic call.');
             }
 
             return yield from $this->executeResolvedTool(new ToolContext(
@@ -2513,6 +2520,70 @@ final class Agent implements AgentBase, LocalAgent
         return $this->middlewareRegistry->hasHandlers($stage)
             ? yield from $this->middlewareRegistry->invoke($stage, $context, $terminal)
             : yield from $terminal($context);
+    }
+
+    /**
+     * Execute a nested tool without adding a model turn or conversation messages.
+     * @internal
+     * @param \Closure(Tool): bool $allowed
+     */
+    public function executeNestedTool(ToolContext $scope, \Closure $allowed): ToolResultBlock
+    {
+        if ($scope->agent !== $this) {
+            throw new \InvalidArgumentException('The nested tool context belongs to another agent.');
+        }
+        $use = $scope->toolUse;
+        $state = $scope->invocationState;
+        $selected = $this->toolRegistry->get($use->name);
+        do {
+            $started = $this->eventLoopMetrics->now();
+            $trace = new Trace('Tool ' . $use->name, startTime: $started);
+            $before = new BeforeToolCallEvent($this, $use, $selected, $state, $scope->invocationContext);
+            try {
+                if ($scope->cancellationSignal?->isCancelled()) {
+                    throw new ToolException('Tool execution cancelled.');
+                }
+                $interrupts = $this->hooks->dispatch($before);
+                if ($interrupts !== []) {
+                    throw new InterruptException($interrupts[0], array_slice($interrupts, 1));
+                }
+                $cancel = $before->cancel !== false ? $before->cancel : $before->cancelTool;
+                if ($cancel !== false) {
+                    throw new ToolException(is_string($cancel) ? $cancel : 'Tool call cancelled by a hook.');
+                }
+                $effective = $before->selectedTool ?? $this->toolRegistry->get($before->toolUse->name);
+                $stream = $this->invokeResolvedTool($before->toolUse, $effective, $state, nested: $scope, allowNestedTool: $allowed);
+                foreach ($stream as $_event) {
+                    if ($scope->cancellationSignal?->isCancelled()) {
+                        throw new ToolException('Tool execution cancelled.');
+                    }
+                }
+                $result = $stream->getReturn();
+            } catch (\Throwable $error) {
+                $message = $error instanceof InterruptException
+                    ? sprintf('Tool "%s" requires approval. Call it directly.', $use->name)
+                    : $error->getMessage();
+                $result = new ToolResultBlock($use->toolUseId, 'error', [new TextBlock($message)], $error);
+            }
+            $duration = $this->eventLoopMetrics->now() - $started;
+            $after = new AfterToolCallEvent(
+                $this,
+                $before->toolUse,
+                $result,
+                $before->selectedTool,
+                $state,
+                $result->error,
+                duration: $duration,
+                invocationContext: $scope->invocationContext
+            );
+            try {
+                $this->assertNoUnexpectedInterrupts($this->hooks->dispatch($after), 'afterToolCall');
+            } finally {
+                $this->eventLoopMetrics->addToolUsage($use, $duration, $trace, $after->result->status === 'success');
+            }
+        } while ($after->retry && !$scope->cancellationSignal?->isCancelled());
+
+        return $after->result;
     }
 
     private function executeBackgroundTask(Tool $tool, TaskExecution $task): ToolResultBlock

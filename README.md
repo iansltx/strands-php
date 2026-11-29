@@ -42,6 +42,10 @@ $result = $agent->invoke('What is 2 + 2?');
 echo $result->text();
 ```
 
+## Harness programmatic tools
+
+`Strands\Harness\Harness::create()` includes `programmatic_tool_caller`. To use it, install `pydantic-monty==0.0.23` in a Python environment and set `STRANDS_MONTY_PYTHON` to that environment’s interpreter. The tool otherwise uses `python3` from `PATH`. The interpreter runs the program in Monty and sends tool calls back through the PHP agent’s hooks and middleware.
+
 ## Quality gates
 
 ```sh

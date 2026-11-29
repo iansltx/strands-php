@@ -10,6 +10,7 @@
     "amphp/byte-stream": "^2.1",
     "amphp/http-client": "^5.3",
     "amphp/pipeline": "^1.2",
+    "amphp/process": "^2.1",
     "amphp/websocket-client": "^2.0",
     "guzzlehttp/guzzle": "^7.9",
     "psr/http-client": "^1.0",
