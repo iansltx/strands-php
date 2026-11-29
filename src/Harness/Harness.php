@@ -285,7 +285,7 @@ final class Harness
             return 'auto';
         }
         $strategies = $value->strategies ?? null;
-        if (is_array($strategies) && !array_all($strategies, is_string(...))) {
+        if (is_array($strategies) && !array_all($strategies, static fn (mixed $entry): bool => is_string($entry))) {
             throw new \InvalidArgumentException('Portable context strategies must be preset names.');
         }
         $archive = $value->archive ?? $value->stash ?? null;

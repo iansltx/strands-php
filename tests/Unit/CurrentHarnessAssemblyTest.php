@@ -102,6 +102,21 @@ final class CurrentHarnessAssemblyTest extends TestCase
         self::assertCount(1, $result->interrupts);
     }
 
+    public function testHarnessResolvesAnExplicitContextPipeline(): void
+    {
+        $agent = Harness::create(Config::define([
+            'contextManager' => ['strategies' => ['large_tool_offloading'], 'archive' => false],
+            'builtinTools' => [],
+            'builtinPlugins' => [],
+            'memory' => false,
+            'session' => false,
+            'skills' => false,
+        ]), new ScriptedModel([Events::text('done')]));
+
+        self::assertSame('custom', $agent->contextManager()?->preset());
+        self::assertSame('done', $agent->invoke('go')->text());
+    }
+
     public function testModelResolutionUsesSharedDefaultsAndMantleSearch(): void
     {
         $claude = ModelResolver::resolve();
