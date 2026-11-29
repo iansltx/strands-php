@@ -8,7 +8,7 @@ use Closure;
 use Strands\Agent\Agent;
 use Strands\Agent\Snapshot;
 use Strands\Bidi\Agent\LocalBidiAgent;
-use Strands\ContextManager\Stash;
+use Strands\ContextManager\Archive;
 use Strands\Hooks\AfterInvocationEvent;
 use Strands\Hooks\AgentInitializedEvent;
 use Strands\Hooks\HookRegistry;
@@ -34,11 +34,11 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
 
     private ?Storage $storage;
 
-    /** Raw (pre-namespace) storage, so stash data outside the session namespace stays reachable. */
+    /** Raw storage for context archives outside the session namespace. */
     private ?Storage $rawStorage = null;
 
-    /** Stash captured from the agent's context manager, used for delete-time cleanup. */
-    private ?Stash $agentStash = null;
+    /** Archive captured from the agent's context manager, used for delete-time cleanup. */
+    private ?Archive $agentArchive = null;
 
     /** @var Closure(Agent): bool|null */
     private readonly ?Closure $snapshotTrigger;
@@ -96,9 +96,9 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
                 return;
             }
             // Captured here rather than in initializeSession, which runs before the
-            // context manager plugin has created its stash (upstream captures it at the
+            // context manager plugin has created its archive (upstream captures it at the
             // same point, inside its initialize hook).
-            $this->agentStash = $event->agent->contextManager()?->stash();
+            $this->agentArchive = $event->agent->contextManager()?->archive();
             if (($this->agents[$event->agent]['load'] ?? false)) {
                 if ($this->restoreSnapshot($event->agent) && $event->agent->model()->isStateful()) {
                     $event->agent->setMessages([]);
@@ -125,7 +125,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
             }
             if ($triggered) {
                 // A failed immutable write must not advance the crash-recovery snapshot.
-                $snapshot = $this->includeStashData($event->agent, $event->agent->takeSnapshot());
+                $snapshot = $this->includeArchiveData($event->agent, $event->agent->takeSnapshot());
                 $data = $this->encode($snapshot);
                 $this->resolvedStorage()->write($this->key($event->agent->id(), Identifier::uuid7()), $data);
                 $this->resolvedStorage()->write($this->key($event->agent->id()), $data);
@@ -140,7 +140,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         $snapshotId = $isLatest ? null : Identifier::uuid7();
         $snapshot = $agent->takeSnapshot();
         if ($agent instanceof Agent) {
-            $snapshot = $this->includeStashData($agent, $snapshot);
+            $snapshot = $this->includeArchiveData($agent, $snapshot);
         }
         $this->resolvedStorage()->write($this->key($agent->id(), $snapshotId), $this->encode($snapshot));
 
@@ -156,7 +156,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         $snapshot = $this->decode($data);
         $agent->loadSnapshot($snapshot);
         if ($agent instanceof Agent) {
-            $this->restoreStashData($agent, $snapshot);
+            $this->restoreArchiveData($agent, $snapshot);
         }
 
         return true;
@@ -277,7 +277,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         foreach ($this->resolvedStorage()->list($this->sessionId . '/') as $key) {
             $this->resolvedStorage()->delete($key);
         }
-        $this->deleteStashData();
+        $this->deleteArchiveData();
     }
 
     public function deleteSession(): void
@@ -372,7 +372,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
     public function saveMultiAgentSnapshot(Graph|Swarm $orchestrator): void
     {
         $snapshot = MultiAgentSnapshot::takeSnapshot($orchestrator);
-        $snapshot = $this->includeMultiAgentStashData($orchestrator, $snapshot);
+        $snapshot = $this->includeMultiAgentArchiveData($orchestrator, $snapshot);
         $this->resolvedStorage()->write(
             $this->multiAgentKey($orchestrator->id()),
             $this->encode($snapshot),
@@ -396,7 +396,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
 
         $snapshot = $this->decode($data);
         MultiAgentSnapshot::loadSnapshot($orchestrator, $snapshot);
-        $this->restoreMultiAgentStashData($orchestrator, $snapshot);
+        $this->restoreMultiAgentArchiveData($orchestrator, $snapshot);
 
         return true;
     }
@@ -426,14 +426,14 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
     }
 
     /**
-     * Include member-agent stash data in a multi-agent snapshot during save.
+     * Include member-agent archive data in a multi-agent snapshot during save.
      *
-     * Mirrors the agent-side inline/external split: a member with durable stash storage
+     * Mirrors the agent-side inline/external split: a member with durable archive storage
      * contributes only a lightweight external reference, and a member with an ephemeral
-     * stash contributes its entries inline under its member id. Errors from takeSnapshot
-     * propagate so a snapshot is never persisted missing stash data.
+     * archive contributes its entries inline under its member id. Errors from takeSnapshot
+     * propagate so a snapshot is never persisted missing archive data.
      */
-    private function includeMultiAgentStashData(
+    private function includeMultiAgentArchiveData(
         Graph|Swarm $orchestrator,
         Snapshot $snapshot,
     ): Snapshot {
@@ -449,17 +449,17 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
                 continue;
             }
 
-            $stash = $contextManager->stash();
-            if ($stash === null) {
+            $archive = $contextManager->archive();
+            if ($archive === null) {
                 continue;
             }
 
-            if ($contextManager->stashIsDurable()) {
-                $durableType ??= $stash->storageTypeName();
+            if ($contextManager->archiveIsDurable()) {
+                $durableType ??= $archive->storageTypeName();
                 continue;
             }
 
-            $memberEntries = $stash->takeSnapshot();
+            $memberEntries = $archive->takeSnapshot();
             if ($memberEntries !== []) {
                 $inlineEntries[$memberId] = $memberEntries;
             }
@@ -468,7 +468,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         if ($inlineEntries !== []) {
             return $snapshot->withAppData([
                 ...$snapshot->appData,
-                'stash' => [
+                'archive' => [
                     'location' => 'inline',
                     'entries' => $inlineEntries,
                 ],
@@ -478,7 +478,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         if ($durableType !== null) {
             return $snapshot->withAppData([
                 ...$snapshot->appData,
-                'stash' => [
+                'archive' => [
                     'location' => 'external',
                     'storage_type' => $durableType,
                 ],
@@ -489,21 +489,21 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
     }
 
     /**
-     * Restore member-agent stash data from a multi-agent snapshot.
+     * Restore member-agent archive data from a multi-agent snapshot.
      *
-     * Storage errors are swallowed so a stash failure never prevents session restore,
+     * Storage errors are swallowed so an archive failure never prevents session restore,
      * mirroring the agent-side restore semantics.
      */
-    private function restoreMultiAgentStashData(
+    private function restoreMultiAgentArchiveData(
         Graph|Swarm $orchestrator,
         Snapshot $snapshot,
     ): void {
-        $stashData = $snapshot->appData['stash'] ?? null;
-        if (!is_array($stashData) || ($stashData['location'] ?? null) !== 'inline') {
+        $archiveData = $snapshot->appData['archive'] ?? $snapshot->appData['stash'] ?? null;
+        if (!is_array($archiveData) || ($archiveData['location'] ?? null) !== 'inline') {
             return;
         }
 
-        $entries = $stashData['entries'] ?? null;
+        $entries = $archiveData['entries'] ?? null;
         if (!is_array($entries)) {
             return;
         }
@@ -523,15 +523,15 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
                 continue;
             }
 
-            $stash = $member->contextManager()?->stash();
-            if ($stash === null) {
+            $archive = $member->contextManager()?->archive();
+            if ($archive === null) {
                 continue;
             }
 
             try {
-                $stash->loadSnapshot($memberEntries);
+                $archive->loadSnapshot($memberEntries);
             } catch (\Throwable) {
-                // Never break session restore over a stash failure.
+                // Keep session restore working through an archive failure.
             }
         }
     }
@@ -592,90 +592,91 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
     }
 
     /**
-     * Include context-manager stash data in a snapshot during save.
+     * Include context-manager archive data in a snapshot during save.
      *
-     * If the stash storage is durable, writes a lightweight external reference.
+     * If the archive storage is durable, writes a lightweight external reference.
      * If ephemeral (e.g. InMemoryStorage), serializes all entries inline. Errors from
      * takeSnapshot propagate so a snapshot carrying [ref: ...] placeholders is never
-     * persisted missing its stash data.
+     * persisted missing its archive data.
      */
-    private function includeStashData(Agent $agent, Snapshot $snapshot): Snapshot
+    private function includeArchiveData(Agent $agent, Snapshot $snapshot): Snapshot
     {
         $contextManager = $agent->contextManager();
         if ($contextManager === null) {
             return $snapshot;
         }
-        $stash = $contextManager->stash();
-        if ($stash === null) {
+        $archive = $contextManager->archive();
+        if ($archive === null) {
             return $snapshot;
         }
 
-        if ($contextManager->stashIsDurable()) {
-            return $snapshot->withAppData([...$snapshot->appData, 'stash' => [
+        if ($contextManager->archiveIsDurable()) {
+            return $snapshot->withAppData([...$snapshot->appData, 'archive' => [
                 'location' => 'external',
-                'storage_type' => $stash->storageTypeName(),
+                'storage_type' => $archive->storageTypeName(),
             ]]);
         }
 
-        $entries = $stash->takeSnapshot();
+        $entries = $archive->takeSnapshot();
         if ($entries === []) {
             return $snapshot;
         }
 
-        return $snapshot->withAppData([...$snapshot->appData, 'stash' => [
+        return $snapshot->withAppData([...$snapshot->appData, 'archive' => [
             'location' => 'inline',
             'entries' => $entries,
         ]]);
     }
 
     /**
-     * Restore context-manager stash data from a snapshot.
+     * Restore context-manager archive data from a snapshot.
      *
-     * Storage errors are swallowed so a stash failure never prevents session restore.
-     * An 'external' location means the stash data lives outside the snapshot in durable
-     * storage and needs no restore; the stash storage type is expected to agree with the
+     * Storage errors are swallowed so an archive failure never prevents session restore.
+     * An 'external' location means the archive data lives outside the snapshot in durable
+     * storage and needs no restore; the archive storage type is expected to agree with the
      * type recorded at snapshot time (upstream logs a type-mismatch warning, which this
      * session layer has no logger for).
      */
-    private function restoreStashData(Agent $agent, Snapshot $snapshot): void
+    private function restoreArchiveData(Agent $agent, Snapshot $snapshot): void
     {
-        $stashData = $snapshot->appData['stash'] ?? null;
-        if (!is_array($stashData)) {
+        // Older snapshots can hold the only copy of the original content under the legacy key.
+        $archiveData = $snapshot->appData['archive'] ?? $snapshot->appData['stash'] ?? null;
+        if (!is_array($archiveData)) {
             return;
         }
-        $stash = $agent->contextManager()?->stash();
-        if ($stash === null) {
+        $archive = $agent->contextManager()?->archive();
+        if ($archive === null) {
             return;
         }
 
-        $location = $stashData['location'] ?? null;
+        $location = $archiveData['location'] ?? null;
         if ($location === 'inline') {
-            $entries = $stashData['entries'] ?? null;
+            $entries = $archiveData['entries'] ?? null;
             if (is_array($entries)) {
                 try {
-                    $stash->loadSnapshot($entries);
+                    $archive->loadSnapshot($entries);
                 } catch (\Throwable) {
-                    // Never break session restore over a stash failure.
+                    // Keep session restore working through an archive failure.
                 }
             }
         }
     }
 
     /**
-     * Delete all stash data during session deletion.
+     * Delete all archive data during session deletion.
      *
      * When the manager was never initialized (no agent attached), falls back to deleting
-     * the context/<session_id>/ prefix directly on the base storage so stash data is not
-     * orphaned. This assumes the stash shares the same storage backend as the session
-     * manager; if the stash was configured with a separate storage, the fallback will not
-     * find its data. Storage errors are swallowed so a stash failure never prevents
+     * the context/<session_id>/ prefix directly on the base storage so archive data is not
+     * orphaned. This assumes the archive shares the same storage backend as the session
+     * manager; if the archive was configured with a separate storage, the fallback will not
+     * find its data. Storage errors are swallowed so a archive failure never prevents
      * session deletion.
      */
-    private function deleteStashData(): void
+    private function deleteArchiveData(): void
     {
         try {
-            if ($this->agentStash !== null) {
-                $this->agentStash->clearSession();
+            if ($this->agentArchive !== null) {
+                $this->agentArchive->clearSession();
             } elseif ($this->rawStorage !== null) {
                 $prefix = 'context/' . $this->sessionId . '/';
                 foreach ($this->rawStorage->list($prefix) as $key) {
@@ -683,7 +684,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
                 }
             }
         } catch (\Throwable) {
-            // A stash failure never prevents session deletion.
+            // An archive failure never prevents session deletion.
         }
     }
 

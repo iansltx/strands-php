@@ -560,7 +560,7 @@ final class UpstreamMultiAgentSnapshotSessionTest extends TestCase
         // are embedded per member id in the orchestrator snapshot's app data.
         $key = 'session/mm/scopes/multiAgent/g1/snapshots/snapshot_latest.json';
         $decoded = SessionCodec::decode(Json::decodeObject((string) $storage->read($key)));
-        $stashData = $decoded['appData']['stash'] ?? null;
+        $stashData = $decoded['appData']['archive'] ?? null;
         self::assertIsArray($stashData);
         self::assertSame('inline', $stashData['location'] ?? null);
         self::assertSame(['researcher' => $entries], $stashData['entries'] ?? null);
@@ -604,7 +604,7 @@ final class UpstreamMultiAgentSnapshotSessionTest extends TestCase
 
         $key = 'session/mm/scopes/multiAgent/g1/snapshots/snapshot_latest.json';
         $decoded = SessionCodec::decode(Json::decodeObject((string) $storage->read($key)));
-        $stashData = $decoded['appData']['stash'] ?? null;
+        $stashData = $decoded['appData']['archive'] ?? null;
         self::assertIsArray($stashData);
         self::assertSame('external', $stashData['location'] ?? null);
         self::assertSame('LocalFileStorage', $stashData['storage_type'] ?? null);

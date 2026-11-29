@@ -18,6 +18,11 @@ use Strands\Models\StreamOptions;
  */
 final class ContextState
 {
+    public ?Archive $archive;
+
+    /** @deprecated Use archive. */
+    public ?Archive $stash;
+
     /**
      * @param list<Message> $messages
      */
@@ -26,8 +31,19 @@ final class ContextState
         public readonly Agent $agent,
         public float $utilization,
         public bool $overflow = false,
-        public ?Stash $stash = null,
+        ?Archive $stash = null,
         public readonly ?StreamOptions $modelOptions = null,
+        ?Archive $archive = null,
     ) {
+        $this->archive = $archive ?? $stash;
+        $this->stash =& $this->archive;
+    }
+
+    public function __clone()
+    {
+        $archive = $this->archive;
+        unset($this->archive, $this->stash);
+        $this->archive = $archive;
+        $this->stash =& $this->archive;
     }
 }

@@ -80,17 +80,17 @@ final class ContextManager implements Plugin, RuntimePlugin
     /**
      * @param list<ContextStrategy|string>|null $strategies Ordered pipeline of context
      *   reduction strategies. Accepts concrete strategies and/or preset name strings.
-     * @param StashConfig|bool|null $stash L1 stash configuration. Null or true for
-     *   defaults (the agent's storage, or in-memory when absent); false to disable;
-     *   a config object for custom storage/options.
+     * @param ArchiveConfig|bool|null $stash Deprecated name for archive.
      * @param string|null $preset Internal resolution marker ('auto' or 'agentic')
      *   set by fromStrategy; user-constructed instances resolve to 'auto' with the
      *   default pipeline and 'custom' otherwise.
+     * @param ArchiveConfig|bool|null $archive Context archive storage and retrieval settings.
      */
     public function __construct(
         ?array $strategies = null,
-        StashConfig|bool|null $stash = null,
+        ArchiveConfig|bool|null $stash = null,
         ?string $preset = null,
+        ArchiveConfig|bool|null $archive = null,
     ) {
         if ($strategies !== null) {
             $userStrategies = StrategyPresets::resolveStrategies($strategies);
@@ -110,11 +110,11 @@ final class ContextManager implements Plugin, RuntimePlugin
         $this->deferredTools = $deferred[0] ?? null;
         $this->strategies = [...$userStrategies, new EmergencyTruncateStrategy()];
 
-        $stashConfig = $stash instanceof StashConfig ? $stash : null;
-        $this->stashDisabled = $stash === false;
-        $this->stashExplicitStorage = $stashConfig?->storage;
-        $this->enableRetrievalTool = $stash !== false
-            && ($stashConfig === null || $stashConfig->retrievalTool);
+        $archive ??= $stash;
+        $archiveConfig = $archive instanceof ArchiveConfig ? $archive : null;
+        $this->stashDisabled = $archive === false;
+        $this->stashExplicitStorage = $archiveConfig?->storage;
+        $this->enableRetrievalTool = $archive !== false && ($archiveConfig->retrievalTool ?? true);
         $this->preset = $preset ?? ($strategies === null ? 'auto' : 'custom');
     }
 
@@ -146,20 +146,28 @@ final class ContextManager implements Plugin, RuntimePlugin
         return $this->preset;
     }
 
-    /** The L1 stash instance, if stash is enabled and the agent has been initialized. */
+    /** The context archive once the agent has initialized, or null when disabled. */
+    public function archive(): ?Archive
+    {
+        return $this->stash;
+    }
+
+    /** @deprecated Use archive(). */
     public function stash(): ?Stash
     {
         return $this->stash;
     }
 
-    /**
-     * Whether the stash is backed by durable storage that survives process restarts.
-     *
-     * When true, stash data does not need to be embedded in session snapshots.
-     */
-    public function stashIsDurable(): bool
+    /** Whether the archive is backed by durable storage that survives process restarts. */
+    public function archiveIsDurable(): bool
     {
         return $this->stashIsDurable;
+    }
+
+    /** @deprecated Use archiveIsDurable(). */
+    public function stashIsDurable(): bool
+    {
+        return $this->archiveIsDurable();
     }
 
     /**
@@ -205,7 +213,7 @@ final class ContextManager implements Plugin, RuntimePlugin
             ));
         }
         if ($strategy instanceof ContextManagerConfig) {
-            return new self($strategy->strategies, $strategy->stash);
+            return new self($strategy->strategies, $strategy->stash, archive: $strategy->archive);
         }
         throw new InvalidArgumentException(sprintf(
             "Unsupported context_manager value: %s. Supported: 'auto', 'agentic',"

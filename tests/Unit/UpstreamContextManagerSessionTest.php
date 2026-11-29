@@ -4,9 +4,15 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
+use Strands\ContextManager\Archive;
+use Strands\ContextManager\ArchiveConfig;
+use Strands\ContextManager\ContextManager;
+use Strands\ContextManager\ContextManagerConfig;
+use Strands\ContextManager\ContextState;
 use Strands\ContextManager\RetrievalTool;
 use Strands\Storage\AbstractStorage;
 use Strands\Storage\InMemoryStorage;
@@ -28,7 +34,8 @@ final class UpstreamContextManagerSessionTest extends TestCase
         }
     }
 
-    public function testEphemeralStashEntriesPersistInlineAndRestoreAcrossAgents(): void
+    #[DataProvider('inlineArchiveFormats')]
+    public function testEphemeralArchiveEntriesPersistInlineAndRestoreAcrossAgents(bool $legacy): void
     {
         $storage = new InMemoryStorage();
         $manager = new SnapshotSessionManager('default-session', $storage);
@@ -41,7 +48,7 @@ final class UpstreamContextManagerSessionTest extends TestCase
         self::assertNotNull($agent->toolRegistry()->get(RetrievalTool::NAME));
 
         $agent->invoke('remember me');
-        $stash = $agent->contextManager()?->stash();
+        $stash = $agent->contextManager()?->archive();
         self::assertNotNull($stash);
         $expected = $stash->takeSnapshot();
         self::assertNotSame([], $expected);
@@ -49,10 +56,17 @@ final class UpstreamContextManagerSessionTest extends TestCase
         $snapshotData = $this->decodedLatestSnapshot($storage);
         $appData = $snapshotData['appData'];
         self::assertIsArray($appData);
-        $stashData = $appData['stash'] ?? null;
+        self::assertArrayNotHasKey('stash', $appData);
+        $stashData = $appData['archive'] ?? null;
         self::assertIsArray($stashData);
         self::assertSame('inline', $stashData['location'] ?? null);
         self::assertSame($expected, $stashData['entries'] ?? null);
+        if ($legacy) {
+            $appData['stash'] = $stashData;
+            unset($appData['archive']);
+            $snapshotData['appData'] = $appData;
+            $storage->write('session/default-session/scopes/agent/agent/snapshots/snapshot_latest.json', Json::encode($snapshotData));
+        }
 
         // Simulate a process restart losing ephemeral data, then confirm the restore
         // resurrects the stash entries from the snapshot.
@@ -65,12 +79,46 @@ final class UpstreamContextManagerSessionTest extends TestCase
             sessionManager: $manager,
             contextManager: 'auto',
         ));
-        $restoredStash = $restored->contextManager()?->stash();
+        $restoredStash = $restored->contextManager()?->archive();
         self::assertNotNull($restoredStash);
         self::assertSame($expected, $restoredStash->takeSnapshot());
         self::assertCount(2, $restored->messages());
         self::assertSame($agent->messages()[0]->trackingId, $restored->messages()[0]->trackingId);
         self::assertSame('remember me', $restored->messages()[0]->text());
+    }
+
+    /** @return iterable<string, array{bool}> */
+    public static function inlineArchiveFormats(): iterable
+    {
+        yield 'archive key' => [false];
+        yield 'legacy stash key' => [true];
+    }
+
+    public function testArchiveConfigurationTakesPrecedenceAndStrategiesShareTheSameEntryPoint(): void
+    {
+        $root = new InMemoryStorage();
+        $storage = $root->namespace('shared');
+        $agent = new Agent(new AgentConfig(
+            new ScriptedModel([Events::text('ok')]),
+            contextManager: new ContextManagerConfig(stash: false, archive: new ArchiveConfig(storage: $storage, retrievalTool: false)),
+        ));
+        $manager = $agent->contextManager();
+        self::assertInstanceOf(ContextManager::class, $manager);
+        $archive = $manager->archive();
+        self::assertInstanceOf(Archive::class, $archive);
+        self::assertSame($archive, $manager->stash());
+        self::assertFalse($manager->archiveIsDurable());
+        self::assertNull($agent->toolRegistry()->get(RetrievalTool::NAME));
+        $archive->store('first', 0, '{"text":"preserved"}');
+        self::assertSame('{"text":"preserved"}', $root->read('shared/first_0'));
+        self::assertSame(['first_0'], $archive->list('first'));
+
+        $state = new ContextState([], $agent, 0.0, archive: $archive);
+        self::assertSame($archive, $state->stash);
+        $copy = clone $state;
+        $copy->stash = null;
+        self::assertNull($copy->archive);
+        self::assertSame($archive, $state->archive);
     }
 
     public function testDeleteRemovesSnapshotAndStashData(): void
@@ -124,7 +172,7 @@ final class UpstreamContextManagerSessionTest extends TestCase
         $snapshotData = $this->decodedLatestSnapshot($sessionStorage);
         $appData = $snapshotData['appData'];
         self::assertIsArray($appData);
-        $stashData = $appData['stash'] ?? null;
+        $stashData = $appData['archive'] ?? null;
         self::assertIsArray($stashData);
         self::assertSame('external', $stashData['location'] ?? null);
         self::assertSame('LocalFileStorage', $stashData['storage_type'] ?? null);
@@ -147,7 +195,7 @@ final class UpstreamContextManagerSessionTest extends TestCase
         $snapshotData = $this->decodedLatestSnapshot($storage);
         $appData = $snapshotData['appData'];
         self::assertIsArray($appData);
-        self::assertArrayNotHasKey('stash', $appData);
+        self::assertArrayNotHasKey('archive', $appData);
         self::assertNull($agent->contextManager());
     }
 

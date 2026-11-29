@@ -41,7 +41,7 @@ final class RetrievalTool
         . '  { reference: "tu_abc123_0" }';
 
     /** Create the retrieve_context tool backed by the given stash. */
-    public static function create(Stash $stash, ?int $maxResultTokens = null): Tool
+    public static function create(Archive $stash, ?int $maxResultTokens = null): Tool
     {
         $maxChars = ($maxResultTokens ?? self::DEFAULT_MAX_RESULT_TOKENS) * TruncateMethod::CHARS_PER_TOKEN;
 
@@ -123,7 +123,7 @@ final class RetrievalTool
      * @param array<string, mixed> $input
      * @return mixed
      */
-    private static function invoke(Stash $stash, int $maxChars, array $input): mixed
+    private static function invoke(Archive $stash, int $maxChars, array $input): mixed
     {
         $reference = $input['reference'] ?? null;
         if (!is_string($reference)) {

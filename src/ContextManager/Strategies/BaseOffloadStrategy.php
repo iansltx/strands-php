@@ -6,6 +6,7 @@ namespace Strands\ContextManager\Strategies;
 
 use Strands\Agent\Agent;
 use Strands\ContextManager\AgentAwareStrategy;
+use Strands\ContextManager\Archive;
 use Strands\ContextManager\ContextState;
 use Strands\ContextManager\ContextStrategy;
 use Strands\ContextManager\OffloadConditions;
@@ -52,7 +53,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
     /** @var list<string>|null */
     protected ?array $excludeFilter;
 
-    protected ?Stash $stash = null;
+    protected ?Archive $stash = null;
 
     public function __construct(
         protected readonly OffloadTarget|OffloadToolFilter|null $target = null,
@@ -176,7 +177,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
     /** Apply the strategy to the context. */
     public function apply(ContextState $context): bool
     {
-        $this->stash = $context->stash;
+        $this->stash = $context->archive;
 
         if ($this->isMessageLevel) {
             $utilizationThreshold = $this->utilizationThreshold ?? 0.0;

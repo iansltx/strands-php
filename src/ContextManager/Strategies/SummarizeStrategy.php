@@ -219,7 +219,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         $signed = $summary->provider !== null;
         $replaced = $signed ? $covered : array_slice($covered, 1);
         try {
-            $reference = $context->stash?->storeMessageRange($replaced);
+            $reference = $context->archive?->storeMessageRange($replaced);
         } catch (\Throwable) {
             $reference = null;
         }

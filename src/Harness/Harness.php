@@ -9,7 +9,7 @@ use Strands\Agent\AgentBase;
 use Strands\Agent\AgentConfig;
 use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\ContextManager\ContextManagerConfig;
-use Strands\ContextManager\StashConfig;
+use Strands\ContextManager\ArchiveConfig;
 use Strands\Harness\Internal\McpServers;
 use Strands\Harness\Tools\MontyRuntime;
 use Strands\Harness\Tools\ProgrammaticRuntime;
@@ -422,12 +422,12 @@ final class Harness
         }
         $archive = $value->archive ?? $value->stash ?? null;
         if ($archive instanceof \stdClass) {
-            $archive = new StashConfig(retrievalTool: ($archive->retrievalTool ?? true) === true);
+            $archive = new ArchiveConfig(retrievalTool: ($archive->retrievalTool ?? true) === true);
         }
 
         return new ContextManagerConfig(
             strategies: is_array($strategies) ? array_values(array_filter($strategies, is_string(...))) : null,
-            stash: is_bool($archive) || $archive instanceof StashConfig ? $archive : null,
+            archive: is_bool($archive) || $archive instanceof ArchiveConfig ? $archive : null,
         );
     }
 
