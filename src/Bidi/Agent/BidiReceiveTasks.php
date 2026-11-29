@@ -115,10 +115,20 @@ final class BidiReceiveTasks
                 $this->fail($error);
             }
         } finally {
-            $this->conversation->closePending();
-            $this->readerDone = true;
-            $this->finishQueue();
+            try {
+                $this->closePending();
+            } catch (\Throwable $error) {
+                $this->fail($error);
+            } finally {
+                $this->readerDone = true;
+                $this->finishQueue();
+            }
         }
+    }
+
+    public function closePending(): void
+    {
+        $this->conversation->closePending();
     }
 
     /** @param non-empty-list<ToolUseBlock> $uses */

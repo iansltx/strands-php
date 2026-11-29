@@ -7,6 +7,7 @@ namespace Strands\Session;
 use Closure;
 use Strands\Agent\Agent;
 use Strands\Agent\Snapshot;
+use Strands\Bidi\Agent\LocalBidiAgent;
 use Strands\ContextManager\Stash;
 use Strands\Hooks\AfterInvocationEvent;
 use Strands\Hooks\AgentInitializedEvent;
@@ -41,7 +42,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
 
     /** @var Closure(Agent): bool|null */
     private readonly ?Closure $snapshotTrigger;
-    /** @var \WeakMap<Agent, array{load: bool, save: bool}> */
+    /** @var \WeakMap<Agent|LocalBidiAgent, array{load: bool, save: bool}> */
     private \WeakMap $agents;
 
     /** @var array<string, Graph|Swarm> Orchestrators initialized with this manager, by id. */
@@ -73,7 +74,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         return $this->sessionId;
     }
 
-    public function initializeSession(Agent $agent, bool $autoLoad = true, bool $autoSave = true): void
+    public function initializeSession(Agent|LocalBidiAgent $agent, bool $autoLoad = true, bool $autoSave = true): void
     {
         if ($this->storage === null) {
             $storage = $agent->storage();
@@ -81,6 +82,11 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
             $this->storage = $storage instanceof NamespacedStorage ? $storage : $storage->namespace('session');
         }
         $this->agents[$agent] = ['load' => $autoLoad, 'save' => $autoSave];
+    }
+
+    public function saveLatestOn(): SaveLatestStrategy
+    {
+        return $this->saveLatestOn;
     }
 
     public function registerHooks(HookRegistry $registry): void
@@ -129,16 +135,19 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         });
     }
 
-    public function saveSnapshot(Agent $agent, bool $isLatest = false): ?string
+    public function saveSnapshot(Agent|LocalBidiAgent $agent, bool $isLatest = false): ?string
     {
         $snapshotId = $isLatest ? null : Identifier::uuid7();
-        $snapshot = $this->includeStashData($agent, $agent->takeSnapshot());
+        $snapshot = $agent->takeSnapshot();
+        if ($agent instanceof Agent) {
+            $snapshot = $this->includeStashData($agent, $snapshot);
+        }
         $this->resolvedStorage()->write($this->key($agent->id(), $snapshotId), $this->encode($snapshot));
 
         return $snapshotId;
     }
 
-    public function restoreSnapshot(Agent $agent, ?string $snapshotId = null): bool
+    public function restoreSnapshot(Agent|LocalBidiAgent $agent, ?string $snapshotId = null): bool
     {
         $data = $this->resolvedStorage()->read($this->key($agent->id(), $snapshotId));
         if ($data === null) {
@@ -146,13 +155,15 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         }
         $snapshot = $this->decode($data);
         $agent->loadSnapshot($snapshot);
-        $this->restoreStashData($agent, $snapshot);
+        if ($agent instanceof Agent) {
+            $this->restoreStashData($agent, $snapshot);
+        }
 
         return true;
     }
 
     /** @return list<string> */
-    public function listSnapshotIds(Agent|string $agent, ?int $limit = null, ?string $startAfter = null): array
+    public function listSnapshotIds(Agent|LocalBidiAgent|string $agent, ?int $limit = null, ?string $startAfter = null): array
     {
         if ($startAfter !== null) {
             $this->validateSnapshotId($startAfter);
@@ -160,7 +171,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
         if ($limit !== null && $limit <= 0) {
             return [];
         }
-        $agentId = $agent instanceof Agent ? $agent->id() : $agent;
+        $agentId = is_string($agent) ? $agent : $agent->id();
         $prefix = $this->prefix($agentId) . 'immutable_history/';
         $ids = [];
         foreach ($this->resolvedStorage()->list($prefix) as $key) {

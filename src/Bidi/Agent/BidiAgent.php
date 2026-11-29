@@ -31,16 +31,27 @@ use Strands\Runtime\AggregateException;
 use Strands\Runtime\StopAll;
 use Strands\Runtime\TaskGroup;
 use Strands\Sandbox\Sandbox;
+use Strands\Session\IdentifiedSessionManager;
+use Strands\Session\SaveLatestStrategy;
+use Strands\Session\SessionManager;
+use Strands\Session\SnapshotSessionManager;
 use Strands\Storage\Storage;
+use Strands\Support\Identifier;
 
 /** An agent that exchanges typed model events and input concurrently over a live connection. */
 final class BidiAgent extends LocalBidiAgent
 {
     private bool $starting = false;
     private bool $receiving = false;
+    private ?BidiReceiveTasks $receiver = null;
     private DeferredCancellation $connectionCancellation;
     private StateStore $invocationState;
     private readonly LocalMutex $sendLock;
+    private readonly LocalMutex $sessionLock;
+    private readonly ?string $sessionId;
+    private readonly SaveLatestStrategy $saveLatestOn;
+    /** @var \Closure(self): bool|null */
+    private readonly ?\Closure $snapshotTrigger;
 
     /**
      * @param iterable<mixed> $tools
@@ -48,6 +59,7 @@ final class BidiAgent extends LocalBidiAgent
      * @param list<Message> $messages
      * @param array<class-string, callable(object): void|list<callable(object): void>> $hooks
      * @param array<string, mixed> $state
+     * @param (callable(self): bool)|null $snapshotTrigger
      */
     public function __construct(
         private readonly BidiModel $model,
@@ -63,20 +75,71 @@ final class BidiAgent extends LocalBidiAgent
         ?Storage $storage = null,
         ?Model $auxModel = null,
         private readonly int $toolConcurrency = 8,
+        private readonly ?SessionManager $sessionManager = null,
+        ?string $sessionId = null,
+        bool $autoLoadSession = true,
+        private readonly bool $autoSaveSession = true,
+        ?SaveLatestStrategy $saveLatestOn = null,
+        ?callable $snapshotTrigger = null,
     ) {
         if ($toolConcurrency < 1 || $toolConcurrency > 64) {
             throw new \InvalidArgumentException('Bidi tool concurrency must be between 1 and 64.');
         }
         parent::__construct($tools, $systemPrompt, $messages, $id, $name, $description, $hooks, $state, sandbox: $sandbox, storage: $storage, auxModel: $auxModel);
         $this->sendLock = new LocalMutex();
+        $this->sessionLock = new LocalMutex();
         $this->connectionCancellation = new DeferredCancellation();
         $this->invocationState = new StateStore();
+        $identifiedSession = $sessionManager instanceof IdentifiedSessionManager ? $sessionManager->sessionId() : null;
+        if ($identifiedSession !== null && $sessionId !== null && $identifiedSession !== $sessionId) {
+            throw new \InvalidArgumentException('The Bidi session id must match the session manager.');
+        }
+        $this->sessionId = $sessionManager === null ? null : Identifier::validate($sessionId ?? $identifiedSession ?? bin2hex(random_bytes(4)));
+        $this->saveLatestOn = $saveLatestOn ?? ($sessionManager instanceof SnapshotSessionManager ? $sessionManager->saveLatestOn() : SaveLatestStrategy::Invocation);
+        $this->snapshotTrigger = $snapshotTrigger === null ? null : \Closure::fromCallable($snapshotTrigger);
+        if ($sessionManager instanceof SnapshotSessionManager) {
+            $sessionManager->initializeSession($this, $autoLoadSession, $autoSaveSession);
+            if ($autoLoadSession) {
+                $sessionManager->restoreSnapshot($this);
+            }
+        } elseif ($autoLoadSession && $this->sessionId !== null && $sessionManager !== null) {
+            $snapshot = $sessionManager->loadLatest($this->sessionId);
+            if ($snapshot !== null) {
+                $this->loadSnapshot($snapshot);
+            }
+        }
         $this->dispatch(new BidiAgentInitializedEvent($this));
     }
 
     public function model(): BidiModel
     {
         return $this->model;
+    }
+
+    public function sessionId(): ?string
+    {
+        return $this->sessionId;
+    }
+
+    public function sessionManager(): ?SessionManager
+    {
+        return $this->sessionManager;
+    }
+
+    public function appendMessages(Message ...$messages): void
+    {
+        parent::appendMessages(...$messages);
+        if ($messages !== [] && $this->saveLatestOn === SaveLatestStrategy::Message) {
+            $this->persistSession();
+        }
+    }
+
+    public function updateMessage(Message $message): void
+    {
+        parent::updateMessage($message);
+        if ($message->trackingId !== null && $this->saveLatestOn === SaveLatestStrategy::Message) {
+            $this->persistSession();
+        }
     }
 
     /** @param array<string, mixed> $invocationState */
@@ -161,14 +224,15 @@ final class BidiAgent extends LocalBidiAgent
         }
         $this->receiving = true;
         try {
-            $tasks = new BidiReceiveTasks(
+            $this->receiver = new BidiReceiveTasks(
                 $this,
                 $this->invocationState,
                 $this->connectionCancellation->getCancellation(),
                 $this->toolConcurrency,
             );
-            yield from $tasks->events($cancellation);
+            yield from $this->receiver->events($cancellation);
         } finally {
+            $this->receiver = null;
             $this->receiving = false;
         }
     }
@@ -185,10 +249,48 @@ final class BidiAgent extends LocalBidiAgent
         $this->started = false;
         $this->cancellation->cancel();
         $this->connectionCancellation->cancel();
+        StopAll::run([
+            fn () => $this->receiver?->closePending(),
+            $this->model->stop(...),
+            $this->persistAfterInvocation(...),
+            fn () => $this->dispatch(new BidiAfterInvocationEvent($this)),
+        ]);
+    }
+
+    /** @internal Save the conversation before a provider connection is replaced. */
+    public function persistSession(bool $checkpoint = false): void
+    {
+        if (!$this->autoSaveSession || $this->sessionId === null || $this->sessionManager === null) {
+            return;
+        }
+        $lock = $this->sessionLock->acquire();
         try {
-            $this->model->stop();
+            if ($this->sessionManager instanceof SnapshotSessionManager) {
+                if ($checkpoint) {
+                    $this->sessionManager->saveSnapshot($this);
+                }
+                $this->sessionManager->saveSnapshot($this, isLatest: true);
+            } else {
+                $this->sessionManager->save($this->sessionId, $this->takeSnapshot());
+            }
         } finally {
-            $this->dispatch(new BidiAfterInvocationEvent($this));
+            $lock->release();
+        }
+    }
+
+    private function persistAfterInvocation(): void
+    {
+        if (!$this->autoSaveSession || $this->sessionManager === null) {
+            return;
+        }
+        try {
+            $checkpoint = $this->snapshotTrigger !== null && ($this->snapshotTrigger)($this);
+        } catch (\Throwable) {
+            $this->persistSession();
+            return;
+        }
+        if ($checkpoint || $this->saveLatestOn !== SaveLatestStrategy::Trigger) {
+            $this->persistSession($checkpoint);
         }
     }
 

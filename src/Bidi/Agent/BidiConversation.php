@@ -60,8 +60,8 @@ final class BidiConversation
             if ($assistantOnly && $block['role'] !== Role::Assistant) {
                 continue;
             }
-            $this->agent->updateMessage($this->message($block, 'incomplete'));
             unset($this->blocks[$id]);
+            $this->agent->updateMessage($this->message($block, 'incomplete'));
         }
     }
 
