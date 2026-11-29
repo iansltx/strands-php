@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use GuzzleHttp\Client;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
@@ -24,6 +30,8 @@ use Strands\Tests\Fixtures\ScriptedModel;
 
 final class TelemetryResultParityTest extends TestCase
 {
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testStrandsTelemetryFacadeDefersToConfiguredTelemetry(): void
     {
         $clockValues = [100, 125];
@@ -52,10 +60,11 @@ final class TelemetryResultParityTest extends TestCase
             StrandsTelemetry::metricsClient(),
             StrandsTelemetry::metricsClient(),
         );
-        self::assertSame(
-            $facade,
-            $facade->setupConsoleExporter()->setupOtlpExporter()->setupMeter(),
-        );
+        $console = [];
+        $otlp = new Client(['handler' => HandlerStack::create(new MockHandler([new Response()]))]);
+        self::assertSame($facade, $facade->setupConsoleExporter(writer: static function (string $entry) use (&$console): void {
+            $console[] = $entry;
+        })->setupOtlpExporter(client: $otlp)->setupMeter());
 
         StrandsTelemetry::metricsClient()->eventLoopCycleCount->add(1, [
             "case" => "facade",
@@ -63,6 +72,7 @@ final class TelemetryResultParityTest extends TestCase
 
         $measurements = $meter->measurements();
         self::assertCount(1, $measurements);
+        self::assertCount(1, $console);
         self::assertSame(
             MetricsClient::STRANDS_EVENT_LOOP_CYCLE_COUNT,
             $measurements[0]->name,

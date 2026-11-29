@@ -15,6 +15,8 @@ final class StrandsTelemetry
 {
     private static ?Telemetry $globalTelemetry = null;
 
+    private static bool $explicitlyConfigured = false;
+
     private static ?TelemetryResource $globalResource = null;
 
     private static ?TelemetryPropagator $globalPropagator = null;
@@ -50,6 +52,18 @@ final class StrandsTelemetry
 
     public static function setTelemetry(Telemetry $telemetry): void
     {
+        self::$explicitlyConfigured = true;
+        self::installTelemetry($telemetry);
+    }
+
+    /** @internal Reading the default telemetry does not install a host configuration. */
+    public static function explicitlyConfiguredTelemetry(): ?Telemetry
+    {
+        return self::$explicitlyConfigured ? self::$globalTelemetry : null;
+    }
+
+    private static function installTelemetry(Telemetry $telemetry): void
+    {
         self::$globalTelemetry = $telemetry;
         self::$globalResource = $telemetry->resource();
         self::$globalPropagator ??= new TraceContextPropagator();
@@ -59,7 +73,7 @@ final class StrandsTelemetry
     public static function telemetry(): Telemetry
     {
         if (!self::$globalTelemetry instanceof Telemetry) {
-            self::setTelemetry(Telemetry::create());
+            self::installTelemetry(Telemetry::create());
         }
 
         if (!self::$globalTelemetry instanceof Telemetry) {

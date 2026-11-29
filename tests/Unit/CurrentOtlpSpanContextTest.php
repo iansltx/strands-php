@@ -85,4 +85,44 @@ final class CurrentOtlpSpanContextTest extends TestCase
         self::assertNotSame($one->context->traceId, $two->context->traceId);
         self::assertGreaterThanOrEqual(1_700_000_000_000_000_000, $one->startedAt);
     }
+
+    public function testTraceEndpointAndHeadersHonorSignalAndConstructorPrecedence(): void
+    {
+        $environment = [
+            'OTEL_EXPORTER_OTLP_ENDPOINT' => 'https://base.example/otlp',
+            'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT' => 'https://signal.example/custom/path',
+            'OTEL_EXPORTER_OTLP_HEADERS' => 'X-Source=general,x-shared=shared',
+            'OTEL_EXPORTER_OTLP_TRACES_HEADERS' => 'x-source=traces,x-trace=trace%20value',
+        ];
+        $previous = [];
+        foreach ($environment as $key => $value) {
+            $previous[$key] = getenv($key);
+            putenv($key . '=' . $value);
+        }
+        try {
+            $history = [];
+            $stack = HandlerStack::create(new MockHandler([new Response(), new Response()]));
+            $stack->push(Middleware::history($history));
+            $client = new Client(['handler' => $stack]);
+            $config = new TelemetryConfig();
+            foreach ([null, 'https://explicit.example'] as $endpoint) {
+                $telemetry = Telemetry::create($config, new ExportingTracer(null, new OtlpHttpTelemetryExporter(
+                    $client,
+                    $endpoint,
+                    ['X-Source' => 'explicit'],
+                ), $config->resource()));
+                $telemetry->startSpan('probe')->end();
+            }
+
+            self::assertSame('https://signal.example/custom/path', (string) $history[0]['request']->getUri());
+            self::assertSame('https://explicit.example/v1/traces', (string) $history[1]['request']->getUri());
+            self::assertSame('explicit', $history[0]['request']->getHeaderLine('X-Source'));
+            self::assertSame('shared', $history[0]['request']->getHeaderLine('X-Shared'));
+            self::assertSame('trace value', $history[0]['request']->getHeaderLine('X-Trace'));
+        } finally {
+            foreach ($previous as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
+        }
+    }
 }

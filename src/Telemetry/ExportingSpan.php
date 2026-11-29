@@ -25,7 +25,7 @@ final class ExportingSpan implements EventSpan
      * @param callable(): int $clock
      */
     public function __construct(
-        private readonly Span $delegate,
+        private readonly ?Span $delegate,
         private readonly string $spanName,
         private readonly int $startedAt,
         array $attributes,
@@ -48,14 +48,14 @@ final class ExportingSpan implements EventSpan
         bool|int|float|string|null $value,
     ): void {
         $this->assertOpen();
-        $this->delegate->setAttribute($key, $value);
+        $this->delegate?->setAttribute($key, $value);
         $this->attributes[$key] = $value;
     }
 
     public function recordException(\Throwable $exception): void
     {
         $this->assertOpen();
-        $this->delegate->recordException($exception);
+        $this->delegate?->recordException($exception);
         $this->exceptions[] = ExceptionEvent::fromThrowable($exception);
     }
 
@@ -75,7 +75,7 @@ final class ExportingSpan implements EventSpan
             return;
         }
 
-        $this->delegate->end();
+        $this->delegate?->end();
         $clock = $this->clock;
         $this->endedAt = $clock();
         $this->exporter->exportSpan(

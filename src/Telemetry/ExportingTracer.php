@@ -11,7 +11,7 @@ final class ExportingTracer implements ContextAwareTracer
 
     /** @param callable(): int|null $clock */
     public function __construct(
-        private readonly Tracer $delegate,
+        private readonly ?Tracer $delegate,
         private readonly TelemetryExporter $exporter,
         private readonly TelemetryResource $resource,
         ?callable $clock = null,
@@ -32,7 +32,7 @@ final class ExportingTracer implements ContextAwareTracer
     {
         $delegateSpan = $this->delegate instanceof ContextAwareTracer
             ? $this->delegate->startSpanWithContext($name, $attributes, $context)
-            : $this->delegate->startSpan($name, $attributes);
+            : $this->delegate?->startSpan($name, $attributes);
         $clock = $this->clock;
 
         return new ExportingSpan(

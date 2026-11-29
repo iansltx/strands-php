@@ -16,8 +16,11 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
 
     private string $endpoint;
 
+    /** @var array<string, array<string, string>> */
+    private array $headers = [];
+
     /** @var array<string, string> */
-    private array $headers;
+    private array $signalEndpoints = [];
 
     /**
      * @param array<string, string> $headers
@@ -40,7 +43,16 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
         }
 
         $this->endpoint = rtrim($configuredEndpoint, "/");
-        $this->headers = array_merge(self::headersFromEnvironment(), $headers);
+        $generalHeaders = array_change_key_case(self::headersFromEnvironment());
+        foreach (['traces', 'metrics'] as $signal) {
+            $prefix = 'OTEL_EXPORTER_OTLP_' . strtoupper($signal);
+            $signalEndpoint = getenv($prefix . '_ENDPOINT');
+            if (($endpoint === null || $endpoint === '') && is_string($signalEndpoint) && $signalEndpoint !== '') {
+                $this->signalEndpoints[$signal] = $signalEndpoint;
+            }
+            $signalHeaders = self::headersFromEnvironment(getenv($prefix . '_HEADERS') ?: '');
+            $this->headers[$signal] = array_replace($generalHeaders, array_change_key_case($signalHeaders), array_change_key_case($headers));
+        }
     }
 
     public function exportSpan(
@@ -125,7 +137,7 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
         $request = new Request(
             "POST",
             $this->urlFor($signal),
-            array_merge(["content-type" => "application/json"], $this->headers),
+            array_replace(["content-type" => "application/json"], $this->headers[$signal] ?? []),
             $body,
         );
 
@@ -152,6 +164,9 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
 
     private function urlFor(string $signal): string
     {
+        if (isset($this->signalEndpoints[$signal])) {
+            return $this->signalEndpoints[$signal];
+        }
         $suffix = "/v1/" . $signal;
         if (str_ends_with($this->endpoint, $suffix)) {
             return $this->endpoint;

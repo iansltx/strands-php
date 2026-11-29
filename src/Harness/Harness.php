@@ -17,6 +17,7 @@ use Strands\Harness\Tools\ProgrammaticToolCaller;
 use Strands\Harness\Tools\WebFetch;
 use Strands\Harness\Tools\WebSearch;
 use Strands\Harness\Internal\Paths;
+use Strands\Harness\Internal\TelemetrySetup;
 use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
@@ -33,6 +34,7 @@ use Strands\Session\SessionManager;
 use Strands\Session\SnapshotSessionManager;
 use Strands\Storage\LocalFileStorage;
 use Strands\Storage\Storage;
+use Strands\Telemetry\TelemetryPlugin;
 use Strands\Tools\Tool;
 use Strands\VendedInterventions\Cedar\CedarAuthorization;
 use Strands\VendedMemoryStores\FileMemoryStore;
@@ -368,6 +370,12 @@ final class Harness
             $plugins[] = new AgentSkills($skills);
         }
         $names = array_map(static fn(Plugin $plugin): string => $plugin->name(), $plugins);
+        if (!in_array('telemetry', $names, true) && !array_any($plugins, static fn (Plugin $plugin): bool => $plugin instanceof TelemetryPlugin)) {
+            $telemetry = TelemetrySetup::telemetry();
+            if ($telemetry?->config->enabled) {
+                $plugins[] = $telemetry->plugin();
+            }
+        }
         $requested = $values['builtinPlugins'] ?? Defaults::DEFAULT_BUILTIN_PLUGINS;
         foreach (is_array($requested) ? $requested : [] as $name) {
             $plugin = match ($name) {
