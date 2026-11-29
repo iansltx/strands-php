@@ -18,4 +18,9 @@ final readonly class AmpCancellationSignal implements CancellationSignal
     {
         return $this->cancellation->isRequested();
     }
+
+    public function cancellation(): Cancellation
+    {
+        return $this->cancellation;
+    }
 }

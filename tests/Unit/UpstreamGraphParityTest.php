@@ -441,7 +441,7 @@ final class UpstreamGraphParityTest extends TestCase
         $result = $graph->run("mixed");
 
         self::assertSame(MultiAgentStatus::Failed, $result->status());
-        self::assertSame(["ok", "broken"], $result->path());
+        self::assertEqualsCanonicalizing(["ok", "broken"], $result->path());
         self::assertSame(["ok"], $result->completedNodeIds());
         self::assertSame(["broken"], $result->failedNodeIds());
     }

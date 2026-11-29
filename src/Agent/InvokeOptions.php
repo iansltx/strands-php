@@ -27,4 +27,21 @@ final readonly class InvokeOptions
         public ?InvocationContext $invocationContext = null,
     ) {
     }
+
+    /** @internal Forward per-node cancellation while preserving the request's options. */
+    public function withCancellationSignal(CancellationSignal $signal): self
+    {
+        return new self(
+            tools: $this->tools,
+            toolChoice: $this->toolChoice,
+            structuredOutputSchema: $this->structuredOutputSchema,
+            invocationState: $this->invocationState,
+            structuredOutputPrompt: $this->structuredOutputPrompt,
+            useNativeStructuredOutput: $this->useNativeStructuredOutput,
+            limits: $this->limits,
+            cancellationSignal: $signal,
+            idempotencyToken: $this->idempotencyToken,
+            invocationContext: $this->invocationContext,
+        );
+    }
 }

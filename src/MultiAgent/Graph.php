@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace Strands\MultiAgent;
 
+use Amp\Cancellation;
+use Amp\CancelledException;
+use Amp\CompositeCancellation;
+use Amp\NullCancellation;
 use Generator;
 use Strands\Agent\Agent;
+use Strands\Agent\CancellationSignal;
 use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
@@ -13,6 +18,8 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\TextBlock;
 use Strands\Models\Metrics;
 use Strands\Models\Usage;
+use Strands\Runtime\CancellationBridge;
+use Strands\Runtime\ExecutionDeadline;
 use Strands\Session\SnapshotSessionManager;
 use Strands\Support\Json;
 
@@ -109,6 +116,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         $this->assertTimeout($overallTimeout, "Graph overall timeout");
 
         $normalizedNodes = [];
+        $executors = [];
         foreach ($nodes as $id => $agent) {
             if ($id === "") {
                 throw new \InvalidArgumentException(
@@ -128,6 +136,11 @@ final readonly class Graph implements MultiAgentOrchestrator
                 );
             }
 
+            $identity = spl_object_id($agent);
+            if (isset($executors[$identity])) {
+                throw new \InvalidArgumentException('Each graph node must use a distinct executor instance.');
+            }
+            $executors[$identity] = true;
             $normalizedNodes[$id] = $agent;
         }
 
@@ -357,7 +370,12 @@ final readonly class Graph implements MultiAgentOrchestrator
         $committedExecutionTime = $this->restoredExecutionTime($restored);
 
         $startedAt = microtime(true);
-
+        $deadline = $this->overallTimeout === null ? null : new ExecutionDeadline($this->overallTimeout);
+        $caller = $options->cancellationSignal === null ? null : new CancellationBridge($options->cancellationSignal);
+        $abort = new CompositeCancellation(
+            $deadline?->cancellation() ?? new NullCancellation(),
+            $caller?->cancellation() ?? new NullCancellation(),
+        );
 
         if ($history !== []) {
             $this->latestRunState->record(
@@ -383,8 +401,12 @@ final readonly class Graph implements MultiAgentOrchestrator
         $step = count($history);
 
         while ($readyNodeIds !== []) {
-            if ($this->isOverallTimeoutExceeded($startedAt)) {
-                $reason = $this->overallTimeoutReason();
+            $reason = $this->cancellationReason($abort, $options->cancellationSignal, $startedAt);
+            if ($reason !== null) {
+                $cancelled = $options->cancellationSignal?->isCancelled() ?? false;
+                if ($history === []) {
+                    $history[] = $this->failedNode($readyNodeIds[0], $reason);
+                }
 
                 $result = $this->buildResult(
                     invocationContext: $options->invocationContext,
@@ -399,7 +421,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                         $this->elapsedMilliseconds($startedAt),
                 );
 
-                yield $this->event("multiAgentTimeout", [
+                yield $this->event($cancelled ? 'multiAgentCancelled' : 'multiAgentTimeout', [
                     "scope" => "overall",
                     "reason" => $reason,
                 ]);
@@ -407,9 +429,26 @@ final readonly class Graph implements MultiAgentOrchestrator
                 return yield from $this->finalize($result);
             }
 
-            $batch = $readyNodeIds;
+            if ($step >= $this->maxSteps) {
+                return yield from $this->finalize($this->buildResult(
+                    invocationContext: $options->invocationContext,
+                    history: $history,
+                    status: MultiAgentStatus::Failed,
+                    reason: sprintf('Graph exceeded max steps (%d).', $this->maxSteps),
+                    shared: $shared,
+                    accumulatedUsage: $accumulatedUsage,
+                    accumulatedMetrics: $accumulatedMetrics,
+                    executionCount: $executionCount,
+                    executionTimeMs: $committedExecutionTime + $this->elapsedMilliseconds($startedAt),
+                ));
+            }
+            $limited = count($readyNodeIds) > $this->maxSteps - $step;
+            $batch = array_slice($readyNodeIds, 0, $this->maxSteps - $step);
             $readyNodeIds = [];
             $timeoutReason = null;
+            $interrupted = false;
+            $accountingBefore = [];
+            $workers = [];
 
             // Publish the entire batch before any executor or snapshot hook can run.
             // Scheduling state is separate from results: dispatched nodes have no output yet.
@@ -418,20 +457,6 @@ final readonly class Graph implements MultiAgentOrchestrator
             }
 
             foreach ($batch as $nodeId) {
-                if ($step >= $this->maxSteps) {
-                    $reason = sprintf('Graph exceeded max steps (%d).', $this->maxSteps);
-                    return yield from $this->finalize($this->buildResult(
-                        invocationContext: $options->invocationContext,
-                        history: $history,
-                        status: MultiAgentStatus::Failed,
-                        reason: $reason,
-                        shared: $shared,
-                        accumulatedUsage: $accumulatedUsage,
-                        accumulatedMetrics: $accumulatedMetrics,
-                        executionCount: $executionCount,
-                        executionTimeMs: $committedExecutionTime + $this->elapsedMilliseconds($startedAt),
-                    ));
-                }
                 if ($this->resetOnRevisit && isset($visited[$nodeId])) {
                     ExecutionSupport::restoreSnapshot(
                         $this->nodes[$nodeId],
@@ -469,67 +494,55 @@ final readonly class Graph implements MultiAgentOrchestrator
                         $invocationState,
                     );
 
-                $beforeAccounting = AccountingSnapshot::before($agent);
-                $nodeStartedAt = microtime(true);
-                $executionStream = ExecutionSupport::stream(
-                    $agent,
-                    $nodeInput,
-                    $options,
-                    isset($resumedInterrupted[$nodeId]) ? $responses : null,
-                );
-                foreach ($executionStream as $event) {
-                    yield $this->event("multiAgentNodeStream", [
-                        "nodeId" => $nodeId,
-                        "event" => $event,
-                    ]);
-                }
+                $accountingBefore[$nodeId] = AccountingSnapshot::before($agent);
+                $nodeResponses = isset($resumedInterrupted[$nodeId]) ? $responses : null;
+                $workers[$nodeId] = static function (CancellationSignal $signal) use ($agent, $nodeInput, $options, $nodeResponses): Generator {
+                    return yield from ExecutionSupport::stream($agent, $nodeInput, $options->withCancellationSignal($signal), $nodeResponses);
+                };
+            }
 
-                $execution = $executionStream->getReturn();
-                $elapsed = microtime(true) - $nodeStartedAt;
-                $status = ExecutionSupport::resultStatus($execution);
-                $reason = null;
-                if ($this->isNodeTimeoutExceeded($elapsed)) {
-                    $status = MultiAgentStatus::Failed;
-                    $reason = $this->nodeTimeoutReason($nodeId);
-                }
+            $batchStream = GraphBatch::stream($workers, $this->nodeTimeout, $abort);
+            try {
+                foreach ($batchStream as $nodeId => $outcome) {
+                    if (!$outcome instanceof GraphNodeExecution) {
+                        yield $this->event('multiAgentNodeStream', ['nodeId' => $nodeId, 'event' => $outcome]);
+                        continue;
+                    }
+                    if ($outcome->error !== null && !$outcome->timedOut) {
+                        throw $outcome->error;
+                    }
+                    $agent = $this->nodes[$nodeId];
+                    $elapsed = $outcome->seconds;
+                    $reason = $outcome->timedOut ? $this->nodeTimeoutReason($nodeId) : null;
+                    $execution = $outcome->result;
+                    if ($execution === null && $reason === null) {
+                        throw new \RuntimeException(sprintf('Graph node "%s" ended without a result.', $nodeId));
+                    }
+                    $accounting = $execution === null ? new AccountingSnapshot() : AccountingSnapshot::fromResult($execution, $accountingBefore[$nodeId]);
+                    $execution ??= ExecutionSupport::syntheticAgentResult($reason ?? '', MultiAgentStatus::Failed);
+                    $status = $reason !== null ? MultiAgentStatus::Failed : ExecutionSupport::resultStatus($execution);
+                    $nodeResult = new GraphNodeResult(
+                        nodeId: $nodeId,
+                        agent: $agent,
+                        result: $execution,
+                        status: $status,
+                        executionTime: $execution instanceof MultiAgentAccounting
+                            ? $execution->executionTime() : (int) round($elapsed * 1000),
+                        accumulatedUsage: $accounting->usage,
+                        accumulatedMetrics: $accounting->metrics,
+                        executionCount: $accounting->executionCount,
+                    );
 
-                $accounting = AccountingSnapshot::fromResult($execution, $beforeAccounting);
-                $nodeUsage = $accounting->usage;
-                $nodeMetrics = $accounting->metrics;
-                $nodeExecutionCount = $accounting->executionCount;
+                    $this->nodeStatuses->offsetSet($nodeId, $status);
+                    $history[] = $nodeResult;
+                    $results[$nodeId] = $nodeResult;
+                    $shared->addContext($nodeId, 'output', $nodeResult->text());
+                    $accumulatedUsage = ExecutionSupport::accumulateUsage($accumulatedUsage, $accounting->usage);
+                    $accumulatedMetrics = ExecutionSupport::accumulateMetrics($accumulatedMetrics, $accounting->metrics);
+                    $executionCount += $accounting->executionCount;
 
-                $nodeResult = new GraphNodeResult(
-                    nodeId: $nodeId,
-                    agent: $agent,
-                    result: $execution,
-                    status: $status,
-                    executionTime: $execution instanceof MultiAgentAccounting
-                        ? $execution->executionTime() : (int) round($elapsed * 1000),
-                    accumulatedUsage: $nodeUsage,
-                    accumulatedMetrics: $nodeMetrics,
-                    executionCount: $nodeExecutionCount,
-                );
-
-                $this->nodeStatuses->offsetSet($nodeId, $status);
-                $history[] = $nodeResult;
-                $results[$nodeId] = $nodeResult;
-                $shared->addContext($nodeId, "output", $nodeResult->text());
-
-                $accumulatedUsage = ExecutionSupport::accumulateUsage(
-                    $accumulatedUsage,
-                    $nodeUsage,
-                );
-                $accumulatedMetrics = ExecutionSupport::accumulateMetrics(
-                    $accumulatedMetrics,
-                    $nodeMetrics,
-                );
-                $executionCount += $nodeExecutionCount;
-
-                // Commit the mid-run state before the node-stop event so lifecycle hooks
-                // (snapshot session persistence under the "node" strategy) capture live
-                // state rather than a stale or empty serialization.
-                $this->latestRunState->record(
-                    $this->buildResult(
+                    // Snapshot hooks see the committed result and the remaining in-flight nodes.
+                    $this->latestRunState->record($this->buildResult(
                         invocationContext: $options->invocationContext,
                         history: $history,
                         status: MultiAgentStatus::Executing,
@@ -537,74 +550,59 @@ final readonly class Graph implements MultiAgentOrchestrator
                         accumulatedUsage: $accumulatedUsage,
                         accumulatedMetrics: $accumulatedMetrics,
                         executionCount: $executionCount,
-                        executionTimeMs: $committedExecutionTime +
-                            $this->elapsedMilliseconds($startedAt),
-                    ),
-                    $invocationState,
-                );
+                        executionTimeMs: $committedExecutionTime + $this->elapsedMilliseconds($startedAt),
+                    ), $invocationState);
 
-                yield $this->event("multiAgentNodeStop", [
-                    "nodeId" => $nodeId,
-                    "status" => $nodeResult->status()->value,
-                    "elapsedSeconds" => $elapsed,
-                    "result" => $nodeResult,
-                    "reason" => $reason,
-                ]);
-                yield $this->event("multiAgentAfterNode", [
-                    "nodeId" => $nodeId,
-                    "status" => $nodeResult->status()->value,
-                ]);
-
-                if ($reason !== null) {
-                    $failed[$nodeId] = true;
-                    $timeoutReason = $reason;
-
-                    yield $this->event("multiAgentNodeTimeout", [
-                        "nodeId" => $nodeId,
-                        "reason" => $reason,
+                    yield $this->event('multiAgentNodeStop', [
+                        'nodeId' => $nodeId, 'status' => $status->value, 'elapsedSeconds' => $elapsed,
+                        'result' => $nodeResult, 'reason' => $reason,
                     ]);
+                    yield $this->event('multiAgentAfterNode', ['nodeId' => $nodeId, 'status' => $status->value]);
 
-                    break;
+                    if ($reason !== null) {
+                        $timeoutReason = $reason;
+                        yield $this->event('multiAgentNodeTimeout', ['nodeId' => $nodeId, 'reason' => $reason]);
+                        break;
+                    }
+                    if ($status === MultiAgentStatus::Interrupted) {
+                        $interrupted = true;
+                        yield $this->event('multiAgentNodeInterrupt', [
+                            'nodeId' => $nodeId, 'interrupts' => ExecutionSupport::resultInterrupts($execution),
+                        ]);
+                    } elseif ($status === MultiAgentStatus::Failed) {
+                        $failed[$nodeId] = true;
+                    } else {
+                        $completed[$nodeId] = true;
+                    }
                 }
-
-                if ($status === MultiAgentStatus::Interrupted) {
-                    yield $this->event("multiAgentNodeInterrupt", [
-                        "nodeId" => $nodeId,
-                        "interrupts" => ExecutionSupport::resultInterrupts(
-                            $execution,
-                        ),
-                    ]);
-
-                    $result = $this->buildResult(
-                        invocationContext: $options->invocationContext,
-                        history: $history,
-                        status: MultiAgentStatus::Interrupted,
-                        shared: $shared,
-                        accumulatedUsage: $accumulatedUsage,
-                        accumulatedMetrics: $accumulatedMetrics,
-                        executionCount: $executionCount,
-                        executionTimeMs: $committedExecutionTime +
-                            $this->elapsedMilliseconds($startedAt),
-                    );
-
-                    return yield from $this->finalize($result);
+            } catch (CancelledException $error) {
+                if ($this->cancellationReason($abort, $options->cancellationSignal, $startedAt) === null) {
+                    throw $error;
                 }
-
-                if ($status === MultiAgentStatus::Failed) {
-                    $failed[$nodeId] = true;
-
-                    continue;
-                }
-
-                $completed[$nodeId] = true;
+            } finally {
+                unset($batchStream);
             }
 
-            if ($timeoutReason !== null) {
+            $abortReason = $this->cancellationReason($abort, $options->cancellationSignal, $startedAt);
+            if ($abortReason !== null) {
+                $cancelled = $options->cancellationSignal?->isCancelled() ?? false;
+                $timeoutReason = $abortReason;
+                if ($history === []) {
+                    $history[] = $this->failedNode($batch[0], $timeoutReason);
+                }
+                yield $this->event($cancelled ? 'multiAgentCancelled' : 'multiAgentTimeout', ['scope' => 'overall', 'reason' => $timeoutReason]);
+            }
+            if ($timeoutReason !== null || $interrupted || $limited) {
+                $status = $timeoutReason === null && $interrupted ? MultiAgentStatus::Interrupted : MultiAgentStatus::Failed;
+                $reason = $timeoutReason;
+                if ($reason === null && !$interrupted) {
+                    $reason = sprintf('Graph exceeded max steps (%d).', $this->maxSteps);
+                }
                 $result = $this->buildResult(
                     invocationContext: $options->invocationContext,
                     history: $history,
-                    status: MultiAgentStatus::Failed,
-                    reason: $timeoutReason,
+                    status: $status,
+                    reason: $reason,
                     shared: $shared,
                     accumulatedUsage: $accumulatedUsage,
                     accumulatedMetrics: $accumulatedMetrics,
@@ -1731,15 +1729,29 @@ final readonly class Graph implements MultiAgentOrchestrator
         return (int) round((microtime(true) - $startedAt) * 1000);
     }
 
-    private function isNodeTimeoutExceeded(float $elapsed): bool
+    private function failedNode(string $nodeId, string $reason): GraphNodeResult
     {
-        return $this->nodeTimeout !== null && $elapsed > $this->nodeTimeout;
+        $this->nodeStatuses->offsetSet($nodeId, MultiAgentStatus::Failed);
+
+        return new GraphNodeResult(
+            $nodeId,
+            $this->nodes[$nodeId],
+            ExecutionSupport::syntheticAgentResult($reason, MultiAgentStatus::Failed),
+            MultiAgentStatus::Failed,
+        );
     }
 
-    private function isOverallTimeoutExceeded(float $startedAt): bool
+    /** @phpstan-impure */
+    private function cancellationReason(Cancellation $abort, ?CancellationSignal $caller, float $startedAt): ?string
     {
-        return $this->overallTimeout !== null &&
-            microtime(true) - $startedAt > $this->overallTimeout;
+        if ($caller?->isCancelled()) {
+            return 'Graph execution cancelled.';
+        }
+        if ($abort->isRequested() || ($this->overallTimeout !== null && microtime(true) - $startedAt > $this->overallTimeout)) {
+            return $this->overallTimeoutReason();
+        }
+
+        return null;
     }
 
     private function nodeTimeoutReason(string $nodeId): string
@@ -1761,7 +1773,7 @@ final readonly class Graph implements MultiAgentOrchestrator
 
     private function assertTimeout(?float $timeout, string $label): void
     {
-        if ($timeout !== null && $timeout <= 0.0) {
+        if ($timeout !== null && (!is_finite($timeout) || $timeout <= 0.0)) {
             throw new \InvalidArgumentException(
                 sprintf("%s must be greater than zero.", $label),
             );

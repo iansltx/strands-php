@@ -153,7 +153,7 @@ final class CurrentGraphDispatchParityTest extends TestCase
     }
 
     #[DataProvider('snapshotModes')]
-    public function testRestoreRunsFanInOnceAfterLeftStopsWithRightStillDispatched(bool $persist): void
+    public function testRestoreRunsFanInOnceAfterLeftStopsWithRightStillInFlight(bool $persist): void
     {
         $left = $this->node('left');
         $right = $this->node('right');
@@ -187,12 +187,12 @@ final class CurrentGraphDispatchParityTest extends TestCase
 
         self::assertSame(['right'], $state['nextNodesToExecute']);
         self::assertSame('completed', $state['nodeStatuses']['left']);
-        self::assertSame('dispatched', $state['nodeStatuses']['right']);
+        self::assertSame('executing', $state['nodeStatuses']['right']);
         self::assertSame(['left'], $state['path']);
         self::assertCount(1, $state['nodeResults']);
         self::assertSame(1, $state['executionCount']);
-        self::assertSame(0, $right->calls);
         self::assertSame(0, $join->calls);
+        unset($stream);
 
         $resumedLeft = $this->node('left');
         $resumedRight = $this->node('right');
@@ -252,8 +252,7 @@ final class CurrentGraphDispatchParityTest extends TestCase
         $state = $graph->serializeState();
         self::assertSame(['left'], $state['path']);
         self::assertSame(['right'], $state['nextNodesToExecute']);
-        self::assertSame('dispatched', $state['nodeStatuses']['right']);
-        self::assertSame(1, $right->calls);
+        self::assertSame('executing', $state['nodeStatuses']['right']);
     }
 
     public function testFailedNodePrunesItsWholeBranchWithoutEvaluatingOutgoingConditions(): void
