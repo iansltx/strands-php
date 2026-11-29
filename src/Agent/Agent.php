@@ -81,6 +81,8 @@ use Strands\Storage\NamespacedStorage;
 use Strands\Telemetry\CurrentContext;
 use Strands\Telemetry\EventLoopMetrics;
 use Strands\Telemetry\Trace;
+use Strands\Hooks\AfterEventLoopCycleEvent;
+use Strands\Hooks\BeforeEventLoopCycleEvent;
 use Strands\Tools\StructuredOutputTool;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolChoice;
@@ -1682,9 +1684,14 @@ final class Agent implements AgentBase, LocalAgent
                     $this->eventLoopMetrics->cycleCount + 1,
                 ),
             ];
-            [$cycleStartTime, $cycleTrace] = $this->eventLoopMetrics->startCycle(
+            [, $cycleTrace] = $this->eventLoopMetrics->startCycle(
                 $cycleAttributes,
             );
+            $this->assertNoUnexpectedInterrupts($this->hooks->dispatch(new BeforeEventLoopCycleEvent(
+                $this,
+                $cycleTrace->id,
+                $this->messages,
+            )), 'beforeEventLoopCycle');
 
             $replayToolUse = $this->checkpointResumePosition === CheckpointPosition::AfterModel
                 && $lastMessage->toolUses() !== [];
@@ -1693,7 +1700,7 @@ final class Agent implements AgentBase, LocalAgent
             $emptyToolUseAttempts = 0;
             while (!$replayToolUse) {
                 if ($this->isCancelled()) {
-                    $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+                    $this->endModelCycle($cycleTrace, $cycleAttributes);
 
                     $lastMessage = Message::assistant($this->cancelMessage ?? 'Cancelled by user');
                     yield $this->appendMessageEvent($lastMessage, $invocationState);
@@ -1804,11 +1811,7 @@ final class Agent implements AgentBase, LocalAgent
                             structuredOutputRetry: $structuredOutputRetry,
                         ),
                     );
-                    $this->eventLoopMetrics->endCycle(
-                        $cycleStartTime,
-                        $cycleTrace,
-                        $cycleAttributes,
-                    );
+                    $this->endModelCycle($cycleTrace, $cycleAttributes);
                     yield $this->interruptEvent();
 
                     return $this->finalizeResult(
@@ -1948,11 +1951,7 @@ final class Agent implements AgentBase, LocalAgent
                         continue;
                     }
 
-                    $this->eventLoopMetrics->endCycle(
-                        $cycleStartTime,
-                        $cycleTrace,
-                        $cycleAttributes,
-                    );
+                    $this->endModelCycle($cycleTrace, $cycleAttributes, error: $exception);
                     throw $exception;
                 }
 
@@ -1991,8 +1990,9 @@ final class Agent implements AgentBase, LocalAgent
                         $modelAttempt++;
                         continue;
                     }
-                    $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
-                    throw new ModelException('Model stopped for tool use twice without returning a tool use block.');
+                    $error = new ModelException('Model stopped for tool use twice without returning a tool use block.');
+                    $this->endModelCycle($cycleTrace, $cycleAttributes, $result->message, error: $error);
+                    throw $error;
                 }
 
                 break;
@@ -2022,7 +2022,7 @@ final class Agent implements AgentBase, LocalAgent
             ) {
                 yield $this->appendMessageEvent($assistantMessage, $invocationState);
                 if ($stopReason === StopReason::Cancelled) {
-                    $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+                    $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage);
                     break;
                 }
                 $firstStructuredTurn = $negotiateStructuredOutput && !$structuredOutputRetry;
@@ -2038,14 +2038,15 @@ final class Agent implements AgentBase, LocalAgent
                     $limitReason = $this->activeInvocationContext?->reachedLimit();
                     if ($limitReason !== null) {
                         $stopReason = $limitReason;
-                        $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+                        $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage);
                         break;
                     }
                     if (!$this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration)) {
-                        $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
-                        throw new StructuredOutputError(
+                        $error = new StructuredOutputError(
                             $parseResult->error ?? 'Structured output did not match the schema.',
                         );
+                        $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage, error: $error);
+                        throw $error;
                     }
                     $retryMessage = $firstStructuredTurn && $structuredOutputRequest !== null
                         ? Message::user($structuredOutputRequest->prompt)
@@ -2053,19 +2054,11 @@ final class Agent implements AgentBase, LocalAgent
                     yield $this->appendMessageEvent($retryMessage, $invocationState);
                     $lastMessage = $retryMessage;
                     $structuredOutputRetry = true;
-                    $this->eventLoopMetrics->endCycle(
-                        $cycleStartTime,
-                        $cycleTrace,
-                        $cycleAttributes,
-                    );
+                    $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage);
                     continue;
                 }
                 $lastMessage = $assistantMessage;
-                $this->eventLoopMetrics->endCycle(
-                    $cycleStartTime,
-                    $cycleTrace,
-                    $cycleAttributes,
-                );
+                $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage);
                 break;
             }
 
@@ -2080,11 +2073,7 @@ final class Agent implements AgentBase, LocalAgent
 
             $afterModelCheckpoint = $this->afterModelCheckpoint();
             if ($afterModelCheckpoint instanceof Checkpoint) {
-                $this->eventLoopMetrics->endCycle(
-                    $cycleStartTime,
-                    $cycleTrace,
-                    $cycleAttributes,
-                );
+                $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage);
 
                 return $this->finalizeResult(
                     $assistantMessage,
@@ -2109,11 +2098,7 @@ final class Agent implements AgentBase, LocalAgent
             );
 
             if ($toolResults instanceof AgentResult) {
-                $this->eventLoopMetrics->endCycle(
-                    $cycleStartTime,
-                    $cycleTrace,
-                    $cycleAttributes,
-                );
+                $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage);
 
                 return $toolResults;
             }
@@ -2130,7 +2115,7 @@ final class Agent implements AgentBase, LocalAgent
                     $parseResult = $this->extractStructuredOutput($structuredMessage, $structuredOutputRequest);
                     $structuredOutput = $parseResult->valid ? $parseResult->value : $structuredOutput;
                 }
-                $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
+                $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage, $toolResultMessage);
 
                 return yield from $this->finishToolCancellation($assistantMessage, $invocationState, $structuredOutput);
             }
@@ -2151,32 +2136,22 @@ final class Agent implements AgentBase, LocalAgent
                     );
                     yield $this->appendMessageEvent($retryMessage, $invocationState);
                     $lastMessage = $retryMessage;
-                    $this->eventLoopMetrics->endCycle(
-                        $cycleStartTime,
-                        $cycleTrace,
-                        $cycleAttributes,
-                    );
+                    $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage, $toolResultMessage);
                     continue;
                 }
                 if (!$parseResult->valid) {
-                    throw new StructuredOutputError(
+                    $error = new StructuredOutputError(
                         $parseResult->error ?? "Structured output did not match the schema.",
                     );
+                    $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage, $toolResultMessage, $error);
+                    throw $error;
                 }
-                $this->eventLoopMetrics->endCycle(
-                    $cycleStartTime,
-                    $cycleTrace,
-                    $cycleAttributes,
-                );
+                $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage, $toolResultMessage);
                 break;
             }
 
             $afterToolsCheckpoint = $this->afterToolsCheckpoint();
-            $this->eventLoopMetrics->endCycle(
-                $cycleStartTime,
-                $cycleTrace,
-                $cycleAttributes,
-            );
+            $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage, $toolResultMessage);
             if ($afterToolsCheckpoint instanceof Checkpoint) {
                 return $this->finalizeResult(
                     $lastMessage,
@@ -2193,6 +2168,21 @@ final class Agent implements AgentBase, LocalAgent
             $stopReason,
             $invocationState,
             $structuredOutput,
+        );
+    }
+
+    /** @param array<string, bool|int|float|string|null> $attributes */
+    private function endModelCycle(
+        Trace $trace,
+        array $attributes,
+        ?Message $message = null,
+        ?Message $toolResult = null,
+        ?\Throwable $error = null,
+    ): void {
+        $this->eventLoopMetrics->endCycle($trace->startTime, $trace, $attributes);
+        $this->assertNoUnexpectedInterrupts(
+            $this->hooks->dispatch(new AfterEventLoopCycleEvent($this, $trace->id, $message, $toolResult, $error)),
+            'afterEventLoopCycle',
         );
     }
 

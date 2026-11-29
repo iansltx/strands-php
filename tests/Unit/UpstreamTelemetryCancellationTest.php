@@ -140,7 +140,7 @@ final class UpstreamTelemetryCancellationTest extends TestCase
         self::assertSame('CancellationToken', $agentSpans[0]->attributes['strands.cancellation.type']);
         self::assertArrayHasKey('gen_ai.event.end_time', $agentSpans[0]->attributes);
         self::assertSame([], $agentSpans[0]->exceptions);
-        self::assertSame(['model.stream', 'chat', 'execute_tool', 'invoke_agent'], array_map(
+        self::assertSame(['model.stream', 'chat', 'execute_tool', 'execute_event_loop_cycle', 'invoke_agent'], array_map(
             static fn($span): string => $span->name,
             $records,
         ));

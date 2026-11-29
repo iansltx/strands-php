@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Strands\Telemetry;
 
+use Strands\Hooks\AfterEventLoopCycleEvent;
+use Strands\Hooks\BeforeEventLoopCycleEvent;
+use Strands\Hooks\HookOrder;
 use Strands\Hooks\AfterInvocationEvent;
 use Strands\Hooks\AfterModelCallEvent;
 use Strands\Hooks\AfterToolCallEvent;
@@ -26,6 +29,39 @@ final class TelemetryHooks implements HookProvider
 
     public function registerHooks(HookRegistry $registry): void
     {
+        $registry->add(BeforeEventLoopCycleEvent::class, function (object $event): void {
+            if (!$event instanceof BeforeEventLoopCycleEvent) {
+                return;
+            }
+            $state = $this->states[$event->agent] ??= new TelemetryHookState();
+            $attributes = $this->attributes('execute_event_loop_cycle');
+            $attributes['event_loop.cycle_id'] = $event->cycleId;
+            $attributes['gen_ai.input.messages'] = $this->content('gen_ai.input.messages', $event->messages);
+            $state->start('cycle', $this->telemetry->startSpan('execute_event_loop_cycle', $attributes));
+        }, HookOrder::SDK_FIRST);
+        $registry->add(AfterEventLoopCycleEvent::class, function (object $event): void {
+            if (!$event instanceof AfterEventLoopCycleEvent) {
+                return;
+            }
+            $state = $this->states[$event->agent] ?? null;
+            $span = $state->spans['cycle'] ?? null;
+            if ($state === null || $span === null) {
+                return;
+            }
+            try {
+                if ($event->message !== null) {
+                    $span->setAttribute('gen_ai.output.messages', $this->content('gen_ai.output.messages', $event->message));
+                }
+                if ($event->toolResult !== null) {
+                    $span->setAttribute('tool.result', $this->content('gen_ai.input.messages', $event->toolResult));
+                }
+                if ($event->error !== null) {
+                    $span->recordException($event->error);
+                }
+            } finally {
+                $state->finish('cycle');
+            }
+        }, HookOrder::SDK_LAST);
         $registry->add(BeforeInvocationEvent::class, function (object $event): void {
             if (!$event instanceof BeforeInvocationEvent) {
                 return;

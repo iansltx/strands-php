@@ -8,12 +8,18 @@ use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Hooks\AfterInvocationEvent;
+use Strands\Hooks\AfterEventLoopCycleEvent;
+use Strands\Hooks\BeforeEventLoopCycleEvent;
 use Strands\Hooks\BeforeModelCallEvent;
 use Strands\Telemetry\CurrentContext;
+use Strands\Telemetry\InMemoryTracer;
+use Strands\Telemetry\SpanRecord;
 use Strands\Telemetry\Telemetry;
+use Strands\Telemetry\TelemetryConfig;
 use Strands\Telemetry\TelemetryContext;
 use Strands\Tests\Fixtures\AgenticScriptedModel;
 use Strands\Tests\Fixtures\Events;
+use Strands\Tools\FunctionTool;
 
 final class CurrentTelemetryStreamTest extends TestCase
 {
@@ -113,6 +119,37 @@ final class CurrentTelemetryStreamTest extends TestCase
         $stream->throw(new \DomainException('forwarded'));
         self::assertSame('forwarded', $stream->getReturn());
         self::assertNull(CurrentContext::current());
+    }
+
+    public function testCycleSpansWrapModelAndToolCallsAndRedactToolResultsAsInput(): void
+    {
+        $tracer = new InMemoryTracer();
+        $telemetry = Telemetry::create(new TelemetryConfig(unredactedAttributes: ['gen_ai.output.messages']), $tracer);
+        $model = new AgenticScriptedModel([Events::toolUse('lookup', 't1', '{}'), Events::text('Summary')]);
+        $tool = new FunctionTool('lookup', 'Find an entry.', ['type' => 'object'], static fn (): string => 'private result');
+        $agent = new Agent(new AgentConfig($model, tools: [$tool], plugins: [$telemetry->plugin()]));
+        $starts = $ends = [];
+        $agent->addHook(BeforeEventLoopCycleEvent::class, static function (object $event) use (&$starts): void {
+            if ($event instanceof BeforeEventLoopCycleEvent) {
+                $starts[] = [$event->cycleId, CurrentContext::current()];
+            }
+        });
+        $agent->addHook(AfterEventLoopCycleEvent::class, static function (object $event) use (&$ends): void {
+            if ($event instanceof AfterEventLoopCycleEvent) {
+                $ends[] = [$event->cycleId, CurrentContext::current()];
+            }
+        });
+
+        self::assertSame('Summary', $agent->invoke('Give a summary.')->text());
+        $spans = array_values(array_filter($tracer->spans(), static fn (SpanRecord $span): bool => $span->name === 'execute_event_loop_cycle'));
+        self::assertSame(['cycle-1', 'cycle-2'], array_column($starts, 0));
+        self::assertSame($starts, $ends);
+        self::assertSame('cycle-1', $spans[0]->attributes['event_loop.cycle_id']);
+        self::assertSame('[REDACTED]', $spans[0]->attributes['tool.result']);
+        self::assertSame('[REDACTED]', $spans[1]->attributes['gen_ai.input.messages']);
+        $output = $spans[1]->attributes['gen_ai.output.messages'];
+        self::assertIsString($output);
+        self::assertStringContainsString('Summary', $output);
     }
 
     /**
