@@ -12,6 +12,7 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Agent\CancellationSignal;
@@ -25,6 +26,7 @@ use Strands\Mcp\McpInputRequiredRoundsExceededException;
 use Strands\Mcp\McpProgress;
 use Strands\Mcp\McpProgressHandler;
 use Strands\Mcp\McpRequestCancelledException;
+use Strands\Mcp\McpTaskExecutionConfig;
 use Strands\Mcp\McpTool;
 use Strands\Mcp\McpToolAdapter;
 use Strands\Mcp\McpTransport;
@@ -325,6 +327,53 @@ final class CurrentMcpConnectionTest extends TestCase
             self::assertSame('waiting', $transport->requests[2]['params']['requestState']);
             self::assertArrayNotHasKey('inputResponses', $transport->requests[2]['params']);
         }
+    }
+
+    public function testStateOnlyPollingLetsCancellationRunBeforeTheNextRequest(): void
+    {
+        $token = new McpCancellationToken();
+        $transport = new NotifyingMcpTransport(['tools/call' => [
+            ['requestState' => 'waiting'], ['content' => []],
+        ]]);
+        $transport->withOnRequest(static function () use ($token): void {
+            EventLoop::queue($token->cancel(...));
+        });
+        $client = new TransportMcpClient($transport);
+
+        $result = $client->callTool('lookup', [], cancellation: $token);
+
+        self::assertTrue($result->isError);
+        self::assertSame(TransportMcpClient::CANCELLED_MESSAGE, $result->content[0]->toArray()['text']);
+        self::assertCount(1, $transport->requests);
+    }
+
+    public function testLegacyTaskPollingHonorsTheToolCallCancellationToken(): void
+    {
+        $token = new McpCancellationToken();
+        $transport = new NotifyingMcpTransport([
+            'initialize' => ['capabilities' => ['tasks' => ['requests' => ['tools' => ['call' => true]]]]],
+            'tools/list' => ['tools' => [['name' => 'slow', 'execution' => ['taskSupport' => 'optional']]]],
+            'tools/call_as_task' => ['taskId' => 'task-1'],
+            'tasks/get' => [['task' => ['status' => 'working']], ['task' => ['status' => 'completed']]],
+            'tasks/get_result' => ['result' => ['content' => []]],
+        ]);
+        $transport->withOnRequest(static function (string $method) use ($token): void {
+            if ($method === 'tasks/get') {
+                EventLoop::queue($token->cancel(...));
+            }
+        });
+        $client = new TransportMcpClient($transport, new McpClientConfig(
+            taskExecution: new McpTaskExecutionConfig(pollIntervalMilliseconds: 500),
+            useServerDiscovery: false,
+        ));
+        $client->initialize();
+        $client->listTools();
+
+        $result = $client->callTool('slow', [], cancellation: $token);
+
+        self::assertTrue($result->isError);
+        self::assertSame(TransportMcpClient::CANCELLED_MESSAGE, $result->content[0]->toArray()['text']);
+        self::assertSame(['initialize', 'tools/list', 'tools/call_as_task', 'tasks/get'], array_column($transport->requests, 'method'));
     }
 
     public function testClientMetaIsFallbackAndExplicitEmptyMetaOverridesIt(): void

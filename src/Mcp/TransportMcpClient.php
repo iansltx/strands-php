@@ -9,12 +9,14 @@ use Amp\CompositeCancellation;
 use Amp\DeferredCancellation;
 use Amp\Future;
 use Strands\Messages\TextBlock;
+use Strands\Runtime\CancellationBridge;
 use Strands\Runtime\StopAll;
 use Strands\Telemetry\CurrentContext;
 use Strands\Telemetry\TraceContextPropagator;
 use Strands\Types\PaginatedList;
 
 use function Amp\async;
+use function Amp\delay;
 
 final class TransportMcpClient implements McpTaskClient
 {
@@ -628,7 +630,7 @@ final class TransportMcpClient implements McpTaskClient
         }
 
         if ($this->shouldUseTask($name)) {
-            return $this->callToolAsTask($name, $arguments, $meta);
+            return $this->callToolAsTask($name, $arguments, $meta, $cancellation);
         }
 
         $meta = $this->effectiveToolMeta($meta);
@@ -661,6 +663,7 @@ final class TransportMcpClient implements McpTaskClient
                         $token,
                         $options,
                     ),
+                    $cancellation,
                 ),
             );
 
@@ -746,7 +749,7 @@ final class TransportMcpClient implements McpTaskClient
      * @param callable(array<string, mixed>|null, string|null): array<string, mixed> $callOnce
      * @return array<string, mixed>
      */
-    private function driveInputRequired(callable $callOnce): array
+    private function driveInputRequired(callable $callOnce, ?McpCancellationToken $cancellation = null): array
     {
         $result = $callOnce(null, null);
         for ($round = 0; $round < $this->config->inputRequiredMaxRounds; $round++) {
@@ -760,7 +763,10 @@ final class TransportMcpClient implements McpTaskClient
             }
 
             if ($responses === []) {
-                usleep(50_000);
+                $this->pausePolling(50, $cancellation);
+            }
+            if ($cancellation?->isCancelled()) {
+                throw new McpRequestCancelledException(self::CANCELLED_MESSAGE);
             }
 
             $result = $callOnce(
@@ -776,6 +782,23 @@ final class TransportMcpClient implements McpTaskClient
         }
 
         return $result;
+    }
+
+    private function pausePolling(int $milliseconds, ?McpCancellationToken $cancellation): void
+    {
+        if ($cancellation === null || !$this->taskRuntime instanceof McpSystemTaskRuntime) {
+            $this->taskRuntime->sleep($milliseconds);
+            return;
+        }
+
+        $bridge = new CancellationBridge($cancellation);
+        try {
+            delay($milliseconds / 1_000, cancellation: $bridge->cancellation());
+        } catch (CancelledException $error) {
+            throw new McpRequestCancelledException(self::CANCELLED_MESSAGE, previous: $error);
+        } finally {
+            $bridge->close();
+        }
     }
 
     /** @param array<string, mixed> $result */
@@ -1062,6 +1085,7 @@ final class TransportMcpClient implements McpTaskClient
         string $name,
         array $arguments,
         ?array $meta = null,
+        ?McpCancellationToken $cancellation = null,
     ): McpToolResult {
         $meta = $this->effectiveToolMeta($meta);
         $taskConfig = $this->config->taskExecution;
@@ -1081,52 +1105,55 @@ final class TransportMcpClient implements McpTaskClient
             $params["_meta"] = $meta;
         }
 
-        $created = $this->request($taskConfig->createMethod, $params);
-        $taskId = $this->taskIdFromResponse($created);
-        $this->dispatchEvent("mcp.task.created", result: $created);
+        $deadline = $this->taskRuntime->now() + $taskConfig->pollTimeoutSeconds;
+        $request = function (string $method, array $input) use ($taskConfig, $cancellation, $deadline): array {
+            if ($cancellation?->isCancelled()) {
+                throw new McpRequestCancelledException(self::CANCELLED_MESSAGE);
+            }
+            $timeout = min($this->taskRemaining($deadline), $taskConfig->requestTimeoutMilliseconds);
+            $result = $this->request($method, $input, new McpRequestOptions($timeout, cancellation: $cancellation));
+            if ($cancellation?->isCancelled()) {
+                throw new McpRequestCancelledException(self::CANCELLED_MESSAGE);
+            }
+            $this->taskRemaining($deadline);
 
-        $deadline = microtime(true) + $taskConfig->pollTimeoutSeconds;
-        do {
-            $statusResponse = $this->request($taskConfig->getMethod, [
-                "taskId" => $taskId,
-            ]);
-            $status = $this->taskStatusFromResponse($statusResponse);
-            $this->dispatchEvent(
-                "mcp.task.status",
-                result: ["taskId" => $taskId, "status" => $status],
-            );
+            return $result;
+        };
+        $taskId = '<pending>';
 
-            if ($status === "completed") {
-                $result = $this->taskResult($taskConfig, $taskId);
-                $this->dispatchEvent(
-                    "mcp.task.completed",
-                    result: ["taskId" => $taskId],
-                );
+        try {
+            $created = $request($taskConfig->createMethod, $params);
+            $taskId = $this->taskIdFromResponse($created);
+            $this->dispatchEvent('mcp.task.created', result: $created);
+            while (true) {
+                $statusResponse = $request($taskConfig->getMethod, ['taskId' => $taskId]);
+                $status = $this->taskStatusFromResponse($statusResponse);
+                $this->dispatchEvent('mcp.task.status', result: ['taskId' => $taskId, 'status' => $status]);
 
-                return $result;
+                if ($status === 'completed') {
+                    $result = $this->taskResult($request($taskConfig->resultMethod, ['taskId' => $taskId]));
+                    $this->dispatchEvent('mcp.task.completed', result: ['taskId' => $taskId]);
+
+                    return $result;
+                }
+                if ($status === 'failed') {
+                    return McpToolResult::text($this->taskMessageFromResponse($statusResponse, 'Task failed.'), true);
+                }
+                if ($status === 'cancelled' || $status === 'canceled') {
+                    return McpToolResult::text('Task was cancelled.', true);
+                }
+
+                $this->pausePolling(min($taskConfig->pollIntervalMilliseconds, $this->taskRemaining($deadline)), $cancellation);
+            }
+        } catch (McpRequestCancelledException) {
+            return $this->cancelledResult();
+        } catch (\Throwable $error) {
+            if (!$error instanceof McpTaskTimeoutException && $this->taskRuntime->now() < $deadline) {
+                throw $error;
             }
 
-            if ($status === "failed") {
-                return McpToolResult::text(
-                    $this->taskMessageFromResponse(
-                        $statusResponse,
-                        "Task failed.",
-                    ),
-                    true,
-                );
-            }
-
-            if ($status === "cancelled" || $status === "canceled") {
-                return McpToolResult::text("Task was cancelled.", true);
-            }
-
-            usleep($taskConfig->pollIntervalMilliseconds * 1_000);
-        } while (microtime(true) < $deadline);
-
-        return McpToolResult::text(
-            sprintf("Task %s polling timed out.", $taskId),
-            true,
-        );
+            return McpToolResult::text(sprintf('Task %s polling timed out.', $taskId), true);
+        }
     }
 
     /**
@@ -1607,13 +1634,9 @@ final class TransportMcpClient implements McpTaskClient
         return $fallback;
     }
 
-    private function taskResult(
-        McpTaskExecutionConfig $taskConfig,
-        string $taskId,
-    ): McpToolResult {
-        $resultResponse = $this->request($taskConfig->resultMethod, [
-            "taskId" => $taskId,
-        ]);
+    /** @param array<string, mixed> $resultResponse */
+    private function taskResult(array $resultResponse): McpToolResult
+    {
         $result = $resultResponse["result"] ?? $resultResponse;
         if (!is_array($result)) {
             return McpToolResult::text(
