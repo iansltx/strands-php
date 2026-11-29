@@ -75,6 +75,7 @@ final class BedrockModel extends Model
     private string $secretAccessKey;
     private ?string $sessionToken;
     private ?string $apiKey;
+    private ?GuardrailConfig $guardrail;
     private ?string $dropStaleThinkingModelId = null;
     private ?string $separateToolResultTurnsFor = null;
 
@@ -97,6 +98,7 @@ final class BedrockModel extends Model
                     ($additionalConfig["use_native_token_count"] ?? true),
             ] + $additionalConfig,
         );
+        $this->guardrail = self::resolveGuardrailConfig($this->config);
         $this->region = $this->validateRegion($region ?: (getenv('AWS_REGION') ?: getenv('AWS_DEFAULT_REGION') ?: 'us-west-2'));
         if ($apiKey === null) {
             $apiKey = getenv("AWS_BEARER_TOKEN_BEDROCK") !== false
@@ -130,6 +132,15 @@ final class BedrockModel extends Model
         $this->client =
             $client ??
             $this->createHttpClient("https://bedrock-runtime." . $this->region . ".amazonaws.com");
+    }
+
+    /** @param array<string, mixed> $config */
+    public function updateConfig(array $config): void
+    {
+        $updated = array_replace($this->config, $config);
+        $guardrail = self::resolveGuardrailConfig($updated);
+        $this->config = $updated;
+        $this->guardrail = $guardrail;
     }
 
     protected function providerCapabilities(ModelInfo $known): ModelCapabilities
@@ -349,7 +360,7 @@ final class BedrockModel extends Model
             $body["additionalModelResponseFieldPaths"] = $responseFieldPaths;
         }
 
-        $guardrailConfig = $this->guardrailConfig();
+        $guardrailConfig = $this->guardrail;
         if ($guardrailConfig !== null) {
             $body["guardrailConfig"] = $guardrailConfig->toBedrock();
         }
@@ -778,65 +789,48 @@ final class BedrockModel extends Model
         return $config;
     }
 
-    private function guardrailConfig(): ?GuardrailConfig
+    /** @param array<string, mixed> $config */
+    private static function resolveGuardrailConfig(array $config): ?GuardrailConfig
     {
-        $guardrail = GuardrailConfig::from(
-            $this->configValue("guardrailConfig", "guardrail_config"),
-        );
-        if ($guardrail instanceof GuardrailConfig) {
-            return $guardrail;
+        $value = static function (string $key, string $alias, mixed $default = null) use ($config): mixed {
+            $key = array_key_exists($key, $config) ? $key : $alias;
+
+            return array_key_exists($key, $config) ? $config[$key] : $default;
+        };
+        $nested = $value('guardrailConfig', 'guardrail_config');
+        if ($nested !== null) {
+            return GuardrailConfig::from($nested)
+                ?? throw new \InvalidArgumentException('guardrailConfig requires a guardrail identifier and version.');
         }
 
-        $identifier = $this->configValue("guardrailId", "guardrail_id");
-        $version = $this->configValue("guardrailVersion", "guardrail_version");
-        if (!is_string($identifier) || !is_string($version)) {
+        $identifier = $value('guardrailId', 'guardrail_id');
+        $version = $value('guardrailVersion', 'guardrail_version');
+        if (in_array($identifier, [null, ''], true) && in_array($version, [null, ''], true)) {
             return null;
         }
+        if (!is_string($identifier) || $identifier === '' || !is_string($version) || $version === '') {
+            throw new \InvalidArgumentException('guardrail_id and guardrail_version must be set together.');
+        }
+        $mode = $value('guardrailStreamProcessingMode', 'guardrail_stream_processing_mode');
 
         return new GuardrailConfig(
             identifier: $identifier,
             version: $version,
-            trace: (string) $this->configValue(
-                "guardrailTrace",
-                "guardrail_trace",
-                "enabled",
-            ),
-            streamProcessingMode: is_string(
-                $this->configValue(
-                    "guardrailStreamProcessingMode",
-                    "guardrail_stream_processing_mode",
-                ),
-            )
-                ? (string) $this->configValue(
-                    "guardrailStreamProcessingMode",
-                    "guardrail_stream_processing_mode",
-                )
-                : null,
-            redactInput: (bool) $this->configValue(
-                "guardrailRedactInput",
-                "guardrail_redact_input",
-                true,
-            ),
-            redactInputMessage: (string) $this->configValue(
+            trace: (string) $value('guardrailTrace', 'guardrail_trace', 'enabled'),
+            streamProcessingMode: is_string($mode) ? $mode : null,
+            redactInput: (bool) $value('guardrailRedactInput', 'guardrail_redact_input', true),
+            redactInputMessage: (string) $value(
                 "guardrailRedactInputMessage",
                 "guardrail_redact_input_message",
                 "[Input blocked by guardrail]",
             ),
-            redactOutput: (bool) $this->configValue(
-                "guardrailRedactOutput",
-                "guardrail_redact_output",
-                false,
-            ),
-            redactOutputMessage: (string) $this->configValue(
+            redactOutput: (bool) $value('guardrailRedactOutput', 'guardrail_redact_output', false),
+            redactOutputMessage: (string) $value(
                 "guardrailRedactOutputMessage",
                 "guardrail_redact_output_message",
                 "[Output blocked by guardrail]",
             ),
-            latestMessageOnly: (bool) $this->configValue(
-                "guardrailLatestMessage",
-                "guardrail_latest_message",
-                false,
-            ),
+            latestMessageOnly: (bool) $value('guardrailLatestMessage', 'guardrail_latest_message', false),
         );
     }
 
@@ -1061,7 +1055,7 @@ final class BedrockModel extends Model
 
     private function guardrailLatestMessage(): bool
     {
-        $guardrail = $this->guardrailConfig();
+        $guardrail = $this->guardrail;
         if ($guardrail instanceof GuardrailConfig) {
             return $guardrail->latestMessageOnly;
         }
@@ -1797,7 +1791,7 @@ final class BedrockModel extends Model
 
     private function guardrailRedactInput(): bool
     {
-        $guardrail = $this->guardrailConfig();
+        $guardrail = $this->guardrail;
         if ($guardrail instanceof GuardrailConfig) {
             return $guardrail->redactInput;
         }
@@ -1811,7 +1805,7 @@ final class BedrockModel extends Model
 
     private function guardrailRedactOutput(): bool
     {
-        $guardrail = $this->guardrailConfig();
+        $guardrail = $this->guardrail;
         if ($guardrail instanceof GuardrailConfig) {
             return $guardrail->redactOutput;
         }
@@ -1829,7 +1823,7 @@ final class BedrockModel extends Model
         string $default,
         bool $input,
     ): string {
-        $guardrail = $this->guardrailConfig();
+        $guardrail = $this->guardrail;
         if ($guardrail instanceof GuardrailConfig) {
             return $input
                 ? $guardrail->redactInputMessage

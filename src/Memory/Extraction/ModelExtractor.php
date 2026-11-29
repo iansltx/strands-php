@@ -21,6 +21,9 @@ use Strands\Telemetry\TelemetryUsage;
  */
 final class ModelExtractor implements Extractor
 {
+    private const string OUTPUT_FORMAT = 'Return ONLY a JSON array of objects, each: {"content": string}. '
+        . 'If there is nothing worth remembering, return [].';
+
     /**
      * Default instruction guiding the model to emit discrete, durable facts as a
      * JSON array.
@@ -28,16 +31,16 @@ final class ModelExtractor implements Extractor
     public const string DEFAULT_SYSTEM_PROMPT =
         "You extract durable facts worth remembering across future conversations from a transcript.\n"
         . "\n"
-        . 'Return ONLY a JSON array of objects, each: {"content": string}. Each object is one discrete, '
+        . 'Each entry is one discrete, '
         . 'self-contained fact (a preference, decision, or stable detail about the user or task). Do not '
-        . 'include transient chit-chat, questions, or anything already obvious. If there is nothing worth '
-        . 'remembering, return [].';
+        . "include transient chit-chat, questions, or anything already obvious.\n\n"
+        . self::OUTPUT_FORMAT;
 
     private readonly string $systemPrompt;
 
     public function __construct(private readonly ?Model $model = null, ?string $systemPrompt = null)
     {
-        $this->systemPrompt = $systemPrompt ?? self::DEFAULT_SYSTEM_PROMPT;
+        $this->systemPrompt = $systemPrompt === null ? self::DEFAULT_SYSTEM_PROMPT : $systemPrompt . "\n\n" . self::OUTPUT_FORMAT;
     }
 
     public function extract(array $messages, ?ExtractorContext $context = null): array

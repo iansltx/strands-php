@@ -25,6 +25,7 @@ use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Messages\VideoBlock;
 use Strands\Models\BedrockModel;
+use Strands\Models\GuardrailConfig;
 use Strands\Support\Json;
 
 final class UpstreamBedrockPayloadTest extends TestCase
@@ -375,6 +376,49 @@ final class UpstreamBedrockPayloadTest extends TestCase
             ],
             $request["messages"][0]["content"][1],
         );
+    }
+
+    public function testPartialGuardrailConfigurationIsRejectedAtConstruction(): void
+    {
+        $cases = [
+            ['guardrail_id' => 'example'],
+            ['guardrailVersion' => 'DRAFT'],
+            ['guardrailId' => '', 'guardrail_version' => '1'],
+            ['guardrail_id' => 'example', 'guardrail_version' => ''],
+            ['guardrailConfig' => ['guardrailIdentifier' => 'example']],
+            ['guardrail_config' => ['identifier' => 'example', 'version' => '']],
+        ];
+        foreach ($cases as $config) {
+            try {
+                $this->model(config: $config);
+                self::fail('A partial guardrail configuration was accepted.');
+            } catch (\InvalidArgumentException $error) {
+                self::assertStringContainsString('guardrail', $error->getMessage());
+                self::assertStringContainsString('version', $error->getMessage());
+            }
+        }
+
+        $this->expectException(\InvalidArgumentException::class);
+        new GuardrailConfig('', 'DRAFT');
+    }
+
+    public function testGuardrailUpdatesValidateTheMergedPairBeforeChangingTheRequest(): void
+    {
+        $model = $this->model(config: ['guardrail_id' => 'example', 'guardrailVersion' => 'DRAFT']);
+        $messages = [Message::user('hello')];
+        $model->updateConfig(['guardrailVersion' => '1', 'guardrail_trace' => 'disabled']);
+
+        try {
+            $model->updateConfig(['guardrailId' => null, 'guardrail_trace' => 'enabled']);
+            self::fail('A guardrail update removed the identifier without removing the version.');
+        } catch (\InvalidArgumentException $error) {
+            self::assertStringContainsString('must be set together', $error->getMessage());
+        }
+        self::assertSame([
+            'guardrailIdentifier' => 'example', 'guardrailVersion' => '1', 'trace' => 'disabled',
+        ], $model->formatRequest($messages)['guardrailConfig']);
+        $model->updateConfig(['guardrailId' => null, 'guardrailVersion' => '']);
+        self::assertArrayNotHasKey('guardrailConfig', $model->formatRequest($messages));
     }
 
     public function testLatestUserMessageWrapsSupportedGuardrailContent(): void

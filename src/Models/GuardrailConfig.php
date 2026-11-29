@@ -19,6 +19,9 @@ final readonly class GuardrailConfig implements \JsonSerializable
         public string $redactOutputMessage = "[Output blocked by guardrail]",
         public bool $latestMessageOnly = false,
     ) {
+        if ($identifier === '' || $version === '') {
+            throw new \InvalidArgumentException('A guardrail requires both a non-empty identifier and version.');
+        }
     }
 
     /** @return array<string, mixed> */

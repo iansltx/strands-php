@@ -139,9 +139,14 @@ final class UpstreamMemoryExtractorTest extends TestCase
         $model = new UpstreamExtractionRecordingModel(['[{"content": "fact"}]']);
         $extractor = new ModelExtractor($model, 'Extract user preferences.');
 
-        $extractor->extract([Message::user('x')]);
+        $entries = $extractor->extract([Message::user('x')]);
 
-        self::assertSame('Extract user preferences.', $model->options[0]?->systemPrompt);
+        self::assertSame('fact', $entries[0]->content);
+        self::assertSame(
+            "Extract user preferences.\n\n" . 'Return ONLY a JSON array of objects, each: {"content": string}. '
+                . 'If there is nothing worth remembering, return [].',
+            $model->options[0]?->systemPrompt,
+        );
     }
 
     public function testEmptyOnlyMessagesRenderEmptySegmentsIntoTheTranscript(): void
