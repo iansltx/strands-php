@@ -2,10 +2,10 @@
 
 declare(strict_types=1);
 
-namespace Strands\Mcp;
+namespace Strands\Support;
 
-/** @internal Incremental framing for both MCP HTTP transports. */
-final class McpSseDecoder
+/** @internal Incremental server-sent event framing shared by HTTP transports. */
+final class ServerSentEvents
 {
     public const int MAX_EVENT_BYTES = 64 * 1024 * 1024;
 
@@ -42,7 +42,7 @@ final class McpSseDecoder
                 case 'data':
                     $size += strlen($value) + 1;
                     if ($size > self::MAX_EVENT_BYTES) {
-                        throw new \UnexpectedValueException('MCP SSE event is too large.');
+                        throw new \UnexpectedValueException('Server-sent event is too large.');
                     }
                     $data[] = $value;
                     break;
@@ -67,25 +67,38 @@ final class McpSseDecoder
      */
     private static function lines(iterable $chunks): \Generator
     {
-        $buffer = '';
+        $line = '';
+        $skipLineFeed = false;
         foreach ($chunks as $chunk) {
-            $buffer .= $chunk;
-            while ($buffer !== '') {
-                $end = strcspn($buffer, "\n\r");
-                $length = strlen($buffer);
-                if ($end > self::MAX_EVENT_BYTES) {
-                    throw new \UnexpectedValueException('MCP SSE line is too large.');
+            if ($chunk === '') {
+                continue;
+            }
+            $length = strlen($chunk);
+            $offset = $skipLineFeed && $chunk[0] === "\n" ? 1 : 0;
+            $skipLineFeed = false;
+            while ($offset < $length) {
+                $span = strcspn($chunk, "\n\r", $offset);
+                $line .= substr($chunk, $offset, $span);
+                $offset += $span;
+                if (strlen($line) > self::MAX_EVENT_BYTES) {
+                    throw new \UnexpectedValueException('Server-sent event line is too large.');
                 }
-                if ($end === $length || ($end === $length - 1 && $buffer[$end] === "\r")) {
-                    break;
+                if ($offset === $length) {
+                    continue;
                 }
-                yield substr($buffer, 0, $end);
-                $separator = substr($buffer, $end, 2) === "\r\n" ? 2 : 1;
-                $buffer = substr($buffer, $end + $separator);
+                if ($chunk[$offset++] === "\r") {
+                    if ($offset === $length) {
+                        $skipLineFeed = true;
+                    } elseif ($chunk[$offset] === "\n") {
+                        $offset++;
+                    }
+                }
+                yield $line;
+                $line = '';
             }
         }
-        if ($buffer !== '') {
-            yield rtrim($buffer, "\r");
+        if ($line !== '') {
+            yield $line;
         }
     }
 }

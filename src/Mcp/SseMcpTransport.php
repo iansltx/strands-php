@@ -15,6 +15,7 @@ use GuzzleHttp\Psr7\Uri;
 use GuzzleHttp\Psr7\UriResolver;
 use Revolt\EventLoop;
 use Strands\Support\Json;
+use Strands\Support\ServerSentEvents;
 
 use function Amp\async;
 
@@ -154,7 +155,7 @@ final class SseMcpTransport extends HttpMcpTransport
                 if ($response->getStatusCode() !== 200 || !str_contains(strtolower($response->getHeaderLine('Content-Type')), 'text/event-stream')) {
                     throw new McpConnectionException('MCP SSE GET did not return an event stream.');
                 }
-                foreach (McpSseDecoder::events(self::readChunks($body, $stop)) as $event) {
+                foreach (ServerSentEvents::events(self::readChunks($body, $stop)) as $event) {
                     $transport = $owner->get();
                     if ($transport === null || $transport->stream?->getCancellation() !== $stop) {
                         return;

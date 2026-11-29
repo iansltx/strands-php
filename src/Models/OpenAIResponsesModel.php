@@ -126,18 +126,28 @@ final class OpenAIResponsesModel extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable {
+        $signal = $options?->cancellationSignal;
+        if ($signal?->isCancelled()) {
+            return;
+        }
         $started = hrtime(true);
         $body = $this->responsesRequest($messages, $options);
         try {
             $response = $this->requestWithReasoningFallback($body);
-            $rawBody = $response->getBody()->getContents();
-            if (ProviderStreamDecoder::isSse($rawBody)) {
-                yield from $this->streamResponsesSse($rawBody, $started, $options);
+            $stream = new ProviderResponseStream($response, $signal);
+            try {
+                if ($stream->isSse()) {
+                    yield from $this->streamResponsesSse($stream->sseEvents(), $started, $options);
+                    return;
+                }
 
-                return;
+                $rawBody = $stream->contents();
+                if (!$signal?->isCancelled()) {
+                    yield from $this->emitResponsesPayload(Json::decodeObject($rawBody), $started, $options);
+                }
+            } finally {
+                $stream->close();
             }
-
-            yield from $this->emitResponsesPayload(Json::decodeObject($rawBody), $started, $options);
         } catch (\Throwable $exception) {
             throw $this->mapProviderException($exception, "openai");
         }
@@ -540,9 +550,12 @@ final class OpenAIResponsesModel extends Model
         yield new ModelContentBlockStopEvent();
     }
 
-    /** @return iterable<ModelStreamEvent> */
+    /**
+     * @param iterable<array{event: ?string, data: string}> $events
+     * @return iterable<ModelStreamEvent>
+     */
     private function streamResponsesSse(
-        string $body,
+        iterable $events,
         int|float $started,
         ?StreamOptions $options,
     ): iterable {
@@ -558,7 +571,7 @@ final class OpenAIResponsesModel extends Model
         $usage = null;
         $completedResponse = [];
 
-        foreach (ProviderStreamDecoder::sseEvents($body) as $event) {
+        foreach ($events as $event) {
             if ($event["data"] === "[DONE]") {
                 break;
             }

@@ -112,6 +112,10 @@ final class GeminiModel extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable {
+        $signal = $options?->cancellationSignal;
+        if ($signal?->isCancelled()) {
+            return;
+        }
         $started = hrtime(true);
         $body = $this->geminiRequest($messages, $options);
         $action = $this->streamingEnabled()
@@ -123,16 +127,22 @@ final class GeminiModel extends Model
                 $this->endpoint($action, $this->streamingEnabled()),
                 ["json" => $body, "stream" => $this->streamingEnabled()],
             );
-            $rawBody = $response->getBody()->getContents();
-            if (ProviderStreamDecoder::isSse($rawBody)) {
-                yield from $this->streamGeminiSse($rawBody, $started);
+            $stream = new ProviderResponseStream($response, $signal);
+            try {
+                if ($stream->isSse()) {
+                    yield from $this->streamGeminiSse($stream->sseEvents(), $started);
+                    return;
+                }
 
-                return;
+                $rawBody = $stream->contents();
+                if (!$signal?->isCancelled()) {
+                    $data = Json::decodeObject($rawBody);
+                    $this->throwIfProviderErrorResponse($data, "gemini");
+                    yield from $this->emitGeminiResponse($data, $started);
+                }
+            } finally {
+                $stream->close();
             }
-
-            $data = Json::decodeObject($rawBody);
-            $this->throwIfProviderErrorResponse($data, "gemini");
-            yield from $this->emitGeminiResponse($data, $started);
         } catch (\Throwable $exception) {
             throw $this->mapProviderException($exception, "gemini");
         }
@@ -597,8 +607,11 @@ final class GeminiModel extends Model
         );
     }
 
-    /** @return iterable<ModelStreamEvent> */
-    private function streamGeminiSse(string $body, int|float $started): iterable
+    /**
+     * @param iterable<array{event: ?string, data: string}> $events
+     * @return iterable<ModelStreamEvent>
+     */
+    private function streamGeminiSse(iterable $events, int|float $started): iterable
     {
         yield new ModelMessageStartEvent(Role::Assistant);
         $openType = null;
@@ -607,7 +620,7 @@ final class GeminiModel extends Model
         $usage = null;
         $lastPayload = [];
 
-        foreach (ProviderStreamDecoder::sseEvents($body) as $event) {
+        foreach ($events as $event) {
             if ($event["data"] === "[DONE]") {
                 break;
             }

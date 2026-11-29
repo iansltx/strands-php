@@ -261,11 +261,14 @@ final class AnthropicModel extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable {
+        if ($options?->cancellationSignal?->isCancelled()) {
+            return;
+        }
         $started = hrtime(true);
         if ($options?->structuredOutput === null) {
             $body = $this->anthropicRequest($messages, $options, $this->streamingEnabled());
             try {
-                yield from $this->streamResponse($this->requestMessages($body), $started);
+                yield from $this->streamResponse($this->requestMessages($body), $started, $options);
             } catch (\Throwable $error) {
                 throw $this->mapProviderException($error, 'anthropic');
             }
@@ -292,7 +295,7 @@ final class AnthropicModel extends Model
             }
             $emitted = false;
             try {
-                foreach ($this->streamResponse($this->requestMessages($body), $started) as $event) {
+                foreach ($this->streamResponse($this->requestMessages($body), $started, $attempt) as $event) {
                     $emitted = true;
                     yield $event;
                 }
@@ -306,21 +309,34 @@ final class AnthropicModel extends Model
     }
 
     /** @return iterable<ModelStreamEvent> */
-    private function streamResponse(ResponseInterface $response, int|float $started): iterable
+    private function streamResponse(ResponseInterface $response, int|float $started, ?StreamOptions $options): iterable
     {
-        $rawBody = $response->getBody()->getContents();
-        if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($rawBody, $response->getHeaderLine('Content-Type'))) {
-            yield from $this->streamAnthropicEvents($this->bedrockEvents($rawBody), $started);
-            return;
-        }
-        if (ProviderStreamDecoder::isSse($rawBody)) {
-            yield from $this->streamAnthropicEvents(ProviderStreamDecoder::sseEvents($rawBody), $started);
-            return;
-        }
+        $signal = $options?->cancellationSignal;
+        $stream = new ProviderResponseStream($response, $signal);
+        try {
+            if ($this->bedrockClient === null && $stream->isSse()) {
+                yield from $this->streamAnthropicEvents($stream->sseEvents(), $started);
+                return;
+            }
+            $rawBody = $stream->contents();
+            if ($signal?->isCancelled()) {
+                return;
+            }
+            if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($rawBody, $response->getHeaderLine('Content-Type'))) {
+                yield from $this->streamAnthropicEvents($this->bedrockEvents($rawBody), $started);
+                return;
+            }
+            if (ProviderStreamDecoder::isSse($rawBody)) {
+                yield from $this->streamAnthropicEvents(ProviderStreamDecoder::sseEvents($rawBody), $started);
+                return;
+            }
 
-        $data = Json::decodeObject($rawBody);
-        $this->throwIfProviderErrorResponse($data, 'anthropic');
-        yield from $this->emitAnthropicResponse($data, $started);
+            $data = Json::decodeObject($rawBody);
+            $this->throwIfProviderErrorResponse($data, 'anthropic');
+            yield from $this->emitAnthropicResponse($data, $started);
+        } finally {
+            $stream->close();
+        }
     }
 
     /**

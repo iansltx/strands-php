@@ -16,6 +16,7 @@ use Psr\Http\Message\StreamInterface;
 use Strands\Models\CooperativeHttpHandler;
 use Strands\Models\CooperativeResponseBody;
 use Strands\Support\Json;
+use Strands\Support\ServerSentEvents;
 
 class HttpMcpTransport implements
     McpTransport,
@@ -341,7 +342,7 @@ class HttpMcpTransport implements
             $raw = '';
             foreach (self::readChunks($body, $cancellation) as $chunk) {
                 $raw .= $chunk;
-                if (strlen($raw) > McpSseDecoder::MAX_EVENT_BYTES) {
+                if (strlen($raw) > ServerSentEvents::MAX_EVENT_BYTES) {
                     throw new \UnexpectedValueException('MCP HTTP response is too large.');
                 }
             }
@@ -360,7 +361,7 @@ class HttpMcpTransport implements
         $params = (array) ($payload['params'] ?? []);
         $meta = $params['_meta'] ?? null;
         $token = ((array) $meta)['progressToken'] ?? null;
-        foreach (McpSseDecoder::events($chunks) as $event) {
+        foreach (ServerSentEvents::events($chunks) as $event) {
             if ($event['data'] === '[DONE]') {
                 break;
             }

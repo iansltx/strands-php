@@ -60,6 +60,10 @@ class OpenAICompatibleModel extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable {
+        $signal = $options?->cancellationSignal;
+        if ($signal?->isCancelled()) {
+            return;
+        }
         $started = hrtime(true);
         $headers = ["Content-Type" => "application/json"];
         $token = $this->authorizationToken();
@@ -82,16 +86,22 @@ class OpenAICompatibleModel extends Model
                 $this->path(),
                 $requestOptions,
             );
-            $rawBody = (string) $response->getBody();
-            if (ProviderStreamDecoder::isSse($rawBody)) {
-                yield from $this->streamChatCompletionSse($rawBody, $started);
+            $stream = new ProviderResponseStream($response, $signal);
+            try {
+                if ($stream->isSse()) {
+                    yield from $this->streamChatCompletionSse($stream->sseEvents(), $started);
+                    return;
+                }
 
-                return;
+                $rawBody = $stream->contents();
+                if (!$signal?->isCancelled()) {
+                    $data = Json::decodeObject($rawBody);
+                    $this->throwIfProviderErrorResponse($data, "openai");
+                    yield from $this->emitChatCompletionResponse($data, $started);
+                }
+            } finally {
+                $stream->close();
             }
-
-            $data = Json::decodeObject($rawBody);
-            $this->throwIfProviderErrorResponse($data, "openai");
-            yield from $this->emitChatCompletionResponse($data, $started);
         } catch (\Throwable $exception) {
             throw $this->mapProviderException($exception, "openai");
         }
@@ -689,9 +699,12 @@ class OpenAICompatibleModel extends Model
         }
     }
 
-    /** @return iterable<ModelStreamEvent> */
+    /**
+     * @param iterable<array{event: ?string, data: string}> $events
+     * @return iterable<ModelStreamEvent>
+     */
     private function streamChatCompletionSse(
-        string $body,
+        iterable $events,
         int|float $started,
     ): iterable {
         $messageStarted = false;
@@ -704,7 +717,7 @@ class OpenAICompatibleModel extends Model
         $usage = null;
         $lastChunk = [];
 
-        foreach (ProviderStreamDecoder::sseEvents($body) as $event) {
+        foreach ($events as $event) {
             if ($event["data"] === "[DONE]") {
                 break;
             }
