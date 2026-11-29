@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Strands\VendedPlugins;
 
+use Amp\Future;
 use Strands\Agent\Agent;
+use Strands\Agent\LocalAgent;
+use Strands\Hooks\AfterToolCallEvent;
+use Strands\Hooks\BeforeModelCallEvent;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\DocumentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\Role;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
@@ -18,7 +23,10 @@ use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
 use Strands\Support\Json;
 use Strands\Exceptions\ToolException;
+use Strands\Storage\LocalFileStorage;
+use Strands\Storage\NamespacedStorage;
 use Strands\Storage\Storage;
+use Strands\Tools\AgentTool;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolName;
@@ -30,22 +38,33 @@ final readonly class ContextOffloader implements
     RuntimePlugin,
     ToolProvider
 {
-    private OffloadedContentStore $store;
+    private OffloadedContentStore $standaloneStore;
 
-    /** @var \Closure(string, int): bool|null */
+    /** @var \WeakMap<LocalAgent, OffloadedContentStore> */
+    private \WeakMap $agentStores;
+
+    /** @var \WeakMap<LocalAgent, array<string, int>> */
+    private \WeakMap $lastAccessed;
+
+    /** @var (\Closure(string, int): (bool|Future<bool>))|null */
     private ?\Closure $offloadPredicate;
 
-    /** @param callable(string, int): bool|null $shouldOffload */
+    /** @param (callable(string, int): (bool|Future<bool>))|null $shouldOffload */
     public function __construct(
-        OffloadedContentStore|Storage $store = new InMemoryOffloadedContentStore(),
+        private OffloadedContentStore|Storage|null $store = null,
         private int $maxResultTokens = 2_500,
         private int $previewTokens = 1_000,
         private bool $includeRetrievalTool = true,
         private string $retrievalToolName = "retrieve_offloaded_content",
         private string $pluginName = "context_offloader",
         ?callable $shouldOffload = null,
+        private ?int $evictAfterCycles = 20,
     ) {
-        $this->store = $store instanceof Storage ? new StorageOffloadedContentStore($store) : $store;
+        $this->standaloneStore = $store instanceof Storage
+            ? new StorageOffloadedContentStore(self::namespace($store))
+            : ($store ?? new InMemoryOffloadedContentStore());
+        $this->agentStores = new \WeakMap();
+        $this->lastAccessed = new \WeakMap();
         $this->offloadPredicate = $shouldOffload === null ? null : \Closure::fromCallable($shouldOffload);
         if ($this->maxResultTokens <= 0) {
             throw new \InvalidArgumentException(
@@ -68,6 +87,9 @@ final readonly class ContextOffloader implements
         if ($this->pluginName === "") {
             throw new \InvalidArgumentException("Plugin name cannot be empty.");
         }
+        if ($this->evictAfterCycles !== null && $this->evictAfterCycles < 1) {
+            throw new \InvalidArgumentException('evictAfterCycles must be positive or null.');
+        }
 
         ToolName::assertValid($this->retrievalToolName);
     }
@@ -84,22 +106,79 @@ final readonly class ContextOffloader implements
 
     public function initialize(Agent $agent): void
     {
-        $registry = $agent->toolRegistry();
+        $store = $this->store ?? $agent->storage();
+        if ($store instanceof LocalFileStorage || $store instanceof NamespacedStorage) {
+            $store = $store->forSandbox($agent->sandbox());
+        }
+        $this->agentStores->offsetSet($agent, $store instanceof Storage
+            ? new StorageOffloadedContentStore(self::namespace($store)) : $store);
+        $this->register($agent->toolRegistry());
+        $agent->addHook(AfterToolCallEvent::class, $this->afterToolCall(...), order: 70);
+        $agent->addHook(BeforeModelCallEvent::class, $this->evict(...));
+    }
 
-        foreach ($registry->all() as $tool) {
-            if (
-                $tool instanceof ContextOffloadingTool ||
-                $tool->name() === $this->retrievalToolName
-            ) {
+    private static function namespace(Storage $store): Storage
+    {
+        return $store instanceof NamespacedStorage ? $store : $store->namespace('offloader');
+    }
+
+    private function afterToolCall(AfterToolCallEvent $event): void
+    {
+        if (
+            $event->retry || $event->cancelMessage !== null
+            || $event->selectedTool instanceof ContextOffloadingTool
+            || ($event->selectedTool instanceof AgentTool && $event->selectedTool->delegate)
+            || ($this->includeRetrievalTool && $event->toolUse->name === $this->retrievalToolName)
+        ) {
+            return;
+        }
+        try {
+            $tokens = $this->countResultTokens($event->result, $event->agent->model());
+            if ($tokens > $this->maxResultTokens && $this->permitsOffloading($event->toolUse->name, $tokens)) {
+                $event->result = $this->offloadWithTokenCount($event->result, $tokens, $event->agent);
+            }
+        } catch (\Throwable) {
+            // A storage or token-counting failure leaves the original result available.
+        }
+    }
+
+    private function evict(BeforeModelCallEvent $event): void
+    {
+        $agent = $event->agent;
+        if ($this->evictAfterCycles === null || !isset($this->lastAccessed[$agent])) {
+            return;
+        }
+        $threshold = $agent->eventLoopMetrics()->cycleCount - $this->evictAfterCycles;
+        foreach ($this->lastAccessed[$agent] as $reference => $cycle) {
+            if ($cycle >= $threshold || ($this->lastAccessed[$agent][$reference] ?? null) !== $cycle) {
                 continue;
             }
-
-            $registry->add(new ContextOffloadingTool($tool, $this));
+            try {
+                $this->agentStores[$agent]->remove($reference);
+                $accessed = $this->lastAccessed[$agent];
+                unset($accessed[$reference]);
+                $this->lastAccessed->offsetSet($agent, $accessed);
+            } catch (\Throwable) {
+                // Keep tracking failed deletions so a later cycle can retry them.
+            }
         }
+    }
 
-        if ($this->includeRetrievalTool) {
-            $registry->add($this->retrievalTool());
+    /** @param list<string> $references */
+    private function track(LocalAgent $agent, OffloadedContentStore $store, array $references): void
+    {
+        if (
+            $this->evictAfterCycles === null || !isset($this->agentStores[$agent])
+            || (!$store instanceof StorageOffloadedContentStore && !$store instanceof InMemoryOffloadedContentStore)
+        ) {
+            return;
         }
+        $cycle = $agent->eventLoopMetrics()->cycleCount;
+        $lastAccessed = $this->lastAccessed[$agent] ?? [];
+        foreach ($references as $reference) {
+            $lastAccessed[$reference] = $cycle;
+        }
+        $this->lastAccessed->offsetSet($agent, $lastAccessed);
     }
 
     /** @return list<Tool> */
@@ -143,9 +222,15 @@ final readonly class ContextOffloader implements
         return $this->offloadWithTokenCount($result, null);
     }
 
-    public function retrieve(string $reference): ?OffloadedContent
+    public function retrieve(string $reference, ?LocalAgent $agent = null): ?OffloadedContent
     {
-        return $this->store->get($reference);
+        $store = $agent === null ? $this->standaloneStore : ($this->agentStores[$agent] ?? $this->standaloneStore);
+        $content = $store->get($reference);
+        if ($content !== null && $agent !== null) {
+            $this->track($agent, $store, [$reference]);
+        }
+
+        return $content;
     }
 
     public function shouldOffload(ToolResultBlock $result, Model $model, string $toolName = ''): bool
@@ -161,7 +246,9 @@ final readonly class ContextOffloader implements
             return true;
         }
         try {
-            return ($this->offloadPredicate)($toolName, $tokenCount);
+            $verdict = ($this->offloadPredicate)($toolName, $tokenCount);
+
+            return $verdict instanceof Future ? $verdict->await() : $verdict;
         } catch (\Throwable) {
             return true;
         }
@@ -182,9 +269,9 @@ final readonly class ContextOffloader implements
                     ],
                 ],
             ],
-            function (array $input): array {
+            function (array $input, \Strands\Tools\ToolContext $context): array {
                 $reference = (string) ($input["reference"] ?? "");
-                $offloaded = $this->store->get($reference);
+                $offloaded = $this->retrieve($reference, $context->agent);
                 if (!$offloaded instanceof OffloadedContent) {
                     throw new ToolException(sprintf('Reference not found: %s', $reference));
                 }
@@ -204,50 +291,47 @@ final readonly class ContextOffloader implements
     private function offloadWithTokenCount(
         ToolResultBlock $result,
         ?int $tokenCount,
+        ?LocalAgent $agent = null,
     ): ToolResultBlock {
-        $aggregateReference = $this->store->put(
-            $result->status,
-            array_map(
-                static fn(ContentBlock $block): array => $block->toArray(),
-                $result->content,
-            ),
-            OffloadedContent::DEFAULT_CONTENT_TYPE,
-        );
-
-        $references = [];
-        foreach ($result->content as $block) {
-            $reference = $this->store->put(
-                $result->status,
-                [$block->toArray()],
-                $this->contentTypeForBlock($block),
-            );
-            $references[] = new OffloadedBlockReference(
-                reference: $reference,
-                block: $block,
-                description: $this->describeBlock($block),
-            );
+        $eligible = array_filter($result->content, self::canStore(...));
+        if ($eligible === []) {
+            return $result;
         }
-
-        $content = [
-            new TextBlock(
-                $this->previewText(
-                    $result->content,
-                    $aggregateReference,
-                    $references,
-                    $tokenCount,
-                ),
-            ),
-        ];
-
-        foreach ($references as $reference) {
-            if (
-                $reference->block instanceof TextBlock ||
-                $reference->block instanceof JsonBlock
-            ) {
-                continue;
+        $store = $agent === null ? $this->standaloneStore : ($this->agentStores[$agent] ?? $this->standaloneStore);
+        $references = [];
+        $created = [];
+        try {
+            $aggregateReference = $store->put(
+                $result->status,
+                array_values(array_map(static fn (ContentBlock $block): array => $block->toArray(), $eligible)),
+            );
+            $created[] = $aggregateReference;
+            foreach ($eligible as $index => $block) {
+                $reference = $store->put($result->status, [$block->toArray()], $this->contentTypeForBlock($block));
+                $created[] = $reference;
+                $references[$index] = new OffloadedBlockReference($reference, $block, $this->describeBlock($block));
             }
-
-            $content[] = new TextBlock($this->placeholderText($reference));
+            $content = [new TextBlock($this->previewText(array_values($eligible), $aggregateReference, array_values($references), $tokenCount))];
+            foreach ($result->content as $index => $block) {
+                $reference = $references[$index] ?? null;
+                if ($reference === null) {
+                    $content[] = $block;
+                } elseif (!$block instanceof TextBlock && !$block instanceof JsonBlock) {
+                    $content[] = new TextBlock($this->placeholderText($reference));
+                }
+            }
+        } catch (\Throwable $error) {
+            foreach ($created as $reference) {
+                try {
+                    $store->remove($reference);
+                } catch (\Throwable) {
+                    // Preserve the initial storage failure.
+                }
+            }
+            throw $error;
+        }
+        if ($agent !== null) {
+            $this->track($agent, $store, $created);
         }
 
         return new ToolResultBlock(
@@ -256,6 +340,20 @@ final readonly class ContextOffloader implements
             content: $content,
             error: $result->error,
         );
+    }
+
+    private static function canStore(ContentBlock $block): bool
+    {
+        if ($block instanceof TextBlock) {
+            return !$block instanceof OffloadedBlock && $block->text !== '';
+        }
+        if ($block instanceof ImageBlock || $block instanceof DocumentBlock) {
+            $bytes = $block->source['bytes'] ?? null;
+
+            return is_string($bytes) && $bytes !== '';
+        }
+
+        return $block instanceof JsonBlock;
     }
 
     /**
@@ -428,12 +526,18 @@ final readonly class ContextOffloader implements
             return "";
         }
 
-        $limit = $this->previewTokens * 4;
-        if (strlen($content) <= $limit) {
+        $length = mb_strlen($content, 'UTF-8');
+        if ($this->previewTokens >= ceil($length / 4)) {
             return $content;
         }
+        $limit = $this->previewTokens * 4;
+        $head = (int) ($limit * 0.6);
+        $tail = $limit - $head;
+        $preview = mb_substr($content, 0, $head, 'UTF-8')
+            . "\n\n[... " . number_format($length - $limit) . " chars elided ...]\n\n"
+            . mb_substr($content, -$tail, $tail, 'UTF-8');
 
-        return rtrim(substr($content, 0, $limit)) . "\n…";
+        return mb_strlen($preview, 'UTF-8') < $length ? $preview : $content;
     }
 
     private function encodeJsonPretty(mixed $value): string

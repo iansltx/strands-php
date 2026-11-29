@@ -7,13 +7,21 @@ namespace Strands\Tests\Unit;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
+use Strands\Hooks\AfterToolCallEvent;
+use Strands\Messages\ImageBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Storage\InMemoryStorage;
+use Strands\Tests\Fixtures\AgenticScriptedModel;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
+use Strands\Tools\FunctionTool;
 use Strands\VendedPlugins\ContextOffloader;
+use Strands\VendedPlugins\OffloadedContent;
+use Strands\VendedPlugins\OffloadedContentStore;
 use Strands\VendedPlugins\StorageOffloadedContentStore;
+
+use function Amp\async;
 
 final class UpstreamToolingOffloaderTest extends TestCase
 {
@@ -75,5 +83,110 @@ final class UpstreamToolingOffloaderTest extends TestCase
 
         self::assertSame('error', $result->status);
         self::assertStringContainsString('Reference not found', $result->content[0]->toArray()['text']);
+    }
+
+    public function testRuntimeOffloadingFollowsUserHooksAndKeepsUnknownSourcesInHistory(): void
+    {
+        $storage = new InMemoryStorage();
+        $offloader = new ContextOffloader(maxResultTokens: 6, previewTokens: 4, shouldOffload: static fn () => async(static fn (): bool => true));
+        $model = new AgenticScriptedModel([Events::toolUse('late_tool', 'out', '{}'), Events::text('done')]);
+        $image = new ImageBlock('png', ['url' => 'https://example.test/image.png']);
+        $text = 'START ' . str_repeat('Ω', 60) . ' END';
+        $seen = null;
+        $agent = new Agent(new AgentConfig(
+            model: $model,
+            plugins: [$offloader],
+            storage: $storage,
+            hooks: [AfterToolCallEvent::class => static function (AfterToolCallEvent $event) use (&$seen, $text, $image): void {
+                $seen = $event->result->content[0];
+                $event->result = new ToolResultBlock($event->toolUse->toolUseId, 'success', [new TextBlock($text), $image]);
+            }],
+        ));
+        $agent->toolRegistry()->add(new FunctionTool('late_tool', 'A tool registered after construction.', [], static fn (): string => 'original'));
+
+        self::assertSame('done', $agent->invoke('call the tool')->text());
+        self::assertInstanceOf(TextBlock::class, $seen);
+        self::assertSame('original', $seen->text);
+        $result = $model->inputs[1][2]->content[0];
+        self::assertInstanceOf(ToolResultBlock::class, $result);
+        self::assertInstanceOf(TextBlock::class, $result->content[0]);
+        self::assertStringContainsString('START Ω', $result->content[0]->text);
+        self::assertStringContainsString('Ω END', $result->content[0]->text);
+        self::assertSame($image, $result->content[1]);
+        $keys = $storage->list();
+        self::assertCount(2, $keys);
+        self::assertStringStartsWith('offloader/', $keys[0]);
+        $stored = $offloader->retrieve(basename($keys[0]), $agent)?->blocks()[0] ?? null;
+        self::assertInstanceOf(TextBlock::class, $stored);
+        self::assertSame($text, $stored->text);
+    }
+
+    public function testOffloadedReferencesExpireAfterInactiveCyclesAndRefreshOnRetrieval(): void
+    {
+        $storage = new InMemoryStorage();
+        $plugin = new ContextOffloader(maxResultTokens: 8, previewTokens: 1, evictAfterCycles: 2);
+        $tool = new FunctionTool('large_result', 'Return a large result.', [], static fn (): string => str_repeat('text ', 50));
+        $model = new AgenticScriptedModel([Events::toolUse('large_result', 'large', '{}'), Events::text('done')]);
+        $agent = new Agent(new AgentConfig($model, tools: [$tool], plugins: [$plugin], storage: $storage));
+        $agent->invoke('store it');
+        $keys = $storage->list();
+        self::assertCount(2, $keys);
+
+        $agent->eventLoopMetrics()->cycleCount += 2;
+        $ref = basename($keys[0]);
+        self::assertSame(str_repeat('text ', 50), $agent->callTool('retrieve_offloaded_content', ['reference' => $ref]));
+        $agent->invoke('keep the recent reference');
+        self::assertSame([$keys[0]], $storage->list());
+        $agent->eventLoopMetrics()->cycleCount += 3;
+        $agent->invoke('expire the inactive reference');
+        self::assertSame([], $storage->list());
+    }
+
+    public function testOffloadingPreservesDelegatedFinalAnswersAndRollsBackPartialStorage(): void
+    {
+        $store = new class implements OffloadedContentStore {
+            public int $writes = 0;
+            /** @var list<string> */
+            public array $removed = [];
+
+            public function put(string $status, array $content, string $contentType = OffloadedContent::DEFAULT_CONTENT_TYPE): string
+            {
+                if ($this->writes++ > 0) {
+                    throw new \RuntimeException('Storage unavailable.');
+                }
+
+                return 'aggregate';
+            }
+
+            public function get(string $reference): ?OffloadedContent
+            {
+                return null;
+            }
+
+            public function remove(string $reference): void
+            {
+                $this->removed[] = $reference;
+            }
+        };
+        $plugin = new ContextOffloader($store, maxResultTokens: 5, previewTokens: 1);
+        $text = str_repeat('unmodified ', 80);
+        $child = new Agent(new AgentConfig(new ScriptedModel([Events::text($text)]), name: 'child'));
+        $delegate = new Agent(new AgentConfig(
+            new ScriptedModel([Events::toolUse('delegate', 'out', '{"input":"finish"}')]),
+            tools: [$child->asTool(name: 'delegate', delegate: true)],
+            plugins: [$plugin],
+        ));
+        self::assertSame($text, $delegate->invoke('delegate now')->text());
+        self::assertSame(0, $store->writes);
+
+        $tool = new FunctionTool('ordinary', 'Return a large result.', [], static fn (): string => $text);
+        $model = new AgenticScriptedModel([Events::toolUse('ordinary', 'out', '{}'), Events::text('done')]);
+        $agent = new Agent(new AgentConfig($model, tools: [$tool], plugins: [$plugin]));
+        self::assertSame('done', $agent->invoke('use the tool')->text());
+        self::assertSame(['aggregate'], $store->removed);
+        $ordinary = $model->inputs[1][2]->content[0];
+        self::assertInstanceOf(ToolResultBlock::class, $ordinary);
+        self::assertInstanceOf(TextBlock::class, $ordinary->content[0]);
+        self::assertSame($text, $ordinary->content[0]->text);
     }
 }
