@@ -66,6 +66,8 @@ final class HtmlToMarkdown
     ];
 
     private const HEADING_PATTERN = '/^h(\d+)/';
+    private const SCRIPT_SCHEMES = ['javascript', 'vbscript'];
+    private const BLOCK_MARKER = '/^([^\S\n]*)(?=[-=>]|~~~|~{1,2}\s*$|(?:\+|#{1,6}|[0-9]+[.)])(?: |[^\S\n]*$))([0-9]*)/mu';
 
     public static function convert(string $html): string
     {
@@ -86,12 +88,12 @@ final class HtmlToMarkdown
             return self::degraded($html);
         }
 
-        $title = self::titleText($document);
-        self::removeHead($root);
         self::sanitizeTree($root);
+        $title = self::takeTitle($document);
+        self::removeHead($root);
         $markdown = self::trimUnicodeWhitespace(self::convertNode($root, []));
         if ($title !== '') {
-            $markdown = '# ' . $title . "\n\n" . $markdown;
+            $markdown = rtrim('# ' . $title . "\n\n" . $markdown);
         }
 
         return $markdown;
@@ -106,18 +108,26 @@ final class HtmlToMarkdown
         $text = preg_replace('/[\t ]+/', ' ', $text) ?? $text;
         $text = preg_replace('/\n{3,}/', "\n\n", $text) ?? $text;
 
-        return self::trimUnicodeWhitespace($text);
+        return self::trimUnicodeWhitespace(self::escapeBlockMarkers(self::escapeBodyText($text), false));
     }
 
-    /** The page title (first <title> element) with surrounding whitespace trimmed. */
-    private static function titleText(DOMDocument $document): string
+    /** Remove the first nonempty title so it can lead the document. */
+    private static function takeTitle(DOMDocument $document): string
     {
-        $title = $document->getElementsByTagName('title')->item(0);
-        if (!$title instanceof DOMElement) {
-            return '';
+        while (($title = $document->getElementsByTagName('title')->item(0)) instanceof DOMElement) {
+            $text = self::plainTitle($title->textContent);
+            self::removeNode($title);
+            if ($text !== '') {
+                return $text;
+            }
         }
 
-        return self::trimUnicodeWhitespace($title->textContent);
+        return '';
+    }
+
+    private static function plainTitle(string $text): string
+    {
+        return trim(strtr(self::escapeAttributeText($text), ['*' => '\*', '_' => '\_']));
     }
 
     private static function removeHead(DOMElement $root): void
@@ -141,42 +151,40 @@ final class HtmlToMarkdown
             }
         }
 
-        // data: URI blobs can be enormous, so replace them with their alt text.
-        // javascript: sources are not useful to a model, so remove them entirely.
+        // Script-scheme sources are discarded. The renderer keeps only the alt text of data images.
         foreach (self::descendants($root, ['img']) as $image) {
             if ($image->parentNode === null) {
                 continue;
             }
-            $scheme = self::urlScheme($image->getAttribute('src'));
-            if ($scheme === 'data') {
-                $replacement = $image->ownerDocument?->createTextNode($image->getAttribute('alt'));
-                if ($replacement instanceof DOMText) {
-                    $image->parentNode->replaceChild($replacement, $image);
-                }
-            } elseif ($scheme === 'javascript') {
+            if (in_array(self::urlScheme($image->getAttribute('src')), self::SCRIPT_SCHEMES, true)) {
                 self::removeNode($image);
             }
         }
 
-        // Unwrap javascript: links to their text so the scheme never reaches output.
         foreach (self::descendants($root, ['a']) as $anchor) {
             if ($anchor->parentNode === null) {
                 continue;
             }
-            if (self::urlScheme($anchor->getAttribute('href')) === 'javascript') {
+            $scheme = self::urlScheme($anchor->getAttribute('href'));
+            if ($scheme === 'data' || in_array($scheme, self::SCRIPT_SCHEMES, true)) {
                 self::unwrapElement($anchor);
             }
         }
     }
 
     /** @param list<string> $parentTags */
-    private static function convertNode(DOMNode $node, array $parentTags): string
+    private static function convertNode(DOMNode $node, array $parentTags, bool $inLine = false): string
     {
         if ($node instanceof DOMText) {
-            return self::textOf($node, $parentTags);
+            return self::textOf($node, $parentTags, $inLine);
         }
 
         $tag = $node instanceof DOMElement ? strtolower($node->nodeName) : '';
+        if ($tag === 'title' && $node instanceof DOMElement) {
+            $title = self::plainTitle($node->textContent);
+
+            return $title === '' ? '' : "\n\n# " . $title . "\n\n";
+        }
         $shouldRemoveWhitespaceInside = self::removesWhitespaceInside($node);
 
         $children = [];
@@ -199,10 +207,19 @@ final class HtmlToMarkdown
         }
 
         $childStrings = [];
+        if (in_array($tag, [...self::BLOCK_WHITESPACE_TAGS, 'pre', 'caption', 'figcaption'], true) || self::isHeadingTag($tag)) {
+            $inLine = in_array($tag, ['tr', 'td', 'th'], true);
+        }
         foreach ($children as $child) {
-            $converted = self::convertNode($child, $parentTagsForChildren);
+            $converted = self::convertNode($child, $parentTagsForChildren, $inLine);
             if ($converted !== '') {
                 $childStrings[] = $converted;
+                $lastLineBreak = strrpos($converted, "\n");
+                if ($lastLineBreak !== false) {
+                    $inLine = self::trimUnicodeWhitespace(substr($converted, $lastLineBreak + 1)) !== '';
+                } elseif (self::trimUnicodeWhitespace($converted) !== '') {
+                    $inLine = true;
+                }
             }
         }
 
@@ -243,7 +260,7 @@ final class HtmlToMarkdown
             return self::convertParagraph($text, $inline);
         }
         if ($tag === 'pre') {
-            return self::convertPre($text);
+            return self::convertPre($text, $inline);
         }
         if ($tag === 'blockquote') {
             return self::convertBlockquote($text, $inline);
@@ -309,18 +326,13 @@ final class HtmlToMarkdown
     /**
      * @param list<string> $parentTags
      */
-    private static function textOf(DOMText $node, array $parentTags): string
+    private static function textOf(DOMText $node, array $parentTags, bool $inLine): string
     {
         $text = $node->data;
 
         if (!in_array('pre', $parentTags, true)) {
             $text = preg_replace('/[\t \r\n]*[\r\n][\t \r\n]*/', "\n", $text) ?? $text;
             $text = preg_replace('/[\t ]+/', ' ', $text) ?? $text;
-        }
-
-        if (!in_array('_noformat', $parentTags, true)) {
-            $text = str_replace('*', '\*', $text);
-            $text = str_replace('_', '\_', $text);
         }
 
         $previousSibling = $node->previousSibling;
@@ -334,6 +346,13 @@ final class HtmlToMarkdown
         if (self::removesWhitespaceOutside($nextSibling) || ($parentTrimsInside && $nextSibling === null)) {
             $text = self::rtrimUnicodeWhitespace($text);
         }
+        if (!in_array('_noformat', $parentTags, true)) {
+            $text = self::escapeBodyText($text);
+            if (in_array('del', $parentTags, true) || in_array('s', $parentTags, true)) {
+                $text = str_replace('~', '\~', $text);
+            }
+            $text = self::escapeBlockMarkers($text, $inLine);
+        }
 
         return $text;
     }
@@ -344,7 +363,7 @@ final class HtmlToMarkdown
         $prefix = $text !== '' && $text[0] === ' ' ? ' ' : '';
         $suffix = $text !== '' && $text[strlen($text) - 1] === ' ' ? ' ' : '';
 
-        return [$prefix, $suffix, trim($text)];
+        return [$prefix, $suffix, self::trimUnicodeWhitespace($text)];
     }
 
     /**
@@ -378,13 +397,8 @@ final class HtmlToMarkdown
         if ($text === '') {
             return '';
         }
-        $href = $node->getAttribute('href');
-        $title = $node->getAttribute('title');
-
-        if (str_replace('\_', '_', $text) === $href && $title === '') {
-            return '<' . $href . '>';
-        }
-        $titlePart = $title !== '' ? ' "' . str_replace('"', '\\"', $title) . '"' : '';
+        $href = self::escapeUrl($node->getAttribute('href'));
+        $titlePart = self::titleAttribute($node->getAttribute('title'));
 
         return $href !== '' ? $prefix . '[' . $text . '](' . $href . $titlePart . ')' . $suffix : $text;
     }
@@ -413,19 +427,12 @@ final class HtmlToMarkdown
         if (in_array('_noformat', $parentTags, true)) {
             return $text;
         }
-        [$prefix, $suffix, $text] = self::chomp($text);
+        [$prefix, $suffix, $text] = self::chomp(str_replace("\n", ' ', $text));
         if ($text === '') {
             return '';
         }
 
-        $maxBackticks = 0;
-        preg_match_all('/`+/', $text, $runs);
-        foreach ($runs[0] as $run) {
-            $length = strlen((string) $run);
-            if ($length > $maxBackticks) {
-                $maxBackticks = $length;
-            }
-        }
+        $maxBackticks = self::longestBacktickRun($text);
         $delimiter = str_repeat('`', $maxBackticks + 1);
         if ($maxBackticks > 0) {
             $text = ' ' . $text . ' ';
@@ -467,15 +474,31 @@ final class HtmlToMarkdown
         return "\n\n" . str_repeat('#', $level) . ' ' . $text . "\n\n";
     }
 
-    private static function convertPre(string $text): string
+    private static function convertPre(string $text, bool $inline): string
     {
         if ($text === '') {
             return '';
         }
+        $text = str_replace(["\r\n", "\r"], "\n", $text);
         $text = preg_replace('/^[ \n]*\n/', '', $text) ?? $text;
         $text = preg_replace('/[ \n]*$/', '', $text) ?? $text;
+        $fence = str_repeat("\x60", max(3, self::longestBacktickRun($text) + 1));
+        if ($inline) {
+            return $fence . ' ' . str_replace("\n", ' ', $text) . ' ' . $fence;
+        }
 
-        return "\n\n```\n" . $text . "\n```\n\n";
+        return "\n\n" . $fence . "\n" . $text . "\n" . $fence . "\n\n";
+    }
+
+    private static function longestBacktickRun(string $text): int
+    {
+        $longest = 0;
+        preg_match_all('/\x60+/', $text, $runs);
+        foreach ($runs[0] as $run) {
+            $longest = max($longest, strlen($run));
+        }
+
+        return $longest;
     }
 
     /** @param list<string> $parentTags */
@@ -528,15 +551,19 @@ final class HtmlToMarkdown
         if (!$node instanceof DOMElement) {
             return '';
         }
-        $alt = $node->getAttribute('alt');
+        $alt = self::escapeAttributeText($node->getAttribute('alt'));
+        $alt = preg_replace_callback('/^(?=\^)|^ ?(?=\()/', static fn (array $match): string => $match[0] . '\\', $alt) ?? $alt;
         $src = $node->getAttribute('src');
-        $title = $node->getAttribute('title');
-        $titlePart = $title !== '' ? ' "' . str_replace('"', '\\"', $title) . '"' : '';
-        if ($inline) {
-            return $alt;
-        }
+        if ($inline || self::urlScheme($src) === 'data') {
+            $alt = strtr($alt, ['*' => '\*', '_' => '\_']);
+            $alt = preg_replace('/!(?= ?$)/', '\\\\!', $alt) ?? $alt;
 
-        return sprintf('![%s](%s%s)', $alt, $src, $titlePart);
+            return self::escapeBlockMarkers($alt, false);
+        }
+        $src = self::escapeUrl($src);
+        $title = $src === '' ? '' : self::titleAttribute($node->getAttribute('title'));
+
+        return sprintf('![%s](%s%s)', $alt, $src, $title);
     }
 
     private static function convertTableCell(DOMElement $cell, string $text): string
@@ -777,31 +804,59 @@ final class HtmlToMarkdown
         return 1;
     }
 
-    /**
-     * Return the URL scheme, stripping leading invisible characters first.
-     */
+    /** Follow the URL parser's handling of invisible characters before identifying the scheme. */
     private static function urlScheme(string $url): string
     {
-        $characters = preg_split('//u', $url, -1, PREG_SPLIT_NO_EMPTY);
-        if (!is_array($characters)) {
-            return '';
-        }
-        foreach ($characters as $index => $character) {
-            if (preg_match('/[\p{Cc}\p{Cf}\p{Zs}]/u', $character) !== 1) {
-                return self::schemeOf(implode('', array_slice($characters, $index)));
-            }
+        $visible = preg_replace('/\A[\p{Cc}\p{Cf}\p{Z}]+/u', '', $url) ?? $url;
+        $visible = str_replace(["\t", "\r", "\n"], '', $visible);
+        if (preg_match('/\A([a-zA-Z][a-zA-Z0-9+.-]*):/', $visible, $matches) === 1) {
+            return strtolower($matches[1]);
         }
 
         return '';
     }
 
-    private static function schemeOf(string $candidate): string
+    private static function escapeUrl(string $url): string
     {
-        if (preg_match('/\A([a-zA-Z][a-zA-Z0-9+.\-]*):/', $candidate, $matches) === 1) {
-            return strtolower((string) $matches[1]);
+        $url = trim(str_replace(["\t", "\r", "\n"], '', $url), "\x00..\x20");
+        if (preg_match('/\A(?:(?:https?|ftp|wss?|file):|(?![a-z][a-z0-9+.-]*:))/i', $url) === 1) {
+            $pathLength = strcspn($url, '?#');
+            $url = str_replace('\\', '/', substr($url, 0, $pathLength)) . substr($url, $pathLength);
         }
 
-        return '';
+        return preg_replace_callback(
+            '/[\s\p{Z}\p{Cc}\x{FEFF}()<>"\x{005c}\x27\x60]/u',
+            static fn (array $match): string => rawurlencode($match[0]),
+            $url,
+        ) ?? $url;
+    }
+
+    private static function escapeBodyText(string $text): string
+    {
+        return strtr($text, ['\\' => '\\\\', '[' => '\[', ']' => '\]', "\x60" => "\\\x60", '*' => '\*', '_' => '\_', '<' => '&lt;']);
+    }
+
+    private static function escapeAttributeText(string $text): string
+    {
+        $text = preg_replace('/[\s\p{Z}\p{Cc}\x{FEFF}]+/u', ' ', $text) ?? $text;
+        $text = strtr($text, ['\\' => '\\\\', '[' => '\[', ']' => '\]', "\x60" => "\\\x60", '~' => '\~', '<' => '&lt;', '>' => '&gt;']);
+
+        return str_replace(['\](', '\] ('], ['\]\(', '\] \('], $text);
+    }
+
+    private static function titleAttribute(string $title): string
+    {
+        return $title === '' ? '' : ' "' . str_replace('"', '\"', self::escapeAttributeText($title)) . '"';
+    }
+
+    private static function escapeBlockMarkers(string $text, bool $inLine): string
+    {
+        return preg_replace_callback(
+            self::BLOCK_MARKER,
+            static fn (array $marker): string => $marker[0][0] . ($inLine && $marker[0][1] === 0 ? '' : '\\'),
+            $text,
+            flags: PREG_OFFSET_CAPTURE,
+        ) ?? $text;
     }
 
     private static function removeNode(DOMNode $node): void
