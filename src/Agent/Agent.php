@@ -558,6 +558,15 @@ final class Agent implements AgentBase, LocalAgent
         return $this->interruptState->isActivated();
     }
 
+    /** @internal Discard the continuation of a child after its orchestrator fails. */
+    public function discardPendingInterrupts(): void
+    {
+        if (!$this->isInvoking()) {
+            $this->interruptState->clear();
+            $this->pendingInvocation = null;
+        }
+    }
+
     /** @internal */
     public function isInvoking(): bool
     {

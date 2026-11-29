@@ -14,6 +14,7 @@ use Strands\Agent\AgentConfig;
 use Strands\Agent\CancellationSignal;
 use Strands\Agent\CancellationToken;
 use Strands\Agent\InvokeOptions;
+use Strands\Exceptions\ModelException;
 use Strands\Hooks\BeforeInvocationEvent;
 use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
@@ -266,6 +267,83 @@ final class CurrentMultiAgentRuntimeTest extends TestCase
         self::assertTrue($closed);
         self::assertFalse($first->isInvoking());
         self::assertFalse($second->isInvoking());
+    }
+
+    public function testGraphPersistsFailedSiblingsAndDiscardsNestedPendingApprovalBeforeFinalHooks(): void
+    {
+        /** @var DeferredFuture<null> $interrupted */
+        $interrupted = new DeferredFuture();
+        $error = new ModelException('side failed');
+        $fail = true;
+        $side = self::agent('side', static function (?CancellationSignal $signal) use ($interrupted, $error, &$fail): void {
+            if ($fail) {
+                self::waitFor($interrupted, $signal);
+                $fail = false;
+                throw $error;
+            }
+        });
+        $reviewer = $this->interruptedAgent('review');
+        $nested = new Swarm(['review' => $reviewer]);
+        $graph = GraphBuilder::create()->addNode('approval', $nested)->addNode('side', $side)->entryPoint('side')->overallTimeout(1)->build();
+        $graph->addHook('multiAgentNodeInterrupt', static function () use ($interrupted): void {
+            $interrupted->complete(null);
+        });
+        $saved = [];
+        $graph->addHook('multiAgentAfterInvocation', static function () use ($graph, $reviewer, &$saved): void {
+            self::assertFalse($reviewer->isInterrupted());
+            $saved[] = $graph->serializeState();
+        });
+
+        try {
+            $graph->run('original task');
+            self::fail('Expected the side node to throw.');
+        } catch (\RuntimeException $caught) {
+            self::assertSame($error, $caught, $caught::class . ' ' . $caught->getMessage());
+        }
+        self::assertSame('failed', $saved[0]['status']);
+        self::assertSame(['side'], $saved[0]['failedNodeIds']);
+        self::assertSame(['approval'], $saved[0]['interruptedNodeIds']);
+        self::assertSame('side failed', $saved[0]['reason']);
+        self::assertSame([], $saved[0]['interrupts']);
+        self::assertSame([], $saved[0]['executorSnapshots']);
+        self::assertSame([], $saved[0]['nextNodesToExecute']);
+        self::assertSame([], $nested->serializeState()['interrupts']);
+        self::assertSame([], $nested->serializeState()['readyMemberIds']);
+        self::assertSame(MultiAgentStatus::Completed, $graph->run('new task')->status());
+    }
+
+    public function testSwarmReturnsFailedNodeAndPersistsClearedInterruptWhenResumeFails(): void
+    {
+        $fail = true;
+        $reviewer = self::agent('review', static function () use (&$fail): void {
+            if ($fail) {
+                $fail = false;
+                throw new \RuntimeException('review failed');
+            }
+        });
+        $reviewer->addHook(BeforeInvocationEvent::class, static function (object $event): void {
+            if ($event instanceof BeforeInvocationEvent && $event->agent->appState->get('asked') !== true) {
+                $event->agent->appState->set('asked', true);
+                throw new InterruptException(new Interrupt('review-id', 'approval', 'Confirm'));
+            }
+        });
+        $swarm = new Swarm(['review' => $reviewer]);
+        self::assertSame(MultiAgentStatus::Interrupted, $swarm->run('review')->status());
+        self::assertTrue($reviewer->isInterrupted());
+        $saved = [];
+        $swarm->addHook('multiAgentAfterInvocation', static function () use ($swarm, &$saved): void {
+            $saved[] = $swarm->serializeState();
+        });
+
+        $failed = $swarm->run(ExecutionSupport::interruptInput(['review-id' => 'yes']));
+
+        self::assertSame(MultiAgentStatus::Failed, $failed->status());
+        self::assertSame(MultiAgentStatus::Failed, $failed->last()->status());
+        self::assertSame('review failed', $failed->failureReason());
+        self::assertFalse($reviewer->isInterrupted());
+        self::assertSame([], $saved[0]['interrupts']);
+        self::assertSame([], $saved[0]['executorSnapshots']);
+        self::assertSame(MultiAgentStatus::Completed, $swarm->run('new task')->status());
     }
 
     public function testGraphRejectsReusingTheSameExecutorConcurrently(): void

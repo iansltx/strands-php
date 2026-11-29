@@ -463,6 +463,7 @@ final readonly class Graph implements MultiAgentOrchestrator
             $batch = array_slice($readyNodeIds, 0, $this->maxSteps - $step);
             $readyNodeIds = [];
             $timeoutReason = null;
+            $batchError = null;
             $interrupted = false;
             $accountingBefore = [];
             $workers = [];
@@ -525,16 +526,14 @@ final readonly class Graph implements MultiAgentOrchestrator
                         yield $this->event('multiAgentNodeStream', ['nodeId' => $nodeId, 'event' => $outcome]);
                         continue;
                     }
-                    if ($outcome->error !== null && !$outcome->timedOut) {
-                        throw $outcome->error;
-                    }
                     $agent = $this->nodes[$nodeId];
                     $elapsed = $outcome->seconds;
-                    $reason = $outcome->timedOut ? $this->nodeTimeoutReason($nodeId) : null;
                     $execution = $outcome->result;
-                    if ($execution === null && $reason === null) {
-                        throw new \RuntimeException(sprintf('Graph node "%s" ended without a result.', $nodeId));
+                    $error = $outcome->error;
+                    if ($execution === null && $error === null && !$outcome->timedOut) {
+                        $error = new \RuntimeException(sprintf('Graph node "%s" ended without a result.', $nodeId));
                     }
+                    $reason = $outcome->timedOut ? $this->nodeTimeoutReason($nodeId) : $error?->getMessage();
                     $accounting = $execution === null ? new AccountingSnapshot() : AccountingSnapshot::fromResult($execution, $accountingBefore[$nodeId]);
                     $execution ??= ExecutionSupport::syntheticAgentResult($reason ?? '', MultiAgentStatus::Failed);
                     $status = $reason !== null ? MultiAgentStatus::Failed : ExecutionSupport::resultStatus($execution);
@@ -576,9 +575,13 @@ final readonly class Graph implements MultiAgentOrchestrator
                     ]);
                     yield $this->event('multiAgentAfterNode', ['nodeId' => $nodeId, 'status' => $status->value]);
 
-                    if ($reason !== null) {
+                    if ($outcome->timedOut) {
                         $timeoutReason = $reason;
                         yield $this->event('multiAgentNodeTimeout', ['nodeId' => $nodeId, 'reason' => $reason]);
+                        break;
+                    }
+                    if ($error !== null) {
+                        $batchError = $error;
                         break;
                     }
                     if ($status === MultiAgentStatus::Interrupted) {
@@ -601,7 +604,7 @@ final readonly class Graph implements MultiAgentOrchestrator
             }
 
             $abortReason = $this->cancellationReason($abort, $options->cancellationSignal, $startedAt);
-            if ($abortReason !== null) {
+            if ($abortReason !== null && $batchError === null) {
                 $cancelled = $options->cancellationSignal?->isCancelled() ?? false;
                 $timeoutReason = $abortReason;
                 if ($history === []) {
@@ -609,9 +612,9 @@ final readonly class Graph implements MultiAgentOrchestrator
                 }
                 yield $this->event($cancelled ? 'multiAgentCancelled' : 'multiAgentTimeout', ['scope' => 'overall', 'reason' => $timeoutReason]);
             }
-            if ($timeoutReason !== null || $interrupted || $limited) {
-                $status = $timeoutReason === null && $interrupted ? MultiAgentStatus::Interrupted : MultiAgentStatus::Failed;
-                $reason = $timeoutReason;
+            if ($timeoutReason !== null || $batchError !== null || $interrupted || $limited) {
+                $reason = $timeoutReason ?? $batchError?->getMessage();
+                $status = $reason === null && $interrupted ? MultiAgentStatus::Interrupted : MultiAgentStatus::Failed;
                 if ($reason === null && !$interrupted) {
                     $reason = sprintf('Graph exceeded max steps (%d).', $this->maxSteps);
                 }
@@ -628,7 +631,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                         $this->elapsedMilliseconds($startedAt),
                 );
 
-                return yield from $this->finalize($result);
+                return yield from $this->finalize($result, $batchError);
             }
 
             $newlyReady = $this->findNewlyReadyNodeIds(
@@ -742,14 +745,16 @@ final readonly class Graph implements MultiAgentOrchestrator
                 ? $result->interruptedNodeIds()
                 : $this->stringList($restored["interruptedNodeIds"] ?? []);
 
-        $nextNodesToExecute =
-            $result instanceof GraphRunResult || ($restored === null && $nodeStatuses !== [])
+        $nextNodesToExecute = [];
+        if ($status !== MultiAgentStatus::Failed->value) {
+            $nextNodesToExecute = $result instanceof GraphRunResult || ($restored === null && $nodeStatuses !== [])
                 ? $this->computeReadyNodeIdsForResume(
                     $history,
                     $invocationState,
                     $nodeStatuses,
                 )
                 : $this->stringList($restored["nextNodesToExecute"] ?? $readyNodeIds);
+        }
 
         return [
             "type" => "graph",
@@ -839,6 +844,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         // No frontier means the previous invocation ended, not a cached result to replay.
         // Retain compatibility with older interrupted snapshots lacking an explicit frontier.
         if (
+            $this->statusFromPayload($payload) === MultiAgentStatus::Failed ||
             ($payload["nextNodesToExecute"] ?? null) === [] ||
             ($this->statusFromPayload($payload) === MultiAgentStatus::Completed &&
                 !isset($payload["nextNodesToExecute"]))
@@ -1525,8 +1531,11 @@ final readonly class Graph implements MultiAgentOrchestrator
      *
      * @return Generator<int, MultiAgentEvent, mixed, GraphRunResult>
      */
-    private function finalize(GraphRunResult $result): Generator
+    private function finalize(GraphRunResult $result, ?\Throwable $error = null): Generator
     {
+        if ($result->status() === MultiAgentStatus::Failed) {
+            $this->discardPendingInterrupts();
+        }
         // Commit the final result before the after-invocation hooks run, so snapshot
         // session persistence captures the completed state, mirroring upstream ordering
         // (AfterMultiAgentInvocationEvent fires after the final state is settled).
@@ -1537,9 +1546,27 @@ final readonly class Graph implements MultiAgentOrchestrator
             "reason" => $result->failureReason(),
         ]);
 
+        if ($error !== null) {
+            throw $error;
+        }
         yield $this->event("multiAgentResult", ["result" => $result]);
 
         return $result;
+    }
+
+    /** @internal This graph is a child of a failed invocation. */
+    public function discardPendingInterrupts(): void
+    {
+        ExecutionSupport::discardPendingInterrupts($this->nodes);
+        $latest = $this->latestRunState->latest();
+        if ($latest instanceof GraphRunResult && $latest->status() === MultiAgentStatus::Interrupted) {
+            $this->latestRunState->record($latest->withFailure('Parent invocation failed.'));
+        }
+        if ($this->statusFromPayload($this->restoredState->payload()) === MultiAgentStatus::Interrupted) {
+            $this->restoredState->clear();
+            $this->nodeStatuses->exchangeArray([]);
+            $this->currentTask->exchangeArray([]);
+        }
     }
 
     /**

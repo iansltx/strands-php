@@ -182,6 +182,16 @@ final class ExecutionSupport
         return $snapshots;
     }
 
+    /** @param array<string, Agent|MultiAgentOrchestrator> $executors */
+    public static function discardPendingInterrupts(array $executors): void
+    {
+        foreach ($executors as $executor) {
+            if ($executor instanceof Agent || $executor instanceof Graph || $executor instanceof Swarm) {
+                $executor->discardPendingInterrupts();
+            }
+        }
+    }
+
     /**
      * @param array<string, Agent|MultiAgentOrchestrator> $executors
      * @param array<string, mixed> $state

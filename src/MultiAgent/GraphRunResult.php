@@ -53,6 +53,12 @@ final readonly class GraphRunResult implements MultiAgentRunResult, MultiAgentAc
         return $this->status;
     }
 
+    /** @internal */
+    public function withFailure(string $reason): self
+    {
+        return clone($this, ['status' => MultiAgentStatus::Failed, 'reason' => $reason]);
+    }
+
     public function last(): GraphNodeResult
     {
         return $this->steps[count($this->steps) - 1];
@@ -112,6 +118,10 @@ final readonly class GraphRunResult implements MultiAgentRunResult, MultiAgentAc
     /** @return list<mixed> */
     public function interrupts(): array
     {
+        if ($this->status === MultiAgentStatus::Failed) {
+            return [];
+        }
+
         $interrupts = [];
         foreach ($this->steps as $step) {
             array_push(

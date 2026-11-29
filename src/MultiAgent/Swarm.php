@@ -516,10 +516,12 @@ final readonly class Swarm implements MultiAgentOrchestrator
             $reason = $overallReason ?? ($outcome?->timedOut ? $this->nodeTimeoutReason($currentMemberId) : null);
             $elapsed = $outcome->seconds ?? microtime(true) - $startedAt;
             $execution = $outcome?->result;
+            $error = null;
             if ($execution !== null) {
                 $accounting = $accounting->plus(AccountingSnapshot::fromResult($execution, $beforeAccounting));
             } elseif ($reason === null) {
-                throw $outcome->error ?? new \RuntimeException(sprintf('Swarm member "%s" ended without a result.', $currentMemberId));
+                $error = $outcome->error ?? new \RuntimeException(sprintf('Swarm member "%s" ended without a result.', $currentMemberId));
+                $reason = $error->getMessage();
             }
             $execution ??= ExecutionSupport::syntheticAgentResult($reason ?? '', MultiAgentStatus::Failed);
             $status = $reason === null ? ExecutionSupport::resultStatus($execution) : MultiAgentStatus::Failed;
@@ -570,9 +572,11 @@ final readonly class Swarm implements MultiAgentOrchestrator
             ]);
 
             if ($reason !== null) {
-                $detail = $overallReason === null
-                    ? $this->event('multiAgentNodeTimeout', ['memberId' => $currentMemberId, 'nodeId' => $currentMemberId, 'reason' => $reason])
-                    : $this->event($options->cancellationSignal?->isCancelled() ? 'multiAgentCancelled' : 'multiAgentTimeout', ['scope' => 'overall', 'reason' => $reason]);
+                $detail = match (true) {
+                    $error !== null => null,
+                    $overallReason === null => $this->event('multiAgentNodeTimeout', ['memberId' => $currentMemberId, 'nodeId' => $currentMemberId, 'reason' => $reason]),
+                    default => $this->event($options->cancellationSignal?->isCancelled() ? 'multiAgentCancelled' : 'multiAgentTimeout', ['scope' => 'overall', 'reason' => $reason]),
+                };
                 return yield from $this->finish(
                     $history,
                     $sharedOutputs,
@@ -741,6 +745,9 @@ final readonly class Swarm implements MultiAgentOrchestrator
         ?InvocationContext $invocationContext,
         ?MultiAgentEvent $detail = null,
     ): Generator {
+        if ($status === MultiAgentStatus::Failed) {
+            $this->discardPendingInterrupts();
+        }
         $result = $this->result(
             $history,
             $sharedOutputs,
@@ -770,6 +777,20 @@ final readonly class Swarm implements MultiAgentOrchestrator
         yield $this->event("multiAgentResult", ["result" => $result]);
 
         return $result;
+    }
+
+    /** @internal This swarm is a child of a failed invocation. */
+    public function discardPendingInterrupts(): void
+    {
+        ExecutionSupport::discardPendingInterrupts($this->agents);
+        $latest = $this->latestRunState->latest();
+        if ($latest instanceof SwarmResult && $latest->status() === MultiAgentStatus::Interrupted) {
+            $this->latestRunState->record($latest->withFailure('Parent invocation failed.'));
+        }
+        if ($this->statusFromPayload($this->restoredState->payload()) === MultiAgentStatus::Interrupted) {
+            $this->restoredState->clear();
+            $this->currentTask->exchangeArray([]);
+        }
     }
 
     /** @return array<string, mixed> */
@@ -898,6 +919,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         $this->currentTask->exchangeArray([]);
 
         if (
+            $this->statusFromPayload($payload) === MultiAgentStatus::Failed ||
             ($payload["readyMemberIds"] ?? null) === [] ||
             ($this->statusFromPayload($payload) === MultiAgentStatus::Completed &&
                 !isset($payload["readyMemberIds"]))

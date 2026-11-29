@@ -77,6 +77,12 @@ final readonly class SwarmResult implements MultiAgentRunResult, MultiAgentAccou
         return $this->status;
     }
 
+    /** @internal */
+    public function withFailure(string $reason): self
+    {
+        return clone($this, ['status' => MultiAgentStatus::Failed, 'reason' => $reason]);
+    }
+
     public function last(): SwarmMemberResult
     {
         return $this->results[count($this->results) - 1];
@@ -202,6 +208,10 @@ final readonly class SwarmResult implements MultiAgentRunResult, MultiAgentAccou
     /** @return list<mixed> */
     public function interrupts(): array
     {
+        if ($this->status === MultiAgentStatus::Failed) {
+            return [];
+        }
+
         $interrupts = [];
         foreach ($this->results as $result) {
             array_push(
