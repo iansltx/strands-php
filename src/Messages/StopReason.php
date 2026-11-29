@@ -18,6 +18,7 @@ enum StopReason: string
     case LimitOutputTokens = 'limit_output_tokens';
     case LimitStructuredOutputAttempts = 'limit_structured_output_attempts';
     case MaxTokens = 'maxTokens';
+    case Refusal = 'refusal';
     case StopSequence = 'stopSequence';
     case ToolUse = 'toolUse';
     case ModelContextWindowExceeded = 'modelContextWindowExceeded';
@@ -29,6 +30,7 @@ enum StopReason: string
             'tool_use', 'tool-use', 'toolUse' => self::ToolUse,
             'max_tokens', 'max-tokens', 'maxTokens', 'MAX_TOKENS', 'length' => self::MaxTokens,
             'content_filter', 'content_filtered', 'content-filtered', 'contentFiltered', 'SAFETY', 'RECITATION' => self::ContentFiltered,
+            'refusal' => self::Refusal,
             'guardrail_intervened', 'guardrail-intervened', 'guardrailIntervened' => self::GuardrailIntervened,
             'stop_sequence', 'stop-sequence', 'stopSequence' => self::StopSequence,
             'model_context_window_exceeded', 'model-context-window-exceeded', 'modelContextWindowExceeded' => self::ModelContextWindowExceeded,

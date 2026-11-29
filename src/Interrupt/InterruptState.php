@@ -11,10 +11,15 @@ final class InterruptState implements \JsonSerializable
 
     private bool $activated = false;
 
+    /** @var array<string, array<string, mixed>> */
+    private array $childTurns = [];
+
     /** @param list<Interrupt> $interrupts */
-    public function activate(array $interrupts): void
+    public function activate(array $interrupts, bool $preserveResponses = false): void
     {
-        $this->interrupts = [];
+        $this->interrupts = $preserveResponses
+            ? array_filter($this->interrupts, static fn (Interrupt $interrupt): bool => $interrupt->response !== null)
+            : [];
         foreach ($interrupts as $interrupt) {
             $this->interrupts[$interrupt->id] = $interrupt;
         }
@@ -30,6 +35,13 @@ final class InterruptState implements \JsonSerializable
     public function all(): array
     {
         return array_values($this->interrupts);
+    }
+
+    /** @return list<Interrupt> */
+    public function unanswered(): array
+    {
+        return array_values(array_filter($this->interrupts, static fn (Interrupt $interrupt): bool =>
+            $interrupt->response === null));
     }
 
     /**
@@ -81,21 +93,49 @@ final class InterruptState implements \JsonSerializable
     {
         $this->interrupts = [];
         $this->activated = false;
+        $this->childTurns = [];
     }
 
-    /** @return array{interrupts: array<string, array<string, mixed>>, activated: bool} */
+    /**
+     * @internal
+     * @return array<string, mixed>|null
+     */
+    public function childTurn(string $scope): ?array
+    {
+        return $this->childTurns[$scope] ?? null;
+    }
+
+    /**
+     * @internal
+     * @param array<string, mixed>|null $snapshot
+     */
+    public function setChildTurn(string $scope, ?array $snapshot): void
+    {
+        if ($snapshot === null) {
+            unset($this->childTurns[$scope]);
+        } else {
+            $this->childTurns[$scope] = $snapshot;
+        }
+    }
+
+    /** @return array{interrupts: array<string, array<string, mixed>>, activated: bool, context?: array{sub_agent_interrupted_turns: array<string, array<string, mixed>>}} */
     public function toArray(): array
     {
-        return [
+        $data = [
             'interrupts' => array_map(
                 static fn (Interrupt $interrupt): array => $interrupt->toArray(),
                 $this->interrupts,
             ),
             'activated' => $this->activated,
         ];
+        if ($this->childTurns !== []) {
+            $data['context'] = ['sub_agent_interrupted_turns' => $this->childTurns];
+        }
+
+        return $data;
     }
 
-    /** @return array{interrupts: array<string, array<string, mixed>>, activated: bool} */
+    /** @return array<string, mixed> */
     public function jsonSerialize(): array
     {
         return $this->toArray();
@@ -116,6 +156,15 @@ final class InterruptState implements \JsonSerializable
             }
         }
         $state->activated = (bool) ($data['activated'] ?? false);
+        $context = $data['context'] ?? null;
+        $childTurns = is_array($context) ? ($context['sub_agent_interrupted_turns'] ?? null) : null;
+        if (is_array($childTurns)) {
+            foreach ($childTurns as $scope => $snapshot) {
+                if (is_string($scope) && is_array($snapshot)) {
+                    $state->childTurns[$scope] = $snapshot;
+                }
+            }
+        }
 
         return $state;
     }

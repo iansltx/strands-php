@@ -482,6 +482,12 @@ final class Agent implements AgentBase
         return $this->interruptState->isActivated();
     }
 
+    /** @internal */
+    public function isInvoking(): bool
+    {
+        return $this->invocationDepth > 0;
+    }
+
     /** @return list<Interrupt> */
     public function interrupts(): array
     {
@@ -604,10 +610,13 @@ final class Agent implements AgentBase
     /**
      * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
      */
-    public function resume(array $responses): AgentResult
-    {
-        return $this->finishSyncCall(function () use ($responses): AgentResult {
-            $stream = $this->streamResume($responses);
+    public function resume(
+        array $responses,
+        ?CancellationSignal $cancellationSignal = null,
+        ?InvocationContext $invocationContext = null,
+    ): AgentResult {
+        return $this->finishSyncCall(function () use ($responses, $cancellationSignal, $invocationContext): AgentResult {
+            $stream = $this->streamResume($responses, $cancellationSignal, $invocationContext);
             foreach ($stream as $_) {
             }
 
@@ -631,10 +640,16 @@ final class Agent implements AgentBase
      * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
      * @return Generator<int, object, mixed, AgentResult>
      */
-    public function streamResume(array $responses): Generator
-    {
-        if (!$this->interruptState->isActivated() || !$this->pendingInvocation instanceof PendingInvocation) {
+    public function streamResume(
+        array $responses,
+        ?CancellationSignal $cancellationSignal = null,
+        ?InvocationContext $invocationContext = null,
+    ): Generator {
+        if (!$this->interruptState->isActivated()) {
             throw new ConfigurationException('Agent is not waiting for interrupt responses.');
+        }
+        if (!$this->pendingInvocation instanceof PendingInvocation) {
+            throw new ConfigurationException('This snapshot does not contain a portable interrupted invocation.');
         }
 
         $pendingInvocation = $this->pendingInvocation;
@@ -648,10 +663,10 @@ final class Agent implements AgentBase
         $result = null;
 
         try {
-            $this->initializeCancellation($pendingInvocation->options?->cancellationSignal);
+            $this->initializeCancellation($cancellationSignal ?? $pendingInvocation->options?->cancellationSignal);
             $invocationState = new StateStore($pendingInvocation->invocationState);
             $this->activeInvocationState = $invocationState;
-            $this->activeInvocationContext = $pendingInvocation->invocationContext
+            $this->activeInvocationContext = $invocationContext ?? $pendingInvocation->invocationContext
                 ?? InvocationContext::resolve(
                     $pendingInvocation->options?->limits,
                     $pendingInvocation->options?->invocationContext,
@@ -931,6 +946,19 @@ final class Agent implements AgentBase
 
     public function takeSnapshot(): Snapshot
     {
+        return $this->captureSnapshot(true);
+    }
+
+    private function captureSnapshot(bool $includePending = false): Snapshot
+    {
+        $interruptState = $includePending ? $this->interruptState->toArray() : [];
+        if ($includePending && $this->interruptState->isActivated()) {
+            $pending = $this->pendingInvocation?->toArray();
+            if ($pending !== null) {
+                $interruptState['pendingInvocation'] = $pending;
+            }
+        }
+
         return new Snapshot(
             messages: $this->messages,
             appState: $this->appState->all(),
@@ -938,7 +966,7 @@ final class Agent implements AgentBase
             systemPrompt: $this->systemPrompt,
             conversationManagerClass: $this->conversationManager::class,
             conversationManagerState: $this->conversationManager->exportState(),
-            interruptState: $this->interruptState->toArray(),
+            interruptState: $interruptState,
         );
     }
 
@@ -949,6 +977,18 @@ final class Agent implements AgentBase
             throw new SnapshotException('An agent can only restore an agent-scoped snapshot.');
         }
         $fields = $snapshot->fields();
+        $interruptState = null;
+        $pendingInvocation = null;
+        if (in_array(Snapshot::FIELD_INTERRUPT_STATE, $fields, true)) {
+            $interruptState = InterruptState::fromArray($snapshot->interruptState);
+            $pending = $snapshot->interruptState['pendingInvocation'] ?? null;
+            if ($interruptState->isActivated() && $pending !== null) {
+                if (!is_array($pending)) {
+                    throw new SnapshotException('Invalid pending invocation snapshot.');
+                }
+                $pendingInvocation = PendingInvocation::fromArray($pending);
+            }
+        }
         if (in_array(Snapshot::FIELD_CONVERSATION_MANAGER_STATE, $fields, true)) {
             if (
                 $snapshot->conversationManagerClass !== '' &&
@@ -974,9 +1014,9 @@ final class Agent implements AgentBase
         if (in_array(Snapshot::FIELD_SYSTEM_PROMPT, $fields, true)) {
             $this->systemPrompt = $snapshot->systemPrompt;
         }
-        if (in_array(Snapshot::FIELD_INTERRUPT_STATE, $fields, true)) {
-            $this->interruptState = InterruptState::fromArray($snapshot->interruptState);
-            $this->pendingInvocation = null;
+        if ($interruptState !== null) {
+            $this->interruptState = $interruptState;
+            $this->pendingInvocation = $pendingInvocation;
         }
     }
 
@@ -1090,7 +1130,7 @@ final class Agent implements AgentBase
                 $interrupts,
                 new PendingInvocation(
                     stage: 'before_invocation',
-                    snapshot: $this->takeSnapshot(),
+                    snapshot: $this->captureSnapshot(),
                     input: $input,
                     options: $options,
                     invocationState: $invocationState->all(),
@@ -1220,7 +1260,7 @@ final class Agent implements AgentBase
             return yield from $innerPass($messages, $invocationState);
         }
 
-        $passStartSnapshot = $this->takeSnapshot();
+        $passStartSnapshot = $this->captureSnapshot();
         $passProducedResult = false;
         $passCanResumeTools = false;
 
@@ -1311,9 +1351,11 @@ final class Agent implements AgentBase
                     $registered[$interrupt->id] = $interrupt;
                 }
             }
-            $existing = $registered[$exception->interrupt->id] ?? null;
-            if ($existing === null || $existing->response !== null) {
-                $registered[$exception->interrupt->id] = $exception->interrupt;
+            foreach ($exception->interrupts as $interrupt) {
+                $existing = $registered[$interrupt->id] ?? null;
+                if ($existing === null || $existing->response !== null) {
+                    $registered[$interrupt->id] = $interrupt;
+                }
             }
             $this->registerInterrupts(
                 array_values($registered),
@@ -1701,7 +1743,7 @@ final class Agent implements AgentBase
                         $interrupts,
                         new PendingInvocation(
                             stage: 'before_model_call',
-                            snapshot: $this->takeSnapshot(),
+                            snapshot: $this->captureSnapshot(),
                             options: $options,
                             invocationState: $invocationState->all(),
                             iteration: $iteration,
@@ -2130,7 +2172,7 @@ final class Agent implements AgentBase
         if ($interrupts !== []) {
             $this->registerInterrupts($interrupts, new PendingInvocation(
                 stage: 'before_tool_call',
-                snapshot: $this->takeSnapshot(),
+                snapshot: $this->captureSnapshot(),
                 options: $options,
                 invocationState: $invocationState->all(),
                 iteration: $iteration,
@@ -2186,7 +2228,7 @@ final class Agent implements AgentBase
                         $interrupts,
                         new PendingInvocation(
                             stage: 'before_tool_call',
-                            snapshot: $this->takeSnapshot(),
+                            snapshot: $this->captureSnapshot(),
                             options: $options,
                             invocationState: $invocationState->all(),
                             iteration: $iteration,
@@ -2214,7 +2256,7 @@ final class Agent implements AgentBase
                         messages: $this->messages,
                         invocationState: $invocationState->all(),
                         structuredOutput: $structuredOutput,
-                        interrupts: $this->interruptState->all(),
+                        interrupts: $this->interruptState->unanswered(),
                         metrics: $this->eventLoopMetrics,
                         invocationContext: $this->activeInvocationContext,
                     );
@@ -2292,10 +2334,10 @@ final class Agent implements AgentBase
                     }
                 } catch (InterruptException $exception) {
                     $this->registerInterrupts(
-                        [$exception->interrupt],
+                        $exception->interrupts,
                         new PendingInvocation(
                             stage: 'before_tool_call',
-                            snapshot: $this->takeSnapshot(),
+                            snapshot: $this->captureSnapshot(),
                             options: $options,
                             invocationState: $invocationState->all(),
                             iteration: $iteration,
@@ -2324,7 +2366,7 @@ final class Agent implements AgentBase
                         messages: $this->messages,
                         invocationState: $invocationState->all(),
                         structuredOutput: $structuredOutput,
-                        interrupts: $this->interruptState->all(),
+                        interrupts: $this->interruptState->unanswered(),
                         metrics: $this->eventLoopMetrics,
                         invocationContext: $this->activeInvocationContext,
                     );
@@ -2698,7 +2740,7 @@ final class Agent implements AgentBase
             invocationState: $state,
             structuredOutput: $structuredOutput,
             interrupts: $stopReason === StopReason::Interrupt
-                ? $this->interruptState->all()
+                ? $this->interruptState->unanswered()
                 : [],
             metrics: $this->eventLoopMetrics,
             state: $state,
@@ -2774,7 +2816,7 @@ final class Agent implements AgentBase
             'interrupt',
             array_map(
                 static fn (Interrupt $interrupt): array => $interrupt->toArray(),
-                $this->interruptState->all(),
+                $this->interruptState->unanswered(),
             ),
         );
     }
@@ -2784,7 +2826,7 @@ final class Agent implements AgentBase
         array $interrupts,
         PendingInvocation $pendingInvocation,
     ): void {
-        $this->interruptState->activate($interrupts);
+        $this->interruptState->activate($interrupts, preserveResponses: true);
         $this->pendingInvocation = $pendingInvocation;
         $this->autoSyncSession();
     }

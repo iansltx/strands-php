@@ -6,12 +6,12 @@ namespace Strands\Tools;
 
 use Generator;
 use Strands\Agent\Agent;
-use Strands\Agent\InvokeOptions;
-use Strands\Exceptions\ConcurrentInvocationException;
+use Strands\Agent\AgentResult;
+use Strands\Agent\Snapshot;
+use Strands\Interrupt\InterruptException;
 use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
-use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Support\Json;
@@ -22,6 +22,9 @@ final class AgentTool implements Tool
         ' Calling this tool will return its response directly to the user as the final answer.'
         . ' It should be the only tool called in the turn.';
 
+    private readonly ?Snapshot $initialSnapshot;
+    private bool $running = false;
+
     private function __construct(
         private readonly Agent $agent,
         private readonly string $toolName,
@@ -29,6 +32,7 @@ final class AgentTool implements Tool
         private readonly bool $preserveContext,
         public readonly bool $delegate,
     ) {
+        $this->initialSnapshot = $preserveContext ? null : $agent->takeSnapshot();
     }
 
     public static function fromAgent(
@@ -72,57 +76,51 @@ final class AgentTool implements Tool
     /** @return Generator<int, ToolStreamEvent, mixed, ToolResultBlock> */
     public function stream(ToolContext $context): Generator
     {
-        yield from [];
-
+        $runner = new ChildAgentToolRunner($context, 'v1:agent_as_tool');
+        if ($this->running || $this->agent->isInvoking()) {
+            return $runner->failed(sprintf("Agent '%s' is already processing a request", $this->toolName));
+        }
         $input = $context->toolUse->input;
-        $prompt = is_array($input) ? (string) ($input['input'] ?? '') : '';
-        $restore = !$this->preserveContext;
-        $snapshot = $restore ? $this->agent->takeSnapshot() : null;
+        $prompt = is_array($input) ? ($input['input'] ?? null) : $input;
+        if (!is_string($prompt)) {
+            return $runner->failed('Agent tool input must be a string.');
+        }
 
+        $this->running = true;
+        $snapshot = null;
         try {
-            $result = $this->agent->invoke(
+            if ($this->initialSnapshot !== null) {
+                $snapshot = $this->agent->takeSnapshot();
+                $this->agent->loadSnapshot($this->initialSnapshot);
+            }
+
+            return yield from $runner->run(
+                $this->agent,
                 $prompt,
-                new InvokeOptions(
-                    invocationState: $context->invocationState->all(),
-                    cancellationSignal: $context->cancellationSignal,
-                    invocationContext: $context->invocationContext,
-                ),
+                $this->renderResult(...),
+                persistInterruptedTurn: !$this->preserveContext,
             );
-            $context->invocationState->replace($result->invocationState);
-            if ($result->stopReason === StopReason::Cancelled && $result->cancelSignalSet) {
-                return new ToolResultBlock(
-                    $context->toolUse->toolUseId,
-                    'error',
-                    [new TextBlock(sprintf("Agent '%s' cancelled", $this->toolName))],
-                );
-            }
-            $content = $this->delegate
-                ? $this->delegatedContent($result->lastMessage->content)
-                : [new TextBlock($result->text())];
-            if ($content === []) {
-                $content = [new TextBlock($result->text())];
-            }
-
-            return new ToolResultBlock($context->toolUse->toolUseId, 'success', $content);
-        } catch (ConcurrentInvocationException) {
-            $restore = false;
-
-            return new ToolResultBlock(
-                $context->toolUse->toolUseId,
-                'error',
-                [new TextBlock(sprintf("Agent '%s' is already processing a request", $this->toolName))],
-            );
+        } catch (InterruptException $exception) {
+            throw $exception;
         } catch (\Throwable $exception) {
-            return new ToolResultBlock(
-                $context->toolUse->toolUseId,
-                'error',
-                [new TextBlock('Agent error: ' . $exception->getMessage())],
-            );
+            return $runner->failed('Agent error: ' . $exception->getMessage());
         } finally {
-            if ($restore && $snapshot !== null) {
-                $this->agent->loadSnapshot($snapshot);
+            try {
+                if ($snapshot !== null) {
+                    $this->agent->loadSnapshot($snapshot);
+                }
+            } finally {
+                $this->running = false;
             }
         }
+    }
+
+    /** @return list<ContentBlock> */
+    private function renderResult(AgentResult $result): array
+    {
+        $content = $this->delegate ? $this->delegatedContent($result->lastMessage->content) : [];
+
+        return $content === [] ? [new TextBlock($result->text())] : $content;
     }
 
     /**
