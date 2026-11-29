@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Strands\Conversation;
 
 use Strands\Messages\Message;
+use Strands\Messages\Role;
 use Strands\Models\Model;
 
 final class SlidingWindowConversationManager implements ConversationManager
 {
     private int $removedMessageCount = 0;
+    private int $modelCallCount = 0;
 
     private ?float $compressionThreshold;
 
@@ -28,11 +30,15 @@ final class SlidingWindowConversationManager implements ConversationManager
         private ?Model $tokenCountingModel = null,
         private ?int $contextWindowLimit = null,
         private ?int $pinFirst = null,
+        private bool|int $perTurn = false,
     ) {
-        if ($windowSize < 1) {
+        if ($windowSize < 0) {
             throw new \InvalidArgumentException(
-                "Window size must be at least 1.",
+                "Window size must be zero or greater.",
             );
+        }
+        if (is_int($perTurn) && $perTurn < 1) {
+            throw new \InvalidArgumentException('perTurn must be a positive frequency or a boolean.');
         }
         if ($pinFirst !== null && $pinFirst < 0) {
             throw new \InvalidArgumentException(
@@ -52,6 +58,9 @@ final class SlidingWindowConversationManager implements ConversationManager
     public function prepareMessages(array $messages): array
     {
         $prepared = $this->withConfiguredPins(array_values($messages));
+        if ($this->windowSize === 0) {
+            return $this->pinnedMessages($prepared);
+        }
         if (
             ConversationMessageUtils::shouldProactivelyCompress(
                 $prepared,
@@ -73,6 +82,54 @@ final class SlidingWindowConversationManager implements ConversationManager
     }
 
     /**
+     * Manage the stored history before a model call when configured to do so.
+     * @internal
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    public function beforeModelCall(array $messages, Model $model): array
+    {
+        if ($this->perTurn !== false) {
+            $this->modelCallCount++;
+        }
+        if (
+            ConversationMessageUtils::shouldProactivelyCompress(
+                $messages,
+                $this->tokenCountingModel ?? $model,
+                $this->contextWindowLimit,
+                $this->compressionThreshold,
+            )
+        ) {
+            $messages = $this->reduceContext($messages);
+        }
+
+        if ($this->perTurn === true || (is_int($this->perTurn) && $this->modelCallCount % $this->perTurn === 0)) {
+            return $this->applyManagement($messages);
+        }
+
+        return $messages;
+    }
+
+    /**
+     * Apply the window to stored history, keeping a user message at the start of the retained conversation.
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    public function applyManagement(array $messages): array
+    {
+        if (count($messages) <= $this->windowSize) {
+            return $messages;
+        }
+        $messages = $this->withConfiguredPins($messages);
+        $trimmed = $this->windowSize === 0
+            ? $this->pinnedMessages($messages)
+            : $this->trimHistory($messages, count($messages) - $this->windowSize);
+        $this->removedMessageCount += count($messages) - count($trimmed);
+
+        return $trimmed;
+    }
+
+    /**
      * Reduce context after an overflow signal.
      *
      * Unlike prepareMessages(), this method is intentionally stateful and records
@@ -87,6 +144,13 @@ final class SlidingWindowConversationManager implements ConversationManager
         ?\Throwable $overflow = null,
     ): array {
         $messages = $this->withConfiguredPins(array_values($messages));
+
+        if ($this->windowSize === 0) {
+            $trimmed = $this->pinnedMessages($messages);
+            $this->removedMessageCount += count($messages) - count($trimmed);
+
+            return $trimmed;
+        }
 
         if ($overflow !== null && $this->shouldTruncateResults) {
             $truncated = ConversationMessageUtils::truncateOldestToolResult(
@@ -144,6 +208,10 @@ final class SlidingWindowConversationManager implements ConversationManager
             "should_truncate_results" => $this->shouldTruncateResults,
             "removedMessageCount" => $this->removedMessageCount,
             "removed_message_count" => $this->removedMessageCount,
+            "perTurn" => $this->perTurn,
+            "per_turn" => $this->perTurn,
+            "modelCallCount" => $this->modelCallCount,
+            "model_call_count" => $this->modelCallCount,
             "compressionThreshold" => $this->compressionThreshold,
             "compression_threshold" => $this->compressionThreshold,
             "contextWindowLimit" => $this->contextWindowLimit,
@@ -164,7 +232,7 @@ final class SlidingWindowConversationManager implements ConversationManager
             $state["windowSize"] ?? ($state["window_size"] ?? null);
         if (is_numeric($windowSizeValue)) {
             $windowSize = (int) $windowSizeValue;
-            if ($windowSize >= 1) {
+            if ($windowSize >= 0) {
                 $this->windowSize = $windowSize;
             }
         }
@@ -182,6 +250,12 @@ final class SlidingWindowConversationManager implements ConversationManager
         if (is_numeric($removedMessageCount)) {
             $this->removedMessageCount = max(0, (int) $removedMessageCount);
         }
+        $perTurn = $state['perTurn'] ?? $state['per_turn'] ?? null;
+        if (is_bool($perTurn) || (is_int($perTurn) && $perTurn > 0)) {
+            $this->perTurn = $perTurn;
+        }
+        $modelCallCount = $state['modelCallCount'] ?? $state['model_call_count'] ?? 0;
+        $this->modelCallCount = is_int($modelCallCount) ? max(0, $modelCallCount) : 0;
 
         if (
             array_key_exists("compressionThreshold", $state) ||
@@ -228,6 +302,58 @@ final class SlidingWindowConversationManager implements ConversationManager
         } elseif ($this->pinFirstApplied) {
             $this->pinnedFingerprints = [];
         }
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    private function trimHistory(array $messages, int $start): array
+    {
+        $anchor = null;
+        foreach ($messages as $index => $message) {
+            if (
+                $message->role === Role::User && !ConversationMessageUtils::hasToolResult($message)
+                && !ConversationMessageUtils::hasToolUse($message)
+            ) {
+                if ($index >= $start) {
+                    return ConversationMessageUtils::trimFromIndex($messages, $index) ?? $messages;
+                }
+                $anchor = $index;
+            }
+        }
+
+        if ($anchor !== null) {
+            for ($index = $start; $index + 1 < count($messages); $index++) {
+                if (
+                    ConversationMessageUtils::hasToolUse($messages[$index])
+                    && ConversationMessageUtils::hasToolResult($messages[$index + 1])
+                ) {
+                    $prefix = $this->pinnedMessages($messages, before: $index, anchor: $anchor);
+
+                    return [...$prefix, ...array_slice($messages, $index)];
+                }
+            }
+        }
+
+        return $messages;
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    private function pinnedMessages(array $messages, ?int $before = null, ?int $anchor = null): array
+    {
+        $retained = [];
+        $end = $before ?? count($messages);
+        for ($index = 0; $index < $end; $index++) {
+            if ($index === $anchor || MessagePinning::isPinned($messages, $index)) {
+                $retained[] = $messages[$index];
+            }
+        }
+
+        return $retained;
     }
 
     /**

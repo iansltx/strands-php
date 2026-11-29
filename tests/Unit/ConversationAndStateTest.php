@@ -45,6 +45,6 @@ final class ConversationAndStateTest extends TestCase
     public function testSlidingWindowRejectsInvalidSize(): void
     {
         $this->expectException(\InvalidArgumentException::class);
-        new SlidingWindowConversationManager(0);
+        new SlidingWindowConversationManager(-1);
     }
 }

@@ -11,6 +11,7 @@ use Strands\BackgroundTasks\InProcessTaskManager;
 use Strands\BackgroundTasks\TaskExecution;
 use Strands\Conversation\ConversationManager;
 use Strands\Conversation\NullConversationManager;
+use Strands\Conversation\SlidingWindowConversationManager;
 use Strands\Conversation\SummarizingConversationManager;
 use Strands\ContextManager\ContextManager;
 use Strands\Exceptions\ConcurrentInvocationException;
@@ -1940,7 +1941,7 @@ final class Agent implements AgentBase, LocalAgent
                     ) {
                         yield $continuationEvent;
                     }
-                    $messagesForModel = $this->messagesForModel();
+                    $messagesForModel = $this->messagesForModel(countModelCall: false);
                     $beforeModelCall->messages = $messagesForModel;
                     $beforeModelCall->projectedInputTokens = $this->projectedInputTokens(
                         $messagesForModel,
@@ -3086,6 +3087,12 @@ final class Agent implements AgentBase, LocalAgent
         $preservePending = $this->preservePendingOnCompletion;
         $this->preservePendingOnCompletion = false;
         $stopReason = $agentResult->stopReason;
+        if (
+            !$preservePending && $stopReason !== StopReason::Interrupt && $stopReason !== StopReason::Checkpoint
+            && $this->conversationManager instanceof SlidingWindowConversationManager
+        ) {
+            $this->messages = $this->conversationManager->applyManagement($this->messages);
+        }
         $afterInvocation = new AfterInvocationEvent(
             $this,
             $agentResult->lastMessage,
@@ -3237,12 +3244,19 @@ final class Agent implements AgentBase, LocalAgent
     }
 
     /** @return list<Message> */
-    private function messagesForModel(): array
+    private function messagesForModel(bool $countModelCall = true): array
     {
         if ($this->model->isStateful()) {
             $message = $this->messages[count($this->messages) - 1] ?? null;
 
             return $message instanceof Message ? [$message] : [];
+        }
+        if ($this->conversationManager instanceof SlidingWindowConversationManager) {
+            if ($countModelCall) {
+                $this->messages = $this->conversationManager->beforeModelCall($this->messages, $this->model);
+            }
+
+            return $this->messages;
         }
 
         return $this->conversationManager->prepareMessages($this->messages);
