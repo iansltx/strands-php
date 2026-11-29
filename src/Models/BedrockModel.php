@@ -27,12 +27,15 @@ use Strands\Messages\ToolUseBlock;
 use Strands\Messages\VideoBlock;
 use Strands\Support\Json;
 use Strands\Support\Media;
+use Strands\Tools\ToolSpec;
 
 final class BedrockModel extends Model
 {
     private const array NOVA_CACHE_MODELS = ['amazon.nova-pro-v1', 'amazon.nova-lite-v1', 'amazon.nova-micro-v1', 'amazon.nova-2-lite-v1'];
 
     private const int MAX_CACHE_POINTS = 4;
+
+    private const string TOOL_RESULT_TURN_REJECTION = 'Conversation blocks and tool result blocks cannot be provided in the same turn.';
 
     /** @var array<string, array<string, true>> */
     private static array $cachePointRefusals = [];
@@ -73,6 +76,7 @@ final class BedrockModel extends Model
     private ?string $sessionToken;
     private ?string $apiKey;
     private ?string $dropStaleThinkingModelId = null;
+    private ?string $separateToolResultTurnsFor = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -325,7 +329,7 @@ final class BedrockModel extends Model
             $body["system"] = $system;
         }
 
-        $toolConfig = $this->formatToolConfig($options);
+        $toolConfig = $this->formatToolConfig($messages, $options);
         if ($toolConfig !== null) {
             $body["toolConfig"] = $toolConfig;
         }
@@ -372,6 +376,12 @@ final class BedrockModel extends Model
             if ($fields !== null) {
                 $body["additionalModelRequestFields"] = $fields;
             }
+        }
+        if (
+            $this->separateToolResultTurnsFor !== null && $this->separateToolResultTurnsFor === $this->modelId()
+            && is_array($body['messages'])
+        ) {
+            $body['messages'] = self::separateToolResultTurns($body['messages']);
         }
 
         return $this->cachePointsRefused() ? self::withoutCachePoints($body) : $body;
@@ -432,19 +442,52 @@ final class BedrockModel extends Model
     /** @param array<string, mixed> $body */
     private function converse(string $path, array $body): ResponseInterface
     {
+        $modelId = $this->modelId();
+        try {
+            return $this->converseWithCompatibility($path, $body);
+        } catch (RequestException $error) {
+            [$type, $message] = self::bedrockError($error);
+            if ($type !== 'ValidationException' || !str_contains($message, self::TOOL_RESULT_TURN_REJECTION)) {
+                throw $error;
+            }
+            $original = $body['messages'] ?? null;
+            if (!is_array($original)) {
+                throw $error;
+            }
+            $messages = self::separateToolResultTurns($original);
+            if ($messages === $original) {
+                throw $error;
+            }
+            $body['messages'] = $messages;
+            $response = $this->converseWithCompatibility($path, $body);
+            $this->separateToolResultTurnsFor = $modelId;
+
+            return $response;
+        }
+    }
+
+    /** @param array<string, mixed> $body */
+    private function converseWithCompatibility(string $path, array $body): ResponseInterface
+    {
+        $modelId = $this->modelId();
+        $tryCacheFallback = $this->canTryGptCachePoints();
         try {
             return $this->sendConverse($path, $body);
         } catch (RequestException $error) {
-            if ($this->canTryGptCachePoints() && self::isCachePointRefusal($error)) {
+            [$type, $message] = self::bedrockError($error);
+            if (
+                $tryCacheFallback && $error->getResponse()?->getStatusCode() === 403
+                && $type === 'AccessDeniedException' && str_contains($message, 'did not allow prompt caching')
+            ) {
                 $withoutPoints = self::withoutCachePoints($body);
                 if ($withoutPoints !== $body) {
                     $response = $this->sendConverse($path, $withoutPoints);
-                    self::$cachePointRefusals[$this->modelId() ?? ''][$this->region] = true;
+                    self::$cachePointRefusals[$modelId ?? ''][$this->region] = true;
 
                     return $response;
                 }
             }
-            $retryFields = $this->isThinkingBindingError($error)
+            $retryFields = $type === 'ValidationException' && ThinkingBinding::isError($error)
                 ? $this->fieldsWithDropBlock($body["additionalModelRequestFields"] ?? null)
                 : null;
             if ($retryFields === null) {
@@ -452,27 +495,51 @@ final class BedrockModel extends Model
             }
         }
 
-        $this->dropStaleThinkingModelId = $this->modelId();
+        $this->dropStaleThinkingModelId = $modelId;
         $body["additionalModelRequestFields"] = $retryFields;
 
         return $this->sendConverse($path, $body);
     }
 
-    private static function isCachePointRefusal(RequestException $error): bool
+    /** @return array{string, string} */
+    private static function bedrockError(RequestException $error): array
     {
         $response = $error->getResponse();
-        if ($response === null || $response->getStatusCode() !== 403) {
-            return false;
-        }
-        $data = json_decode((string) $response->getBody(), true);
-        if (!is_array($data)) {
-            return false;
-        }
-        $type = $response->getHeaderLine('x-amzn-errortype') ?: ($data['__type'] ?? $data['code'] ?? '');
-        $message = $data['message'] ?? $data['Message'] ?? null;
+        $data = json_decode((string) $response?->getBody(), true);
+        $payload = is_array($data) ? $data : [];
+        $details = is_array($payload['Error'] ?? null) ? $payload['Error'] : [];
+        $type = $response?->getHeaderLine('x-amzn-errortype') ?: ($payload['__type'] ?? $payload['code'] ?? $details['Code'] ?? '');
+        $code = is_string($type) ? explode(':', $type, 2)[0] : '';
+        $namespace = strrpos($code, '#');
+        $message = $payload['message'] ?? $payload['Message'] ?? $details['Message'] ?? null;
 
-        return is_string($type) && preg_match('/(?:^|#)AccessDeniedException(?::|$)/', $type) === 1
-            && is_string($message) && str_contains($message, 'did not allow prompt caching');
+        return [$namespace === false ? $code : substr($code, $namespace + 1), is_string($message) ? $message : $error->getMessage()];
+    }
+
+    /**
+     * @param array<array-key, mixed> $messages
+     * @return list<mixed>
+     */
+    private static function separateToolResultTurns(array $messages): array
+    {
+        $separated = [];
+        $previous = null;
+        $isResult = static fn (mixed $block): bool => is_array($block) && isset($block['toolResult']);
+        foreach ($messages as $message) {
+            $before = $previous['content'] ?? null;
+            $current = $message['content'] ?? null;
+            if (
+                ($previous['role'] ?? null) === 'user' && ($message['role'] ?? null) === 'user'
+                && is_array($before) && $before !== [] && array_all($before, $isResult)
+                && is_array($current) && $current !== [] && !array_any($current, $isResult)
+            ) {
+                $separated[] = ['role' => 'assistant', 'content' => [['text' => 'Tool result received.']]];
+            }
+            $separated[] = $message;
+            $previous = $message;
+        }
+
+        return $separated;
     }
 
     /**
@@ -526,29 +593,6 @@ final class BedrockModel extends Model
         }
 
         return $this->client->request("POST", $path, $options);
-    }
-
-    private function isThinkingBindingError(RequestException $error): bool
-    {
-        if (!ThinkingBinding::isError($error)) {
-            return false;
-        }
-        $response = $error->getResponse();
-        $data = json_decode((string) $response?->getBody(), true);
-        $code = $response?->getHeaderLine("x-amzn-errortype") ?? "";
-        if ($code === "" && is_array($data)) {
-            $code = $data["__type"] ?? $data["code"] ?? $data["Error"]["Code"] ?? "";
-        }
-        if (!is_string($code)) {
-            return false;
-        }
-        $code = explode(":", $code, 2)[0];
-        $namespace = strrpos($code, "#");
-        if ($namespace !== false) {
-            $code = substr($code, $namespace + 1);
-        }
-
-        return $code === "ValidationException";
     }
 
     /** @return array<string, mixed>|null */
@@ -617,12 +661,23 @@ final class BedrockModel extends Model
         return $system;
     }
 
-    /** @return array<string, mixed>|null */
-    private function formatToolConfig(?StreamOptions $options): ?array
+    /**
+     * @param list<Message> $messages
+     * @return array<string, mixed>|null
+     */
+    private function formatToolConfig(array $messages, StreamOptions $options): ?array
     {
-        $toolSpecs = $options === null ? [] : $options->toolSpecs;
+        $toolSpecs = $options->toolSpecs;
         if ($toolSpecs === []) {
-            return null;
+            $hasToolHistory = array_any($messages, static fn (Message $message): bool => array_any(
+                $message->content,
+                static fn (ContentBlock $block): bool => $block instanceof ToolResultBlock || $block instanceof ToolUseBlock,
+            ));
+            if (!$hasToolHistory) {
+                return null;
+            }
+
+            $toolSpecs = [new ToolSpec('noop', 'Ignore this placeholder tool.', ['type' => 'object', 'properties' => new \stdClass()])];
         }
 
         $tools = array_map(function ($spec): array {
