@@ -69,6 +69,11 @@ final class OpenAIModel extends OpenAICompatibleModel
         return $this->bedrockMantle !== null;
     }
 
+    public function providerName(): ?string
+    {
+        return $this->openAIUsageProvider($this->client);
+    }
+
     protected function path(): string
     {
         if ($this->mantleBasePath !== null) {

@@ -6,7 +6,9 @@ namespace Strands\Models;
 
 use Generator;
 use GuzzleHttp\Client;
+use GuzzleHttp\ClientInterface;
 use GuzzleHttp\HandlerStack;
+use Psr\Http\Message\UriInterface;
 use Strands\Exceptions\ContextWindowOverflowError;
 use Strands\Exceptions\MaxTokensException;
 use Strands\Exceptions\ModelException;
@@ -199,7 +201,7 @@ abstract class Model
     public function providerName(): ?string
     {
         return match (static::class) {
-            AnthropicModel::class => 'anthropic',
+            AnthropicModel::class => $this->usesBedrock() ? 'bedrock' : 'anthropic',
             BedrockModel::class => 'bedrock',
             GeminiModel::class => 'google',
             LiteLLMModel::class => 'litellm',
@@ -207,7 +209,6 @@ abstract class Model
             LlamaCppModel::class => 'llamacpp',
             MistralModel::class => 'mistral',
             OllamaModel::class => 'ollama',
-            OpenAIModel::class, OpenAIResponsesModel::class => 'openai',
             SageMakerModel::class => 'sagemaker',
             WriterModel::class => 'writer',
             default => null,
@@ -218,6 +219,28 @@ abstract class Model
     public function usesBedrock(): bool
     {
         return $this instanceof BedrockModel;
+    }
+
+    protected function openAIUsageProvider(ClientInterface $client): ?string
+    {
+        if ($this->usesBedrock()) {
+            return 'bedrock';
+        }
+        $baseUri = $client->getConfig('base_uri');
+        if ($baseUri === null) {
+            return 'openai';
+        }
+        $host = $baseUri instanceof UriInterface ? $baseUri->getHost()
+            : (is_string($baseUri) ? parse_url($baseUri, PHP_URL_HOST) : null);
+        if (!is_string($host)) {
+            return null;
+        }
+        if (strtolower($host) === 'api.openai.com') {
+            return 'openai';
+        }
+
+        return preg_match('/\A(?:bedrock-mantle\.[a-z0-9-]+\.api\.aws|bedrock-runtime(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com)\z/i', $host) === 1
+            ? 'bedrock' : null;
     }
 
     public function contextWindowLimit(): ?int

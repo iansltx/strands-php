@@ -3,3 +3,7 @@ Copyright 2026 Ian Littman and the Strands PHP SDK contributors
 
 src/Models/model-info.json is from the Strands Harness SDK.
 Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+src/VendedPlugins/CostEstimator/genai-prices.json derives from the GenAI Prices 0.2.4 catalog.
+Copyright (c) Pydantic Services Inc. 2025 to present
+The MIT license is included in src/VendedPlugins/CostEstimator/LICENSE-genai-prices.
