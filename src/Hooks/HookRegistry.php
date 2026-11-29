@@ -76,23 +76,21 @@ final class HookRegistry
             try {
                 $callback($event);
             } catch (InterruptException $exception) {
-                $interrupt = $exception->interrupt;
-                if (isset($interrupts[$interrupt->name])) {
-                    throw new \LogicException(
-                        sprintf(
-                            'Interrupt name "%s" was raised more than once.',
-                            $interrupt->name,
-                        ),
-                        0,
-                        $exception,
-                    );
+                $names = array_column($interrupts, null, 'name');
+                foreach ($exception->interrupts as $interrupt) {
+                    if (isset($names[$interrupt->name])) {
+                        throw new \LogicException(
+                            sprintf('Interrupt name "%s" was raised more than once.', $interrupt->name),
+                            0,
+                            $exception,
+                        );
+                    }
                 }
-
-                $interrupts[$interrupt->name] = $interrupt;
+                $interrupts = [...$interrupts, ...$exception->interrupts];
             }
         }
 
-        return array_values($interrupts);
+        return $interrupts;
     }
 
     /** @return list<callable(object): void> */

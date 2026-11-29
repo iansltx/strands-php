@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Agent;
 
+use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\Conversation\ConversationManager;
 use Strands\ContextManager\ContextManager;
 use Strands\ContextManager\ContextManagerConfig;
@@ -71,6 +72,7 @@ final readonly class AgentConfig
         public ConcurrentInvocationMode $concurrentInvocationMode = ConcurrentInvocationMode::Throw,
         public Model|string|null $auxModel = null,
         public ?Sandbox $sandbox = null,
+        public bool|BackgroundTasksConfig $backgroundTasks = false,
     ) {
     }
 }

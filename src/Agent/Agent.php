@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace Strands\Agent;
 
 use Generator;
+use Strands\BackgroundTasks\BackgroundTasks;
+use Strands\BackgroundTasks\BackgroundTasksConfig;
+use Strands\BackgroundTasks\InProcessTaskManager;
+use Strands\BackgroundTasks\TaskExecution;
 use Strands\Conversation\ConversationManager;
 use Strands\Conversation\NullConversationManager;
 use Strands\ContextManager\ContextManager;
@@ -141,6 +145,7 @@ final class Agent implements AgentBase, LocalAgent
     private InterruptState $interruptState;
 
     private ?PendingInvocation $pendingInvocation = null;
+    private ?BackgroundTasks $backgroundTasks = null;
 
     /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>}|null */
     private string|ContentBlock|array|null $resumeInput = null;
@@ -250,6 +255,12 @@ final class Agent implements AgentBase, LocalAgent
             $this->pluginRegistry->add(new \Strands\Plugins\AgentDelegation());
         }
         $this->pluginRegistry->initialize($this);
+        if ($config->backgroundTasks !== false) {
+            $this->backgroundTasks = new BackgroundTasks(
+                $this,
+                $config->backgroundTasks instanceof BackgroundTasksConfig ? $config->backgroundTasks : new BackgroundTasksConfig(),
+            );
+        }
         $initializedInterrupts = $this->hooks->dispatch(
             new AgentInitializedEvent($this),
         );
@@ -343,7 +354,16 @@ final class Agent implements AgentBase, LocalAgent
 
     public function shutdown(): void
     {
-        $this->memoryManager?->flush();
+        try {
+            $this->backgroundTasks?->manager->close();
+        } finally {
+            $this->memoryManager?->flush();
+        }
+    }
+
+    public function backgroundTaskManager(): ?InProcessTaskManager
+    {
+        return $this->backgroundTasks?->manager;
     }
 
     public function storage(): Storage
@@ -843,6 +863,7 @@ final class Agent implements AgentBase, LocalAgent
         } else {
             $this->cancelled = true;
             $this->invocationCancellation?->cancel();
+            $this->backgroundTasks?->manager->cancelAll();
         }
     }
 
@@ -963,6 +984,10 @@ final class Agent implements AgentBase, LocalAgent
             throw new SnapshotException('An agent can only restore an agent-scoped snapshot.');
         }
         $fields = $snapshot->fields();
+        $restoringBackground = $this->invocationDepth === 0 && in_array(Snapshot::FIELD_STATE, $fields, true);
+        if ($restoringBackground && $this->backgroundTasks?->manager->hasLiveTasks() === true) {
+            throw new SnapshotException('Settle active background tasks before loading a snapshot.');
+        }
         $interruptState = null;
         $pendingInvocation = null;
         if (in_array(Snapshot::FIELD_INTERRUPT_STATE, $fields, true)) {
@@ -1003,6 +1028,9 @@ final class Agent implements AgentBase, LocalAgent
         if ($interruptState !== null) {
             $this->interruptState = $interruptState;
             $this->pendingInvocation = $pendingInvocation;
+        }
+        if ($restoringBackground) {
+            $this->backgroundTasks?->restore();
         }
     }
 
@@ -2262,6 +2290,21 @@ final class Agent implements AgentBase, LocalAgent
                 if ($this->isCancelled()) {
                     $cancel = 'Tool execution cancelled';
                 }
+                $background = $this->backgroundTasks;
+                $route = $cancel === false ? $background?->route($effectiveToolUse, $selectedTool, $effectiveTool) : null;
+                $effectiveToolUse = $route->toolUse ?? $effectiveToolUse;
+                if ($background !== null && $route?->background === true && $effectiveTool instanceof Tool) {
+                    $result = $background->submit(
+                        $effectiveToolUse,
+                        $invocationState,
+                        fn (TaskExecution $task): ToolResultBlock => $this->executeBackgroundTask($effectiveTool, $task),
+                        $this->activeInvocationContext,
+                    );
+                    $completedResults[] = $result;
+                    yield new AgentEvent('toolResult', $result->toArray());
+
+                    return $result;
+                }
                 $cancelMessage = null;
                 $toolStartedAt = $this->eventLoopMetrics->now();
                 $toolTrace = new Trace(
@@ -2279,44 +2322,10 @@ final class Agent implements AgentBase, LocalAgent
                             status: 'error',
                             content: [new TextBlock($cancelMessage)],
                         );
+                    } elseif ($route?->error !== null) {
+                        $result = new ToolResultBlock($effectiveToolUse->toolUseId, 'error', [new TextBlock($route->error)]);
                     } else {
-                        $result = $this->middlewareRegistry->hasHandlers(
-                            MiddlewareStages::executeTool(),
-                        )
-                            ? yield from $this->middlewareRegistry->invoke(
-                                MiddlewareStages::executeTool(),
-                                new ExecuteToolContext(
-                                    agent: $this,
-                                    tool: $effectiveTool,
-                                    toolUse: $effectiveToolUse,
-                                    invocationState: $invocationState,
-                                    cancelSignal: $this->currentCancellationSignal(),
-                                    interruptState: $this->interruptState,
-                                    invocationContext: $this->activeInvocationContext,
-                                ),
-                                // Execution follows the (possibly replaced) tool use and tool
-                                // from the context, so middleware can rewrite inputs or mock a
-                                // tool entirely by short-circuiting before $next is called.
-                                function (mixed $context): Generator {
-                                    if (!$context instanceof ExecuteToolContext) {
-                                        throw new \TypeError(sprintf(
-                                            'ExecuteTool middleware must pass an ExecuteToolContext, got %s.',
-                                            get_debug_type($context),
-                                        ));
-                                    }
-
-                                    return yield from $this->executeResolvedTool(
-                                        $context->toolUse,
-                                        $context->tool,
-                                        $context->invocationState,
-                                    );
-                                },
-                            )
-                            : yield from $this->executeResolvedTool(
-                                $effectiveToolUse,
-                                $effectiveTool,
-                                $invocationState,
-                            );
+                        $result = yield from $this->invokeResolvedTool($effectiveToolUse, $effectiveTool, $invocationState);
                     }
                 } catch (InterruptException $exception) {
                     $this->registerInterrupts(
@@ -2470,11 +2479,73 @@ final class Agent implements AgentBase, LocalAgent
     /**
      * @return Generator<int, object, mixed, ToolResultBlock>
      */
-    private function executeResolvedTool(
+    private function invokeResolvedTool(
         ToolUseBlock $toolUse,
         ?Tool $tool,
         StateStore $invocationState,
+        ?TaskExecution $task = null,
     ): Generator {
+        $interruptState = $task === null ? $this->interruptState : $task->interruptState;
+        $cancelSignal = $task ?? $this->currentCancellationSignal();
+        $invocationContext = $task === null ? $this->activeInvocationContext : $task->invocationContext;
+        $terminal = function (mixed $context) use ($interruptState, $cancelSignal, $invocationContext, $task): Generator {
+            if (!$context instanceof ExecuteToolContext) {
+                throw new \TypeError(sprintf('ExecuteTool middleware must pass an ExecuteToolContext, got %s.', get_debug_type($context)));
+            }
+            if ($task !== null && $this->backgroundTasks?->allowed($context->tool) !== true) {
+                throw new ToolException('ExecuteTool middleware selected a tool that cannot run in the background.');
+            }
+
+            return yield from $this->executeResolvedTool(new ToolContext(
+                $context->toolUse,
+                $this,
+                $context->invocationState,
+                $cancelSignal,
+                $interruptState,
+                $invocationContext,
+            ), $context->tool);
+        };
+        $context = new ExecuteToolContext($this, $tool, $toolUse, $invocationState, $cancelSignal, $interruptState, $invocationContext);
+        $stage = MiddlewareStages::executeTool();
+
+        return $this->middlewareRegistry->hasHandlers($stage)
+            ? yield from $this->middlewareRegistry->invoke($stage, $context, $terminal)
+            : yield from $terminal($context);
+    }
+
+    private function executeBackgroundTask(Tool $tool, TaskExecution $task): ToolResultBlock
+    {
+        do {
+            $task->cancellation->throwIfRequested();
+            $startedAt = $this->eventLoopMetrics->now();
+            $stream = $this->invokeResolvedTool($task->toolUse, $tool, $task->invocationState, $task);
+            foreach ($stream as $event) {
+                $task->cancellation->throwIfRequested();
+                $this->emit($event);
+            }
+            $result = $stream->getReturn();
+            $after = new AfterToolCallEvent(
+                $this,
+                $task->toolUse,
+                $result,
+                $tool,
+                $task->invocationState,
+                $result->error,
+                duration: $this->eventLoopMetrics->now() - $startedAt,
+                invocationContext: $task->invocationContext,
+            );
+            $this->assertNoUnexpectedInterrupts($this->hooks->dispatch($after), 'afterToolCall');
+        } while ($after->retry && !$task->isCancelled());
+
+        return $after->result;
+    }
+
+    /** @return Generator<int, object, mixed, ToolResultBlock> */
+    private function executeResolvedTool(
+        ToolContext $context,
+        ?Tool $tool,
+    ): Generator {
+        $toolUse = $context->toolUse;
         if (!$tool instanceof Tool) {
             return new ToolResultBlock(
                 toolUseId: $toolUse->toolUseId,
@@ -2486,16 +2557,7 @@ final class Agent implements AgentBase, LocalAgent
             );
         }
 
-        $generator = $tool->stream(
-            new ToolContext(
-                $toolUse,
-                $this,
-                $invocationState,
-                $this->currentCancellationSignal(),
-                $this->interruptState,
-                $this->activeInvocationContext,
-            ),
-        );
+        $generator = $tool->stream($context);
         foreach ($generator as $toolEvent) {
             if ($toolEvent instanceof ToolStreamEvent) {
                 yield new AgentEvent(

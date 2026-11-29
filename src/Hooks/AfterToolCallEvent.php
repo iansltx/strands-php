@@ -26,8 +26,9 @@ final class AfterToolCallEvent extends HookEvent
         public ?\Throwable $error = null,
         public ?string $cancelMessage = null,
         public ?float $duration = null,
+        ?InvocationContext $invocationContext = null,
     ) {
-        $this->invocationContext = $agent->currentInvocationContext();
+        $this->invocationContext = $invocationContext ?? $agent->currentInvocationContext();
     }
 
     public function shouldReverseCallbacks(): bool
