@@ -42,6 +42,30 @@ $result = $agent->invoke('What is 2 + 2?');
 echo $result->text();
 ```
 
+## Vercel AI SDK models
+
+Install Node and a provider that implements Vercel's `LanguageModelV3`, such as `@ai-sdk/openai@3`. Create a trusted local module that exports the configured model. The Node provider inherits the application's environment for credentials.
+
+```js
+// model.mjs
+import { openai } from '@ai-sdk/openai';
+
+export default openai.responses('gpt-5.4');
+```
+
+```php
+use Strands\Models\NodeVercelLanguageModel;
+use Strands\Models\VercelModel;
+
+$model = new VercelModel(new NodeVercelLanguageModel(
+    modulePath: __DIR__ . '/model.mjs',
+    modelId: 'gpt-5.4',
+    provider: 'openai.responses',
+));
+```
+
+Pass `$model` to `AgentConfig`. Configure an AI SDK provider with its package's options in `model.mjs`. Set per-call defaults such as `maxTokens`, `temperature`, or `providerOptions` in the `VercelModel` configuration array.
+
 ## Harness programmatic tools
 
 `Strands\Harness\Harness::create()` includes `programmatic_tool_caller`. To use it, install `pydantic-monty==0.0.23` in a Python environment and set `STRANDS_MONTY_PYTHON` to that environment’s interpreter. The tool otherwise uses `python3` from `PATH`. The interpreter runs the program in Monty and sends tool calls back through the PHP agent’s hooks and middleware.

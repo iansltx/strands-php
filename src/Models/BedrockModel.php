@@ -31,8 +31,6 @@ use Strands\Tools\ToolSpec;
 
 final class BedrockModel extends Model
 {
-    private const array NOVA_CACHE_MODELS = ['amazon.nova-pro-v1', 'amazon.nova-lite-v1', 'amazon.nova-micro-v1', 'amazon.nova-2-lite-v1'];
-
     private const int MAX_CACHE_POINTS = 4;
 
     private const string TOOL_RESULT_TURN_REJECTION = 'Conversation blocks and tool result blocks cannot be provided in the same turn.';
@@ -165,16 +163,12 @@ final class BedrockModel extends Model
 
     private function usesNovaCachePoints(): bool
     {
-        $id = strtolower($this->modelId() ?? '');
-
-        return array_any(self::NOVA_CACHE_MODELS, static fn (string $family): bool => str_contains($id, $family));
+        return BedrockCacheSupport::novaSupportsPoints($this->modelId() ?? '');
     }
 
     private function isOpenAIGpt(): bool
     {
-        $id = strtolower($this->modelId() ?? '');
-
-        return str_contains($id, 'openai.') && !str_contains($id, 'gpt-oss');
+        return BedrockCacheSupport::isOpenAIGpt($this->modelId() ?? '');
     }
 
     private function canTryGptCachePoints(?ModelInfo $info = null): bool

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Retry;
 
+use Strands\Exceptions\ModelNetworkError;
+use Strands\Exceptions\ModelThrottledError;
 use Strands\Exceptions\ThrottledException;
 
 final class DefaultModelRetryStrategy extends ModelRetryStrategy
@@ -19,7 +21,8 @@ final class DefaultModelRetryStrategy extends ModelRetryStrategy
                 multiplier: 2.0,
             ),
             $sleep,
-            static fn(\Throwable $exception): bool => $exception instanceof ThrottledException,
+            static fn(\Throwable $exception): bool => $exception instanceof ThrottledException
+                || $exception instanceof ModelThrottledError || $exception instanceof ModelNetworkError,
         );
     }
 }
