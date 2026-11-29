@@ -401,7 +401,7 @@ final class FileSessionManagerCoverageTest extends TestCase
             sys_get_temp_dir() .
             DIRECTORY_SEPARATOR .
             uniqid("strands-file-session-", true);
-        if (!mkdir($directory) && !is_dir($directory)) {
+        if (!mkdir($directory, 0700) && !is_dir($directory)) {
             throw new \RuntimeException(
                 sprintf("Unable to create temporary directory: %s", $directory),
             );

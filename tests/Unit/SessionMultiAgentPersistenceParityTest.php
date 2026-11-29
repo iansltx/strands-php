@@ -205,7 +205,7 @@ final class SessionMultiAgentPersistenceParityTest extends TestCase
             sys_get_temp_dir() .
             "/strands-session-parity-" .
             bin2hex(random_bytes(4));
-        if (!mkdir($directory, 0777, true) && !is_dir($directory)) {
+        if (!mkdir($directory, 0700, true) && !is_dir($directory)) {
             throw new \RuntimeException(
                 "Unable to create temporary directory.",
             );

@@ -51,6 +51,16 @@ final readonly class FileSessionManager implements
             );
         }
         $this->baseDirectory = $canonical;
+        if (DIRECTORY_SEPARATOR === '/') {
+            $permissions = fileperms($canonical);
+            if ($permissions !== false && ($permissions & 0o077) !== 0) {
+                trigger_error(sprintf(
+                    'Session storage directory "%s" is accessible by group or others (mode %04o). Use chmod 700 to restrict access.',
+                    $canonical,
+                    $permissions & 0o777,
+                ), E_USER_WARNING);
+            }
+        }
 
         $this->manager = new RepositorySessionManager(
             $this,
@@ -374,32 +384,11 @@ final readonly class FileSessionManager implements
         string $snapshotId,
         Snapshot $snapshot,
     ): void {
-        $path = $this->snapshotPath($sessionId, $snapshotId);
-        $this->containedPath($path);
-        $this->ensureDirectory(dirname($path));
-        $json = Json::encode($snapshot->toArray());
-        $temporaryPath = $path . ".tmp-" . bin2hex(random_bytes(4));
-        if (file_put_contents($temporaryPath, $json, LOCK_EX) === false) {
-            throw new \RuntimeException(
-                sprintf(
-                    'Unable to write snapshot "%s" for session "%s".',
-                    $snapshotId,
-                    $sessionId,
-                ),
-            );
-        }
-
-        if (!rename($temporaryPath, $path)) {
-            @unlink($temporaryPath);
-
-            throw new \RuntimeException(
-                sprintf(
-                    'Unable to finalize snapshot "%s" for session "%s".',
-                    $snapshotId,
-                    $sessionId,
-                ),
-            );
-        }
+        $this->writeJsonFile(
+            $this->snapshotPath($sessionId, $snapshotId),
+            $snapshot->toArray(),
+            sprintf('Unable to save snapshot "%s" for session "%s".', $snapshotId, $sessionId),
+        );
     }
 
     public function loadSnapshot(
@@ -412,18 +401,7 @@ final readonly class FileSessionManager implements
             return null;
         }
 
-        $contents = file_get_contents($path);
-        if ($contents === false) {
-            throw new \RuntimeException(
-                sprintf(
-                    'Unable to read snapshot "%s" for session "%s".',
-                    $snapshotId,
-                    $sessionId,
-                ),
-            );
-        }
-
-        return Snapshot::fromArray(SessionCodec::decodeSavedJson($contents));
+        return Snapshot::fromArray($this->readJsonFile($path));
     }
 
     /** @return list<string> */
@@ -584,30 +562,68 @@ final readonly class FileSessionManager implements
         $this->containedPath($path);
         $this->ensureDirectory(dirname($path));
         $json = Json::encode($data);
-        $temporaryPath = $path . ".tmp-" . bin2hex(random_bytes(4));
-        if (file_put_contents($temporaryPath, $json, LOCK_EX) === false) {
+        $temporaryPath = dirname($path) . '/.strands-' . bin2hex(random_bytes(16)) . '.tmp';
+        $file = @fopen($temporaryPath, 'xb');
+        if ($file === false) {
             throw new \RuntimeException($errorMessage);
         }
-
-        if (!rename($temporaryPath, $path)) {
-            @unlink($temporaryPath);
-
-            throw new \RuntimeException($errorMessage);
+        $installed = false;
+        try {
+            if (DIRECTORY_SEPARATOR === '/' && !@chmod($temporaryPath, 0600)) {
+                throw new \RuntimeException($errorMessage);
+            }
+            if (@fwrite($file, $json) !== strlen($json) || !@fflush($file)) {
+                throw new \RuntimeException($errorMessage);
+            }
+            fclose($file);
+            $this->containedPath($path);
+            $installed = @rename($temporaryPath, $path);
+            if (!$installed) {
+                throw new \RuntimeException($errorMessage);
+            }
+        } finally {
+            if (is_resource($file)) {
+                fclose($file);
+            }
+            if (!$installed) {
+                @unlink($temporaryPath);
+            }
         }
     }
 
     /** @return array<string, mixed> */
     private function readJsonFile(string $path): array
     {
-        $this->containedPath($path);
-        $contents = file_get_contents($path);
-        if ($contents === false) {
-            throw new \RuntimeException(
-                sprintf('Unable to read JSON file "%s".', $path),
-            );
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            $this->containedPath($path);
+            $expected = @lstat($path);
+            if ($expected === false || ($expected['mode'] & 0o170000) !== 0o100000) {
+                break;
+            }
+            $file = @fopen($path, 'rb');
+            if ($file === false) {
+                continue;
+            }
+            try {
+                // Confirm the open handle before reading any bytes. Another writer may have replaced the file.
+                $opened = fstat($file);
+                $this->containedPath($path);
+                if (
+                    $opened === false || ($opened['mode'] & 0o170000) !== 0o100000
+                    || $opened['dev'] !== $expected['dev'] || $opened['ino'] !== $expected['ino']
+                ) {
+                    continue;
+                }
+                $contents = stream_get_contents($file);
+                if ($contents !== false) {
+                    return SessionCodec::decodeSavedJson($contents);
+                }
+            } finally {
+                fclose($file);
+            }
         }
 
-        return SessionCodec::decodeSavedJson($contents);
+        throw new \RuntimeException(sprintf('Unable to read JSON file "%s".', $path));
     }
 
     private function ensureDirectory(string $directory): void

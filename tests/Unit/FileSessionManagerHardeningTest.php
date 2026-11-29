@@ -174,6 +174,46 @@ final class FileSessionManagerHardeningTest extends TestCase
         $this->assertSameFingerprint($external, $fingerprint);
     }
 
+    public function testWideStorageDirectoryWarnsAndStoresNewFilesPrivately(): void
+    {
+        if (DIRECTORY_SEPARATOR !== '/') {
+            self::markTestSkipped('POSIX file permissions are required.');
+        }
+        $root = $this->temporaryDirectory('strands-wide-storage');
+        self::assertTrue(chmod($root, 0750));
+        $warnings = [];
+        set_error_handler(static function (int $code, string $message) use (&$warnings): bool {
+            $warnings[] = $message;
+
+            return true;
+        }, E_USER_WARNING);
+        try {
+            $manager = new FileSessionManager($root);
+        } finally {
+            restore_error_handler();
+        }
+        self::assertCount(1, $warnings);
+        self::assertStringContainsString('accessible by group or others (mode 0750)', $warnings[0]);
+        $manager->createSession(new Session('private'));
+        $path = $root . '/session_private/session.json';
+        $snapshot = $this->snapshot('private');
+        $manager->saveSnapshot('private', 'latest', $snapshot);
+        $snapshotPath = $root . '/private/latest.json';
+        $directoryMode = fileperms($root);
+        $fileMode = fileperms($path);
+        $snapshotMode = fileperms($snapshotPath);
+        self::assertIsInt($directoryMode);
+        self::assertIsInt($fileMode);
+        self::assertIsInt($snapshotMode);
+        self::assertSame(0750, $directoryMode & 0777);
+        self::assertSame(0600, $fileMode & 0777);
+        self::assertSame(0600, $snapshotMode & 0777);
+        self::assertSame('private', $manager->readSession('private')?->sessionId);
+        self::assertSame($snapshot->toArray(), $manager->loadSnapshot('private', 'latest')?->toArray());
+        self::assertSame([], glob(dirname($path) . '/.strands-*.tmp'));
+        self::assertSame([], glob(dirname($snapshotPath) . '/.strands-*.tmp'));
+    }
+
     public function testBaseDirectoryReplacedBySymlinkIsRejected(): void
     {
         $root = $this->temporaryDirectory("strands-hardening-root");
@@ -584,7 +624,7 @@ final class FileSessionManagerHardeningTest extends TestCase
             $prefix .
             "-" .
             bin2hex(random_bytes(6));
-        self::assertTrue(mkdir($directory), $directory);
+        self::assertTrue(mkdir($directory, 0700), $directory);
         $this->temporaryPaths[] = $directory;
 
         return $directory;
