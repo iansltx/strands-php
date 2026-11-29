@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
@@ -770,6 +772,8 @@ final class UpstreamMemoryExtractionTest extends TestCase
         self::assertSame(2, $store->addMessagesCalls);
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testExtractedEntryWriteFailuresSurfaceAsAnAggregateSpanException(): void
     {
         $tracer = new InMemoryTracer();
@@ -806,6 +810,8 @@ final class UpstreamMemoryExtractionTest extends TestCase
     // Telemetry
     // ------------------------------------------------------------------ //
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testExtractionWrapsTheSaveInAMemoryExtractSpan(): void
     {
         $tracer = new InMemoryTracer();
@@ -830,6 +836,8 @@ final class UpstreamMemoryExtractionTest extends TestCase
         }
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testModelExtractorSpansCarryModelAndPromptAttributes(): void
     {
         $tracer = new InMemoryTracer();
@@ -852,6 +860,8 @@ final class UpstreamMemoryExtractionTest extends TestCase
         }
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testModelExtractorEndsTheSpanWithErrorOnModelFailure(): void
     {
         $tracer = new InMemoryTracer();

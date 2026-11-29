@@ -7,6 +7,8 @@ namespace Strands\Tests\Unit;
 use Amp\CancelledException;
 use Amp\DeferredFuture;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
 use Strands\Agent\Agent;
@@ -51,6 +53,8 @@ final class CurrentMultiAgentRuntimeTest extends TestCase
     }
 
     #[DataProvider('tracingModes')]
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testOrchestratorTraceParentsAndRedactsChildExecution(bool $swarm, string $conventions, string $eventName, bool $attributesOnly): void
     {
         $previous = Telemetry::current();
@@ -103,6 +107,8 @@ final class CurrentMultiAgentRuntimeTest extends TestCase
         }
     }
 
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testClosingAndFailingAnOrchestratorStreamEndsTheTrace(): void
     {
         $previous = Telemetry::current();

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\Tests\Unit;
 
 use Amp\DeferredFuture;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
@@ -33,6 +35,8 @@ use Strands\Tests\Fixtures\Events;
 
 final class CurrentBackgroundMemoryTest extends TestCase
 {
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testStreamingReturnsBeforeExtractionAndSharesUsageWhenFlushed(): void
     {
         $saveContext = null;

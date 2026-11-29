@@ -38,6 +38,8 @@ use Strands\Telemetry\TelemetryResource;
 
 final class TelemetryExporterBidiProviderParityTest extends TestCase
 {
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
     public function testConsoleExporterResourceAndPropagatorArePractical(): void
     {
         $lines = [];
