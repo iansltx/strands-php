@@ -26,7 +26,7 @@ use Strands\Support\Media;
 use Strands\Tools\ToolSpec;
 
 /** Gemini Live with native WebSocket input, tool results, and session resumption. */
-final class GoogleGeminiLiveModel implements BidiModel
+final class GoogleGeminiLiveModel implements RestartableBidiModel
 {
     private const string ENDPOINT = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
@@ -55,6 +55,7 @@ final class GoogleGeminiLiveModel implements BidiModel
         ?JsonTransport $transport = null,
         private readonly string $endpoint = self::ENDPOINT,
         private readonly bool $realtimeTextInput = false,
+        private readonly ConnectionConfig $connection = new ConnectionConfig(restartAfterSeconds: 540),
     ) {
         $this->apiKey = $apiKey ?? (getenv('GOOGLE_API_KEY') ?: (getenv('GEMINI_API_KEY') ?: ''));
         if ($model === '' || $this->apiKey === '' || min($inputSampleRate, $outputSampleRate) < 1) {
@@ -68,6 +69,23 @@ final class GoogleGeminiLiveModel implements BidiModel
     public function modelId(): string
     {
         return $this->model;
+    }
+
+    public function connectionConfig(): ConnectionConfig
+    {
+        return $this->connection;
+    }
+
+    public function restart(?string $systemPrompt, array $tools, array $messages, ?Cancellation $cancellation = null): void
+    {
+        $handle = $this->resumptionHandle;
+        if ($this->connectionId !== null && $handle !== null && $handle !== $this->usedHandle) {
+            $this->reconnect($handle, $cancellation);
+            $this->announceConnection = true;
+            return;
+        }
+        $this->stop();
+        $this->start($systemPrompt, $tools, $messages, $cancellation);
     }
 
     /**
@@ -166,14 +184,17 @@ final class GoogleGeminiLiveModel implements BidiModel
 
                 $handle = $this->resumptionHandle;
                 if (
-                    $this->connectionId !== null && $handle !== null && $handle !== $this->usedHandle &&
+                    $this->connection->autoRestart && $this->connectionId !== null && $handle !== null && $handle !== $this->usedHandle &&
                     ($message === null || ($this->warned && $this->events->idle()))
                 ) {
                     $interrupted = !$this->events->idle();
-                    $this->reconnect($handle, $cancellation);
                     yield new BidiConnectionRestartEvent($interrupted ? 'timeout' : 'scheduled', turnInterrupted: $interrupted);
+                    $this->reconnect($handle, $cancellation);
                     yield new BidiConnectionStartEvent($this->requireConnection(), $this->model);
                 } elseif ($message === null) {
+                    if ($this->warned) {
+                        throw new ConnectionTimeoutError('Gemini Live closed after a GoAway event.');
+                    }
                     return;
                 }
             }

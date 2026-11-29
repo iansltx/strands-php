@@ -14,6 +14,7 @@ use Amp\Pipeline\Queue;
 use Amp\Sync\LocalSemaphore;
 use Generator;
 use Strands\Agent\StateStore;
+use Strands\Bidi\Models\ConnectionTimeoutError;
 use Strands\Bidi\Types\BidiBargeInEvent;
 use Strands\Bidi\Types\BidiConnectionRestartEvent;
 use Strands\Bidi\Types\BidiConnectionStartEvent;
@@ -80,34 +81,11 @@ final class BidiReceiveTasks
     {
         $cancellation = new CompositeCancellation($task, $this->connectionCancellation, $this->failed->getCancellation());
         try {
-            foreach ($this->agent->model()->receive($cancellation) as $event) {
+            while (($restart = $this->readConnection($cancellation)) !== null) {
                 $cancellation->throwIfRequested();
-                if ($event instanceof BidiConnectionStartEvent) {
-                    $this->connectionId = $event->connectionId;
-                }
-                if ($event instanceof BidiUsageEvent) {
-                    $this->agent->eventLoopMetrics()->updateUsage($event->normalizedUsage());
-                }
-                if ($event instanceof BidiBargeInEvent) {
-                    $this->conversation->closePending(assistantOnly: true);
-                }
-                if ($event instanceof BidiConnectionRestartEvent) {
-                    $this->conversation->closePending();
-                }
-                $complete = $this->conversation->process($event);
-                if ($event instanceof BidiToolUseBlocksEvent && $event->toolUses !== []) {
-                    $this->recordDispatch($event->toolUses);
-                }
-                $this->emit($event);
-                if ($complete !== null) {
-                    $this->emit($complete);
-                }
-                if ($event instanceof BidiToolUseBlocksEvent && $event->toolUses !== []) {
-                    $this->startToolBatch($event->toolUses);
-                }
-                if ($event instanceof BidiConnectionStopEvent) {
-                    break;
-                }
+                $this->closePending();
+                $this->emit($restart);
+                $this->agent->restartConnection($restart, $cancellation);
             }
         } catch (DisposedException) {
         } catch (\Throwable $error) {
@@ -123,6 +101,70 @@ final class BidiReceiveTasks
                 $this->readerDone = true;
                 $this->finishQueue();
             }
+        }
+    }
+
+    private function readConnection(Cancellation $session): ?BidiConnectionRestartEvent
+    {
+        $config = $this->agent->connectionConfig();
+        $cut = new DeferredCancellation();
+        $timer = new BidiConnectionTimer($config, $cut, $this->offer(...), $this->agent->turnInProgress(...));
+        $cancellation = new CompositeCancellation($session, $cut->getCancellation());
+        $timer->arm();
+        try {
+            foreach ($this->agent->model()->receive($cancellation) as $event) {
+                $cancellation->throwIfRequested();
+                if ($event instanceof BidiConnectionStartEvent) {
+                    $this->connectionId = $event->connectionId;
+                    $timer->arm();
+                }
+                $this->handleEvent($event);
+                if ($event instanceof BidiConnectionStopEvent) {
+                    return null;
+                }
+                $timer->turnProgressed();
+            }
+        } catch (ConnectionTimeoutError $error) {
+            if ($config->autoRestart && !$session->isRequested()) {
+                return new BidiConnectionRestartEvent('timeout', $error, $this->agent->turnInProgress());
+            }
+            throw $error;
+        } catch (CancelledException $error) {
+            if (!$cut->isCancelled() || $session->isRequested()) {
+                throw $error;
+            }
+        } finally {
+            $timer->close();
+        }
+
+        return $cut->isCancelled() && !$session->isRequested()
+            ? new BidiConnectionRestartEvent('scheduled', turnInterrupted: $this->agent->turnInProgress())
+            : null;
+    }
+
+    private function handleEvent(BidiOutputEvent $event): void
+    {
+        $this->agent->observeTurn($event);
+        if ($event instanceof BidiUsageEvent) {
+            $this->agent->eventLoopMetrics()->updateUsage($event->normalizedUsage());
+        }
+        if ($event instanceof BidiBargeInEvent) {
+            $this->conversation->closePending(assistantOnly: true);
+        }
+        if ($event instanceof BidiConnectionRestartEvent) {
+            $this->closePending();
+            $this->agent->persistSession();
+        }
+        $complete = $this->conversation->process($event);
+        if ($event instanceof BidiToolUseBlocksEvent && $event->toolUses !== []) {
+            $this->recordDispatch($event->toolUses);
+        }
+        $this->emit($event);
+        if ($complete !== null) {
+            $this->emit($complete);
+        }
+        if ($event instanceof BidiToolUseBlocksEvent && $event->toolUses !== []) {
+            $this->startToolBatch($event->toolUses);
         }
     }
 
@@ -210,6 +252,13 @@ final class BidiReceiveTasks
     {
         if (!$this->queue->isComplete() && !$this->queue->isDisposed()) {
             $this->queue->push($event);
+        }
+    }
+
+    private function offer(BidiOutputEvent $event): void
+    {
+        if (!$this->queue->isComplete() && !$this->queue->isDisposed()) {
+            $this->queue->pushAsync($event)->ignore();
         }
     }
 

@@ -12,12 +12,21 @@ use Amp\Sync\LocalMutex;
 use Generator;
 use Strands\Agent\CancellationToken;
 use Strands\Agent\StateStore;
+use Strands\Bidi\Hooks\BidiAfterConnectionRestartEvent;
+use Strands\Bidi\Hooks\BidiBeforeConnectionRestartEvent;
 use Strands\Bidi\IO\InputStream;
 use Strands\Bidi\IO\OutputStream;
 use Strands\Bidi\Models\BidiModel;
+use Strands\Bidi\Models\ConnectionConfig;
+use Strands\Bidi\Models\RestartableBidiModel;
 use Strands\Bidi\Types\AudioDelta;
+use Strands\Bidi\Types\BidiBargeInEvent;
+use Strands\Bidi\Types\BidiConnectionRestartEvent;
 use Strands\Bidi\Types\BidiMessage;
 use Strands\Bidi\Types\BidiOutputEvent;
+use Strands\Bidi\Types\BidiResponseStartEvent;
+use Strands\Bidi\Types\BidiResponseStopEvent;
+use Strands\Bidi\Types\BidiTranscriptStartEvent;
 use Strands\Experimental\Hooks\BidiAfterInvocationEvent;
 use Strands\Experimental\Hooks\BidiAgentInitializedEvent;
 use Strands\Experimental\Hooks\BidiBeforeInvocationEvent;
@@ -43,6 +52,8 @@ final class BidiAgent extends LocalBidiAgent
 {
     private bool $starting = false;
     private bool $receiving = false;
+    private bool $awaitingResponse = false;
+    private bool $responseActive = false;
     private ?BidiReceiveTasks $receiver = null;
     private DeferredCancellation $connectionCancellation;
     private StateStore $invocationState;
@@ -116,6 +127,39 @@ final class BidiAgent extends LocalBidiAgent
         return $this->model;
     }
 
+    /** @internal */
+    public function connectionConfig(): ConnectionConfig
+    {
+        return $this->model instanceof RestartableBidiModel ? $this->model->connectionConfig() : new ConnectionConfig();
+    }
+
+    /** @internal */
+    public function turnInProgress(): bool
+    {
+        return $this->awaitingResponse || $this->responseActive;
+    }
+
+    /** @internal */
+    public function observeTurn(BidiOutputEvent $event): void
+    {
+        if ($event instanceof BidiResponseStartEvent) {
+            $this->responseActive = true;
+            $this->awaitingResponse = false;
+        } elseif ($event instanceof BidiTranscriptStartEvent && $event->role === 'user') {
+            $this->awaitingResponse = true;
+        } elseif ($event instanceof BidiBargeInEvent) {
+            $this->responseActive = false;
+        } elseif ($event instanceof BidiResponseStopEvent || $event instanceof BidiConnectionRestartEvent) {
+            $this->resetTurn();
+        }
+    }
+
+    private function resetTurn(): void
+    {
+        $this->awaitingResponse = false;
+        $this->responseActive = false;
+    }
+
     public function sessionId(): ?string
     {
         return $this->sessionId;
@@ -153,6 +197,7 @@ final class BidiAgent extends LocalBidiAgent
         $this->cancellation = new CancellationToken();
         $this->deferredStop = false;
         $this->invocationState = new StateStore($invocationState);
+        $this->resetTurn();
         $this->metrics->resetUsageMetrics();
         try {
             $interrupts = $this->dispatch(new BidiBeforeInvocationEvent($this));
@@ -208,11 +253,51 @@ final class BidiAgent extends LocalBidiAgent
                 throw new \LogicException('Start the Bidi connection before sending input.');
             }
             if ($recordInput && $input instanceof BidiMessage) {
+                $this->awaitingResponse = true;
                 $this->appendMessages(Message::user($input->content));
             }
             $this->model->send($input);
         } finally {
             $lock->release();
+        }
+    }
+
+    /** @internal Replace a provider connection without resetting the agent invocation or running tools again. */
+    public function restartConnection(BidiConnectionRestartEvent $restart, Cancellation $cancellation): void
+    {
+        $lock = $this->sendLock->acquire();
+        $failure = null;
+        try {
+            $cancellation->throwIfRequested();
+            $this->persistSession();
+            $interrupts = $this->dispatch(new BidiBeforeConnectionRestartEvent($this, $restart));
+            if ($interrupts !== []) {
+                throw new InterruptException($interrupts[0], array_slice($interrupts, 1));
+            }
+            $cancellation->throwIfRequested();
+            if ($this->model instanceof RestartableBidiModel) {
+                $this->model->restart($this->systemPromptText(), $this->toolSpecs(), $this->messages(), $cancellation);
+            } else {
+                $this->model->stop();
+                $cancellation->throwIfRequested();
+                $this->model->start($this->systemPromptText(), $this->toolSpecs(), $this->messages(), $cancellation);
+            }
+            if ($cancellation->isRequested()) {
+                $this->model->stop();
+                $cancellation->throwIfRequested();
+            }
+            $this->resetTurn();
+        } catch (\Throwable $error) {
+            $failure = $error;
+            throw $error;
+        } finally {
+            try {
+                $this->dispatch(new BidiAfterConnectionRestartEvent($this, $restart, $failure));
+            } catch (\Throwable $error) {
+                AggregateException::throwIfAny($failure === null ? [$error] : [$failure, $error]);
+            } finally {
+                $lock->release();
+            }
         }
     }
 

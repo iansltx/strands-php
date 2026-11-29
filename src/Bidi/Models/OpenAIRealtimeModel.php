@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Bidi\Models;
 
 use Amp\Cancellation;
+use Amp\CancelledException;
 use Amp\CompositeCancellation;
 use Amp\TimeoutCancellation;
 use GuzzleHttp\Psr7\Query;
@@ -27,7 +28,7 @@ use Strands\Support\Media;
 use Strands\Tools\ToolSpec;
 
 /** OpenAI Realtime sessions using the provider's bidirectional WebSocket protocol. */
-final class OpenAIRealtimeModel implements BidiModel
+final class OpenAIRealtimeModel implements RestartableBidiModel
 {
     public const string DEFAULT_MODEL = 'gpt-realtime';
     private const string ENDPOINT = 'wss://api.openai.com/v1/realtime';
@@ -62,6 +63,7 @@ final class OpenAIRealtimeModel implements BidiModel
         ?string $organization = null,
         ?string $project = null,
         private readonly float $timeoutSeconds = 3000.0,
+        private readonly ?ConnectionConfig $connection = null,
     ) {
         $this->apiKey = $apiKey ?? (getenv('OPENAI_API_KEY') ?: '');
         if ($model === '' || $this->apiKey === '') {
@@ -79,6 +81,17 @@ final class OpenAIRealtimeModel implements BidiModel
     public function modelId(): string
     {
         return $this->model;
+    }
+
+    public function connectionConfig(): ConnectionConfig
+    {
+        return $this->connection ?? new ConnectionConfig(restartAfterSeconds: $this->timeoutSeconds - 300);
+    }
+
+    public function restart(?string $systemPrompt, array $tools, array $messages, ?Cancellation $cancellation = null): void
+    {
+        $this->stop();
+        $this->start($systemPrompt, $tools, $messages, $cancellation);
     }
 
     /**
@@ -187,6 +200,7 @@ final class OpenAIRealtimeModel implements BidiModel
         }
         $this->receiving = true;
         $deadline = $this->deadline;
+        $caller = $cancellation;
         if ($deadline !== null) {
             $cancellation = $cancellation === null ? $deadline : new CompositeCancellation($deadline, $cancellation);
         }
@@ -204,6 +218,11 @@ final class OpenAIRealtimeModel implements BidiModel
                     $this->flushResponse();
                 }
             }
+        } catch (CancelledException $error) {
+            if ($deadline?->isRequested() && !$caller?->isRequested()) {
+                throw new ConnectionTimeoutError('OpenAI Realtime connection reached its maximum duration.', previous: $error);
+            }
+            throw $error;
         } finally {
             $this->receiving = false;
         }

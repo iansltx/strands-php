@@ -272,6 +272,9 @@ final class OpenAIRealtimeEvents
         }
 
         $message = is_array($error) && is_string($error['message'] ?? null) ? $error['message'] : 'OpenAI Realtime session failed.';
+        if (is_array($error) && in_array($error['code'] ?? null, ['session_expired', 'session_timeout'], true)) {
+            throw new ConnectionTimeoutError($message);
+        }
         throw new ModelException($message);
     }
 }

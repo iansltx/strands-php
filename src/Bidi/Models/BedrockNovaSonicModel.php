@@ -16,17 +16,19 @@ use Strands\Bidi\Types\AudioDelta;
 use Strands\Bidi\Types\BidiConnectionStartEvent;
 use Strands\Bidi\Types\BidiMessage;
 use Strands\Bidi\Types\BidiOutputEvent;
+use Strands\Bidi\Types\BidiToolUseBlocksEvent;
 use Strands\Exceptions\ModelException;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
 use Strands\Support\Json;
 use Strands\Tools\ToolSpec;
 
 /** Nova Sonic with continuous PCM input, transcripts, and native tool events. */
-final class BedrockNovaSonicModel implements BidiModel
+final class BedrockNovaSonicModel implements RestartableBidiModel
 {
     private const array TEXT_CONFIG = ['mediaType' => 'text/plain'];
     private const array JSON_CONFIG = ['mediaType' => 'application/json'];
@@ -40,6 +42,8 @@ final class BedrockNovaSonicModel implements BidiModel
     private ?string $audioContentId = null;
     private bool $receiving = false;
     private bool $announced = false;
+    /** @var array<string, array{connection: string, use: ToolUseBlock}> */
+    private array $toolOrigins = [];
 
     /** @param array<string, mixed> $params Native Nova sessionStart settings. */
     public function __construct(
@@ -54,6 +58,7 @@ final class BedrockNovaSonicModel implements BidiModel
         private readonly array $params = [],
         ?JsonTransport $transport = null,
         ?string $endpoint = null,
+        private readonly ConnectionConfig $connectionConfig = new ConnectionConfig(restartAfterSeconds: 420),
     ) {
         $region ??= getenv('AWS_REGION') ?: (getenv('AWS_DEFAULT_REGION') ?: 'us-east-1');
         if ($model === '' || $voice === '' || preg_match('/\A[a-z]{2}(?:-[a-z0-9]+)+-\d+\z/', $region) !== 1) {
@@ -72,6 +77,19 @@ final class BedrockNovaSonicModel implements BidiModel
     public function modelId(): string
     {
         return $this->model;
+    }
+
+    public function connectionConfig(): ConnectionConfig
+    {
+        return $this->connectionConfig;
+    }
+
+    public function restart(?string $systemPrompt, array $tools, array $messages, ?Cancellation $cancellation = null): void
+    {
+        $origins = $this->toolOrigins;
+        $this->stop();
+        $this->start($systemPrompt, $tools, $messages, $cancellation);
+        $this->toolOrigins = $origins;
     }
 
     /**
@@ -162,7 +180,14 @@ final class BedrockNovaSonicModel implements BidiModel
                 yield new BidiConnectionStartEvent($connection, $this->model);
             }
             while ($this->connectionId === $connection && ($event = $this->transport->receive($cancellation)) !== null) {
-                yield from $events->convert($event);
+                foreach ($events->convert($event) as $output) {
+                    if ($output instanceof BidiToolUseBlocksEvent) {
+                        foreach ($output->toolUses as $use) {
+                            $this->toolOrigins[$use->toolUseId] = ['connection' => $connection, 'use' => $use];
+                        }
+                    }
+                    yield $output;
+                }
             }
             yield from $events->finish();
         } catch (ModelException $error) {
@@ -197,6 +222,7 @@ final class BedrockNovaSonicModel implements BidiModel
                 $this->connectionId = null;
                 $this->audioContentId = null;
                 $this->announced = false;
+                $this->toolOrigins = [];
                 $this->transport->close();
             }
         } finally {
@@ -259,14 +285,27 @@ final class BedrockNovaSonicModel implements BidiModel
 
     private function toolResult(ToolResultBlock $result): void
     {
+        $origin = $this->toolOrigins[$result->toolUseId] ?? null;
         $content = $this->content(bin2hex(random_bytes(16)));
         $blocks = array_map(static fn (ContentBlock $block): array => $block->toArray(), $result->content);
+        if ($origin !== null && $origin['connection'] !== $this->connection()) {
+            $this->text(sprintf(
+                'Tool %s returned %s for %s: %s',
+                $origin['use']->name,
+                $result->status,
+                Json::encode($origin['use']->input),
+                Json::encode($blocks)
+            ), 'USER', true);
+            unset($this->toolOrigins[$result->toolUseId]);
+            return;
+        }
         $this->event('contentStart', $content + [
             'type' => 'TOOL', 'interactive' => false, 'role' => 'TOOL',
             'toolResultInputConfiguration' => ['toolUseId' => $result->toolUseId, 'type' => 'TEXT', 'textInputConfiguration' => self::TEXT_CONFIG],
         ]);
         $this->event('toolResult', $content + ['content' => Json::encode(count($blocks) === 1 ? $blocks[0] : ['content' => $blocks])]);
         $this->event('contentEnd', $content);
+        unset($this->toolOrigins[$result->toolUseId]);
     }
 
     /** @return array{promptName: string, contentName: string} */
