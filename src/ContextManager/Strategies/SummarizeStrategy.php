@@ -7,15 +7,14 @@ namespace Strands\ContextManager\Strategies;
 use Strands\Agent\Agent;
 use Strands\ContextManager\ContextState;
 use Strands\ContextManager\OffloadConditions;
+use Strands\ContextManager\OffloadPlaceholder;
 use Strands\ContextManager\OffloadTarget;
 use Strands\ContextManager\OffloadToolFilter;
-use Strands\ContextManager\StashRefs;
 use Strands\ContextManager\SummarizeConfig;
 use Strands\ContextManager\SummarizeMethod;
 use Strands\Conversation\MessagePinning;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
-use Strands\Messages\OffloadedBlock;
 use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
@@ -27,6 +26,8 @@ use Strands\Models\SummarizeOptions;
 /** Summarize strategy — replaces oversized content with LLM-generated summaries. */
 final class SummarizeStrategy extends BaseOffloadStrategy
 {
+    protected const string METHOD = 'summarize';
+
     private readonly SummarizeConfig $config;
 
     public function __construct(
@@ -87,7 +88,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
             return $this->summarizeOpening($context, $model, array_slice($messages, 0, $end));
         }
 
-        return $this->replaceRuns($context, $eligible, 'summarize', function (array $run) use ($model): ?array {
+        return $this->replaceRuns($context, $eligible, function (array $run) use ($model): ?array {
             $summary = SummarizeMethod::summarizeContent(
                 SummarizeMethod::flattenMessagesToContent($run),
                 $model,
@@ -99,7 +100,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
             $tokens = self::removedTokens($model, $run);
 
             return [
-                'text' => SummarizeMethod::formatSummarized(count($run) . ' messages', $tokens, $summary),
+                'text' => OffloadPlaceholder::summarized(OffloadPlaceholder::EARLIER_MESSAGES, $tokens, $summary),
                 'tokens' => $tokens,
             ];
         });
@@ -198,33 +199,24 @@ final class SummarizeStrategy extends BaseOffloadStrategy
             return Message::assistant($summary);
         }
 
-        try {
-            $tokens = $model->countTokens($replaced);
-        } catch (\Throwable) {
-            $tokens = 0;
-        }
-        $marker = new OffloadedBlock(
-            SummarizeMethod::formatSummarized(count($replaced) . ' messages', $tokens, $signed ? null : $summary->text)
-            . StashRefs::formatStashRefs($reference === null ? [] : [$reference]),
-            'summarize',
-            ref: $reference,
-            tokens: $tokens > 0 ? $tokens : null,
+        $tokens = self::removedTokens($model, $replaced);
+        $marker = OffloadPlaceholder::create(
+            self::METHOD,
+            OffloadPlaceholder::summarized(OffloadPlaceholder::EARLIER_MESSAGES, $tokens, $signed ? null : $summary->text),
+            $reference,
+            $tokens,
         );
 
         return Message::assistant($signed ? [$summary, $marker] : [$marker]);
     }
 
-    protected function replaceBlock(
+    protected function previewBlock(
         ContentBlock $block,
         int $tokens,
-        Message $message,
         Agent $agent,
-        array $stashRefs,
-    ): ?ContentBlock {
+        ?string $toolName,
+    ): ?array {
         $model = $this->resolveModel($agent);
-
-        $refs = StashRefs::formatStashRefs($stashRefs);
-
         if ($block instanceof ToolResultBlock) {
             $summary = SummarizeMethod::summarizeContent(
                 SummarizeMethod::toolResultToContentBlocks($block->content),
@@ -235,18 +227,17 @@ final class SummarizeStrategy extends BaseOffloadStrategy
                 return null;
             }
 
-            $marker = SummarizeMethod::formatSummarized('tool result', $tokens, $summary) . $refs;
-
-            return new ToolResultBlock($block->toolUseId, $block->status, [new TextBlock($marker)]);
+            return ['preview' => OffloadPlaceholder::summarized('tool result', $tokens, $summary), 'kept' => []];
         }
 
         if (!$block instanceof TextBlock) {
             $summary = SummarizeMethod::summarizeContent([$block], $model, $this->config);
-            if ($summary !== null) {
-                return new TextBlock(SummarizeMethod::formatSummarized('media block', $tokens, $summary) . $refs);
-            }
+            $media = OffloadPlaceholder::mediaKind($block);
+            $preview = $summary === null
+                ? OffloadPlaceholder::offloaded($tokens, $media)
+                : OffloadPlaceholder::summarized($media ?? 'media block', $tokens, $summary);
 
-            return new TextBlock("[Offloaded: ~{$tokens} tokens]" . $refs);
+            return ['preview' => $preview, 'kept' => []];
         }
 
         $summary = SummarizeMethod::summarizeContent([new TextBlock($block->text)], $model, $this->config);
@@ -254,7 +245,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
             return null;
         }
 
-        return new TextBlock(SummarizeMethod::formatSummarized('text block', $tokens, $summary) . $refs);
+        return ['preview' => OffloadPlaceholder::summarized('text block', $tokens, $summary), 'kept' => []];
     }
 
     private function resolveModel(Agent $agent): Model

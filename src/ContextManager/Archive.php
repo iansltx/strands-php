@@ -6,9 +6,12 @@ namespace Strands\ContextManager;
 
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\InjectedBlock;
 use Strands\Messages\Message;
 use Strands\Messages\OffloadedBlock;
 use Strands\Messages\ReasoningBlock;
+use Strands\Messages\SummaryBlock;
+use Strands\Messages\ToolReferenceBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Session\SessionCodec;
@@ -96,6 +99,68 @@ class Archive
         return [($message->trackingId ?? 'unknown') . '_' . $blockIndex];
     }
 
+    /** Persist the original before returning its retrievable reference. Tool results use a group reference. */
+    public function ensureArchived(ContentBlock $block, Message $message, int $blockIndex): ?string
+    {
+        if ($block instanceof ToolResultBlock) {
+            return $this->ensureToolResultArchived($block);
+        }
+        if (!self::isArchivable($block)) {
+            return null;
+        }
+
+        $id = $message->trackingId ?? 'unknown';
+        $data = $this->encode($block->toArray());
+        $original = $this->storage->read($id . '_' . $blockIndex);
+        if ($original === null) {
+            return $this->store($id, $blockIndex, $data, keepExisting: true);
+        }
+        if ($original === $data) {
+            return $id . '_' . $blockIndex;
+        }
+
+        // History merges and edits can bring a different block to an already archived position.
+        return $this->store($id . '-' . self::digest($data), $blockIndex, $data, keepExisting: true);
+    }
+
+    private function ensureToolResultArchived(ToolResultBlock $block): ?string
+    {
+        if ($block->content === []) {
+            return null;
+        }
+        foreach ($block->content as $item) {
+            if ($item instanceof OffloadedBlock) {
+                $ref = $item->ref;
+
+                return $ref !== null && ($this->keysOf($ref) !== [] || $this->storage->read($ref) !== null) ? $ref : null;
+            }
+            if (!self::isArchivable($item)) {
+                return null;
+            }
+        }
+
+        $data = array_map(fn (ContentBlock $item): string => $this->encode($item->toArray()), $block->content);
+        $id = $block->toolUseId;
+        $prefix = $id . '_';
+        $present = [];
+        foreach ($this->keysOf($id) as $key) {
+            $index = (int) substr($key, strlen($prefix));
+            if (!isset($data[$index]) || $this->storage->read($key) !== $data[$index]) {
+                $id .= '-' . self::digest($this->encode($block->toArray()));
+                $present = [];
+                break;
+            }
+            $present[$index] = true;
+        }
+        foreach ($data as $index => $item) {
+            if (!isset($present[$index])) {
+                $this->store($id, $index, $item, keepExisting: true);
+            }
+        }
+
+        return $id;
+    }
+
     /**
      * Eagerly persist all archivable blocks from a message.
      *
@@ -110,19 +175,17 @@ class Archive
     {
         foreach ($message->content as $blockIndex => $block) {
             if ($block instanceof ToolResultBlock) {
-                if (self::isSkippedToolResult($block->toolUseId, $skipToolUseIds)) {
+                if (
+                    self::isSkippedToolResult($block->toolUseId, $skipToolUseIds)
+                    || !array_all($block->content, self::isArchivable(...))
+                ) {
                     continue;
                 }
                 $this->storeToolResult($block, $keepExisting);
                 continue;
             }
 
-            if (
-                $block instanceof ToolUseBlock
-                || $block instanceof ReasoningBlock
-                || $block instanceof CachePointBlock
-                || $block instanceof OffloadedBlock
-            ) {
+            if (!self::isArchivable($block)) {
                 continue;
             }
 
@@ -146,7 +209,7 @@ class Archive
             throw new \InvalidArgumentException('Removed content requires at least one message.');
         }
         $data = $this->encode(array_map(static fn (Message $message): array => $message->toArray(), $messages));
-        $digest = substr(hash('sha256', $data), 0, 32);
+        $digest = self::digest($data);
         $trackingId = $messages[0]->trackingId ?? '';
         $id = 'removed-' . ($trackingId === '' ? $digest : $trackingId . '-' . $digest);
         $this->store($id, 0, $data, keepExisting: true);
@@ -154,13 +217,22 @@ class Archive
         return $id;
     }
 
+    private static function digest(string $data): string
+    {
+        return substr(hash('sha256', $data), 0, 32);
+    }
+
+    private static function isArchivable(ContentBlock $block): bool
+    {
+        return !$block instanceof OffloadedBlock && !$block instanceof InjectedBlock && !$block instanceof SummaryBlock
+            && !$block instanceof ToolUseBlock && !$block instanceof ToolReferenceBlock
+            && !$block instanceof ReasoningBlock && !$block instanceof CachePointBlock;
+    }
+
     /** Store each sub-block of a tool result individually. */
     private function storeToolResult(ToolResultBlock $block, bool $keepExisting): void
     {
         foreach ($block->content as $blockIndex => $item) {
-            if ($item instanceof OffloadedBlock) {
-                continue;
-            }
             try {
                 $this->store(
                     $block->toolUseId,

@@ -10,18 +10,16 @@ use Strands\ContextManager\Archive;
 use Strands\ContextManager\ContextState;
 use Strands\ContextManager\ContextStrategy;
 use Strands\ContextManager\OffloadConditions;
+use Strands\ContextManager\OffloadPlaceholder;
 use Strands\ContextManager\OffloadTarget;
 use Strands\ContextManager\OffloadToolFilter;
 use Strands\ContextManager\RetrievalTool;
 use Strands\ContextManager\Stash;
-use Strands\ContextManager\StashRefs;
 use Strands\Conversation\MessagePinning;
 use Strands\Hooks\MessageAddedEvent;
-use Strands\Messages\AudioBlock;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
-use Strands\Messages\DocumentBlock;
-use Strands\Messages\ImageBlock;
+use Strands\Messages\InjectedBlock;
 use Strands\Messages\Message;
 use Strands\Messages\OffloadedBlock;
 use Strands\Messages\ReasoningBlock;
@@ -30,7 +28,6 @@ use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
-use Strands\Messages\VideoBlock;
 use Strands\Models\Model;
 use Strands\Models\ToolReferences;
 
@@ -43,6 +40,9 @@ use Strands\Models\ToolReferences;
  */
 abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrategy
 {
+    /** @var 'drop'|'truncate'|'summarize' */
+    protected const string METHOD = 'truncate';
+
     protected readonly OffloadConditions $conditions;
 
     /** @var list<string>|null */
@@ -208,20 +208,19 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
         return $this->replaceRuns(
             $context,
             $selected,
-            $this instanceof DropStrategy ? 'drop' : 'truncate',
-            fn (array $run): array => [
-                'text' => $this->makeRemovalMarker(count($run)),
-                'tokens' => self::removedTokens($model, $run),
-            ],
+            function (array $run) use ($model): array {
+                $tokens = self::removedTokens($model, $run);
+
+                return ['text' => $this->makeRemovalMarker($tokens), 'tokens' => $tokens];
+            },
         );
     }
 
     /**
      * @param list<Message> $selected
-     * @param 'drop'|'truncate'|'summarize' $method
      * @param callable(list<Message>): ?array{text: ?string, tokens: int} $render
      */
-    protected function replaceRuns(ContextState $context, array $selected, string $method, callable $render): bool
+    protected function replaceRuns(ContextState $context, array $selected, callable $render): bool
     {
         $runs = [];
         $run = [];
@@ -269,11 +268,11 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             }
             array_splice($context->messages, $start, count($run));
             if ($marker['text'] !== null && $marker['text'] !== '') {
-                self::insertMarker($context->messages, $start, new OffloadedBlock(
-                    $marker['text'] . StashRefs::formatStashRefs($reference === null ? [] : [$reference]),
-                    $method,
-                    ref: $reference,
-                    tokens: $marker['tokens'] > 0 ? $marker['tokens'] : null,
+                self::insertMarker($context->messages, $start, OffloadPlaceholder::create(
+                    static::METHOD,
+                    $marker['text'],
+                    $reference,
+                    $marker['tokens'],
                 ));
             }
             $acted = true;
@@ -309,20 +308,14 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             $tokens = 0;
         }
         foreach ($messages as $message) {
-            foreach ($message->content as $block) {
-                foreach ($block instanceof ToolResultBlock ? $block->content : [$block] as $item) {
-                    if ($item instanceof OffloadedBlock) {
-                        $tokens += $item->tokens ?? 0;
-                    }
-                }
-            }
+            $tokens += OffloadPlaceholder::carriedTokens($message->content);
         }
 
         return $tokens;
     }
 
     /** Override to insert a marker when messages are removed. Return null for no marker. */
-    protected function makeRemovalMarker(int $count): ?string
+    protected function makeRemovalMarker(int $tokens): ?string
     {
         return null;
     }
@@ -342,18 +335,28 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             || $block instanceof ReasoningBlock
             || $block instanceof CachePointBlock
             || $block instanceof SummaryBlock
+            || $block instanceof InjectedBlock
+            || $block instanceof OffloadedBlock
         ) {
             return false;
         }
         if ($block instanceof TextBlock) {
-            return self::targetMatchesMessage($this->target, $message);
+            return trim($block->text) !== '' && self::targetMatchesMessage($this->target, $message);
         }
         if ($block instanceof ToolResultBlock) {
-            if (ToolReferences::holdsReference($block)) {
+            if ($block->content === [] || ToolReferences::holdsReference($block)) {
                 return false;
             }
             $toolName = $toolNameMap[$block->toolUseId] ?? null;
             if ($archive !== null && $toolName === RetrievalTool::NAME) {
+                return false;
+            }
+            $alreadyOffloaded = array_any(
+                $block->content,
+                static fn (ContentBlock $item): bool => $item instanceof OffloadedBlock
+                    && (static::METHOD !== 'drop' || $item->method === 'drop'),
+            );
+            if ($alreadyOffloaded) {
                 return false;
             }
 
@@ -385,7 +388,11 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
     ): ?Message {
         $acted = false;
         $content = $message->content;
+        $signal = $agent->currentCancellationSignal();
         foreach ($content as $blockIndex => $block) {
+            if ($signal?->isCancelled()) {
+                return null;
+            }
             if (!$this->blockMatchesTarget($block, $message, $toolNameMap, $archive)) {
                 continue;
             }
@@ -396,16 +403,25 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
                 continue;
             }
 
-            $stashRefs = $archive?->refsFor($block, $message, $blockIndex) ?? [];
-            $replacement = $this->replaceBlock($block, $tokens, $message, $agent, $stashRefs);
-            if ($replacement === null || $replacement === $block) {
+            $tokens += OffloadPlaceholder::carriedTokens([$block]);
+            $toolName = $block instanceof ToolResultBlock ? ($toolNameMap[$block->toolUseId] ?? null) : null;
+            $replacement = $this->previewBlock($block, $tokens, $agent, $toolName);
+            if ($replacement === null || $signal?->isCancelled()) {
                 continue;
             }
-            $content[$blockIndex] = $replacement;
+            try {
+                $ref = $archive?->ensureArchived($block, $message, $blockIndex);
+            } catch (\Throwable) {
+                $ref = null;
+            }
+            $placeholder = OffloadPlaceholder::create(static::METHOD, $replacement['preview'], $ref, $tokens);
+            $content[$blockIndex] = $block instanceof ToolResultBlock
+                ? new ToolResultBlock($block->toolUseId, $block->status, [$placeholder, ...$replacement['kept']], $block->error)
+                : $placeholder;
             $acted = true;
         }
 
-        return $acted
+        return $acted && !$signal?->isCancelled()
             ? new Message($message->role, $content, $message->metadata, $message->trackingId)
             : null;
     }
@@ -465,22 +481,20 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
 
     private static function isMedia(ContentBlock $block): bool
     {
-        return $block instanceof ImageBlock || $block instanceof DocumentBlock
-            || $block instanceof AudioBlock || $block instanceof VideoBlock;
+        return OffloadPlaceholder::mediaKind($block) !== null;
     }
 
     /**
-     * Transform a block. Return the replacement, or null to skip.
+     * Choose a preview and which tool result items to keep, or return null to keep the original.
      *
-     * @param list<string> $stashRefs
+     * @return array{preview: string, kept: list<ContentBlock>}|null
      */
-    abstract protected function replaceBlock(
+    abstract protected function previewBlock(
         ContentBlock $block,
         int $tokens,
-        Message $message,
         Agent $agent,
-        array $stashRefs,
-    ): ?ContentBlock;
+        ?string $toolName,
+    ): ?array;
 
     /**
      * Build a toolUseId -> toolName map from all assistant messages.

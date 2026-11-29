@@ -143,7 +143,7 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
         self::assertTrue($strategy->apply($at));
         self::assertCount(6, $at->messages, 'The head and four newest matches survive beside an assistant marker.');
         self::assertSame($messages[0], $at->messages[0]);
-        self::assertSame('[Dropped: 3 messages]', $at->messages[1]->text());
+        self::assertSame('[Dropped: earlier messages, ~3 tokens]', $at->messages[1]->text());
         self::assertSame('u4', $at->messages[2]->text());
         self::assertSame('a5', $at->messages[3]->text());
         self::assertSame('u6', $at->messages[4]->text());
@@ -190,10 +190,10 @@ final class UpstreamContextStrategyPresetsTest extends TestCase
         self::assertSame($head, $context->messages[0]);
         $droppedFirst = $context->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedFirst);
-        self::assertSame('[Dropped]', self::resultText($droppedFirst));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedFirst));
         $droppedSecond = $context->messages[2]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedSecond);
-        self::assertSame('[Dropped]', self::resultText($droppedSecond));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedSecond));
         $keptOldFirst = $context->messages[3]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $keptOldFirst);
         self::assertSame(

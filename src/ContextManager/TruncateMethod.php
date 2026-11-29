@@ -6,6 +6,7 @@ namespace Strands\ContextManager;
 
 use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Session\SessionCodec;
@@ -70,11 +71,24 @@ final class TruncateMethod
      */
     public static function truncateToolResult(ToolResultBlock $block, ?TruncateConfig $config = null): ToolResultBlock
     {
+        $preview = self::previewToolResult($block, $config);
+
+        return $preview === null ? $block : new ToolResultBlock(
+            $block->toolUseId,
+            $block->status,
+            [new TextBlock($preview['preview']), ...$preview['kept']],
+            $block->error,
+        );
+    }
+
+    /** @return array{preview: string, kept: list<ContentBlock>}|null */
+    public static function previewToolResult(ToolResultBlock $block, ?TruncateConfig $config = null): ?array
+    {
         $textual = [];
         $opaque = [];
 
         foreach ($block->content as $item) {
-            if ($item instanceof TextBlock) {
+            if ($item instanceof TextBlock && !$item instanceof OffloadedBlock) {
                 $textual[] = $item->text;
             } elseif ($item instanceof JsonBlock) {
                 $textual[] = self::prettyJson($item->json);
@@ -84,21 +98,12 @@ final class TruncateMethod
         }
 
         if ($textual === []) {
-            return $block;
+            return null;
         }
 
         $fullText = implode("\n", $textual);
         $preview = self::buildPreview($fullText, count($textual), $config);
-        if ($preview === $fullText) {
-            return $block;
-        }
-
-        return new ToolResultBlock(
-            $block->toolUseId,
-            $block->status,
-            [new TextBlock($preview), ...$opaque],
-            $block->error,
-        );
+        return $preview === $fullText ? null : ['preview' => $preview, 'kept' => $opaque];
     }
 
     /**

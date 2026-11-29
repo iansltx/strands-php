@@ -7,10 +7,10 @@ namespace Strands\ContextManager\Strategies;
 use Strands\Agent\Agent;
 use Strands\ContextManager\ContextState;
 use Strands\ContextManager\OffloadConditions;
+use Strands\ContextManager\OffloadPlaceholder;
 use Strands\ContextManager\OffloadTarget;
 use Strands\ContextManager\OffloadToolFilter;
 use Strands\ContextManager\Stash;
-use Strands\ContextManager\StashRefs;
 use Strands\ContextManager\TruncateConfig;
 use Strands\ContextManager\TruncateMethod;
 use Strands\Messages\ContentBlock;
@@ -123,61 +123,26 @@ class TruncateStrategy extends BaseOffloadStrategy
         return count($messages);
     }
 
-    protected function makeRemovalMarker(int $count): ?string
+    protected function makeRemovalMarker(int $tokens): string
     {
-        $word = $count === 1 ? 'message' : 'messages';
-
-        return "[... {$count} {$word} elided ...]";
+        return OffloadPlaceholder::elided($tokens);
     }
 
-    protected function replaceBlock(
+    protected function previewBlock(
         ContentBlock $block,
         int $tokens,
-        Message $message,
         Agent $agent,
-        array $stashRefs,
-    ): ?ContentBlock {
-        $refs = StashRefs::formatStashRefs($stashRefs);
+        ?string $toolName,
+    ): ?array {
         if ($block instanceof ToolResultBlock) {
-            $truncated = TruncateMethod::truncateToolResult($block, $this->config);
-            if ($truncated === $block) {
-                return $block;
-            }
-            if ($refs !== '') {
-                return self::appendStashRefsToToolResult($truncated, $refs);
-            }
-
-            return $truncated;
+            return TruncateMethod::previewToolResult($block, $this->config);
         }
         if ($block instanceof TextBlock) {
-            $result = TruncateMethod::truncateTextBlock($block, $this->config);
-            if ($result === $block) {
-                return $block;
-            }
-            if ($refs !== '' && $result instanceof TextBlock) {
-                return new TextBlock($result->text . "\n\n[Stashed]" . $refs);
-            }
+            $preview = TruncateMethod::buildPreview($block->text, 1, $this->config);
 
-            return $result;
+            return $preview === $block->text ? null : ['preview' => $preview, 'kept' => []];
         }
 
-        return new TextBlock("[Offloaded: ~{$tokens} tokens]" . $refs);
-    }
-
-    /**
-     * Append the stash ref annotation to the first text entry of a tool result.
-     */
-    private static function appendStashRefsToToolResult(ToolResultBlock $block, string $refs): ToolResultBlock
-    {
-        $content = $block->content;
-        foreach ($content as $index => $item) {
-            if ($item instanceof TextBlock) {
-                $content[$index] = new TextBlock($item->text . "\n\n[Stashed]" . $refs);
-
-                return new ToolResultBlock($block->toolUseId, $block->status, $content, $block->error);
-            }
-        }
-
-        return $block;
+        return ['preview' => OffloadPlaceholder::offloaded($tokens, OffloadPlaceholder::mediaKind($block)), 'kept' => []];
     }
 }

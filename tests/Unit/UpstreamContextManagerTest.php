@@ -384,7 +384,7 @@ final class UpstreamContextManagerTest extends TestCase
         $text = $truncated->content[0];
         self::assertInstanceOf(TextBlock::class, $text);
         self::assertStringContainsString('[Truncated:', $text->text);
-        self::assertStringContainsString('[Stashed] [ref: tu-big-1_0]', $text->text);
+        self::assertStringContainsString('[ref: tu-big-1]', $text->text);
         self::assertStringNotContainsString($payload, $text->text);
 
         $stash = $agent->contextManager()?->stash();

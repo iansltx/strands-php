@@ -304,7 +304,7 @@ final class CurrentContextBoundariesTest extends TestCase
         self::assertSame($head, $context->messages[0]);
         self::assertSame($last, $context->messages[2]);
         self::assertSame(Role::Assistant, $context->messages[1]->role);
-        self::assertSame(['a2', '[... 2 messages elided ...]'], self::blockTexts($context->messages[1]->content));
+        self::assertSame(['a2', '[... earlier messages elided, ~2 tokens ...]'], self::blockTexts($context->messages[1]->content));
         self::assertSame($carrier->trackingId, $context->messages[1]->trackingId);
         self::assertSame($carrier->metadata, $context->messages[1]->metadata);
     }
@@ -437,7 +437,7 @@ final class CurrentContextBoundariesTest extends TestCase
         self::assertSame($head, $context->messages[0]);
         self::assertSame($last, $context->messages[count($context->messages) - 1]);
         self::assertSame(Role::Assistant, $context->messages[1]->role);
-        self::assertStringStartsWith('[Summarized: 3 messages,', $context->messages[1]->text());
+        self::assertStringStartsWith('[Summarized: earlier messages,', $context->messages[1]->text());
     }
 
     public function testSummarizationKeepsTheExplicitModelAndCurrentAgentModelFallback(): void

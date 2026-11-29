@@ -74,7 +74,7 @@ final class CurrentContextCompactionTest extends TestCase
         self::assertSame([], $model->requests);
         self::assertSame($messages[0], $context->messages[0]);
         self::assertSame($messages[2], $context->messages[2]);
-        self::assertSame("[Summarized: 1 messages, ~3 tokens]\n\nplain handoff", $context->messages[1]->text());
+        self::assertSame("[Summarized: earlier messages, ~3 tokens]\n\nplain handoff", $context->messages[1]->text());
     }
 
     public function testPinnedHeadUsesClientSideSummaryAndStaysInHistory(): void

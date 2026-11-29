@@ -43,7 +43,7 @@ final class CurrentContextOffloadConditionsTest extends TestCase
         self::assertTrue($strategy->apply($at));
         self::assertSame($messages[0], $at->messages[0]);
         self::assertSame($small, $at->messages[1]->content[0]);
-        self::assertSame('[Dropped]', $at->messages[1]->content[1]->toArray()['text']);
+        self::assertSame('[Dropped: ~101 tokens]', $at->messages[1]->content[1]->toArray()['text']);
         self::assertSame($messages[2], $at->messages[2]);
     }
 
@@ -68,7 +68,7 @@ final class CurrentContextOffloadConditionsTest extends TestCase
         self::assertTrue($strategy->apply($context));
 
         self::assertSame($messages[0], $context->messages[0]);
-        self::assertSame('[Dropped]', $context->messages[1]->content[0]->toArray()['text']);
+        self::assertSame('[Dropped: image, removed from context after it was received]', $context->messages[1]->content[0]->toArray()['text']);
         self::assertSame($text, $context->messages[1]->content[1]);
         self::assertSame($nested, $context->messages[1]->content[2]);
         self::assertSame($messages[2], $context->messages[2]);
@@ -85,7 +85,7 @@ final class CurrentContextOffloadConditionsTest extends TestCase
 
         self::assertTrue(Offload::drop(OffloadTarget::UserText)->when(preserveRecent: '7%')->apply($context));
 
-        self::assertSame('[Dropped]', $context->messages[93]->text());
+        self::assertSame('[Dropped: ~1 tokens]', $context->messages[93]->text());
         self::assertSame(array_slice($messages, 94), array_slice($context->messages, 94));
         self::assertSame($messages[0], $context->messages[0]);
     }

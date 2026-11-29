@@ -63,11 +63,11 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $first = $context->messages[0];
         self::assertSame(Role::User, $first->role);
         self::assertSame('u-1', $first->trackingId);
-        self::assertSame('[Dropped]', $first->text());
+        self::assertSame('[Dropped: ~1 tokens]', $first->text());
         $second = $context->messages[1];
         self::assertSame(Role::Assistant, $second->role);
         self::assertSame('a-1', $second->trackingId);
-        self::assertSame('[Dropped]', $second->text());
+        self::assertSame('[Dropped: ~1 tokens]', $second->text());
     }
 
     public function testDropReplacesToolResultsAndHonorsStatusTargets(): void
@@ -82,7 +82,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertInstanceOf(ToolResultBlock::class, $dropped);
         self::assertSame('tu-1', $dropped->toolUseId);
         self::assertSame('success', $dropped->status);
-        self::assertSame('[Dropped]', self::resultText($dropped));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($dropped));
 
         $errorContext = new ContextState([$useTwo, $resultTwo], $agent, 0.1);
         self::assertTrue(Offload::drop(OffloadTarget::ToolResultErrors)->apply($errorContext));
@@ -90,7 +90,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertInstanceOf(ToolResultBlock::class, $errorDropped);
         self::assertSame('tu-2', $errorDropped->toolUseId);
         self::assertSame('error', $errorDropped->status);
-        self::assertSame('[Dropped]', self::resultText($errorDropped));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($errorDropped));
 
         $untouched = $errorContext->messages[0]->content[0];
         self::assertInstanceOf(ToolUseBlock::class, $untouched);
@@ -112,7 +112,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         );
 
         self::assertTrue(Offload::drop(OffloadTarget::UserText)->apply($context));
-        self::assertSame('[Dropped] [ref: msg-1_0]', $context->messages[0]->text());
+        self::assertSame('[Dropped: ~1 tokens] [ref: msg-1_0]', $context->messages[0]->text());
     }
 
     public function testDropThresholdGatesPerBlockOffloadAtTheBoundary(): void
@@ -129,7 +129,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame($small, $content[0], 'A block at exactly the threshold stays.');
         $dropped = $content[1];
         self::assertInstanceOf(TextBlock::class, $dropped);
-        self::assertSame('[Dropped]', $dropped->text);
+        self::assertSame('[Dropped: ~101 tokens]', $dropped->text);
         self::assertSame('m-1', $context->messages[0]->trackingId);
     }
 
@@ -143,7 +143,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertTrue(Offload::drop(OffloadToolFilter::parse(['tool::lookup']))->apply($included));
         $droppedIncluded = $included->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedIncluded);
-        self::assertSame('[Dropped]', self::resultText($droppedIncluded));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedIncluded));
         $keptIncluded = $included->messages[3]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $keptIncluded);
         self::assertSame('unmatched output', self::resultText($keptIncluded));
@@ -158,7 +158,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame('excluded output', self::resultText($keptExcluded));
         $droppedExcluded = $excluded->messages[3]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedExcluded);
-        self::assertSame('[Dropped]', self::resultText($droppedExcluded));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedExcluded));
     }
 
     public function testMessageLevelUtilizationGateAndOverflowBypass(): void
@@ -182,7 +182,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             overflow: true,
         );
         self::assertTrue($strategy->apply($bypass));
-        self::assertSame(['head', '[Dropped: 1 message]', 'tail'], self::texts($bypass->messages));
+        self::assertSame(['head', '[Dropped: earlier messages, ~1 tokens]', 'tail'], self::texts($bypass->messages));
         self::assertSame(Role::Assistant, $bypass->messages[1]->role);
     }
 
@@ -217,7 +217,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         );
         self::assertTrue($strategy->apply($context));
         self::assertSame(
-            ['small one', '[Dropped: 1 message]', 'small two', 'big two'],
+            ['small one', '[Dropped: earlier messages, ~1,200 tokens]', 'small two', 'big two'],
             self::texts($context->messages),
             'Only oversized non-boundary messages are removed.',
         );
@@ -242,7 +242,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
 
         self::assertTrue(Offload::drop(OffloadTarget::Any)->when(utilization: 0.5)->apply($context));
 
-        self::assertSame(['head', '[Dropped: 3 messages]', 'tail'], self::texts($context->messages));
+        self::assertSame(['head', '[Dropped: earlier messages, ~3 tokens]', 'tail'], self::texts($context->messages));
         self::assertSame(Role::Assistant, $context->messages[1]->role);
     }
 
@@ -337,8 +337,8 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertTrue(Offload::drop(OffloadTarget::UserText)->apply($context));
         self::assertSame($pinnedMessage, $context->messages[1]);
         self::assertSame('beta', $context->messages[1]->text());
-        self::assertSame('[Dropped]', $context->messages[0]->text());
-        self::assertSame('[Dropped]', $context->messages[2]->text());
+        self::assertSame('[Dropped: ~1 tokens]', $context->messages[0]->text());
+        self::assertSame('[Dropped: ~1 tokens]', $context->messages[2]->text());
     }
 
     public function testPinnedToolUseProtectsItsResultPartnerFromPerBlockOffload(): void
@@ -379,10 +379,10 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame($head, $context->messages[0]);
         $droppedOne = $context->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedOne);
-        self::assertSame('[Dropped]', self::resultText($droppedOne));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedOne));
         $droppedTwo = $context->messages[2]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedTwo);
-        self::assertSame('[Dropped]', self::resultText($droppedTwo));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedTwo));
         self::assertSame($keep, $context->messages[3]->content[0], 'The most recent match is preserved.');
         self::assertSame('notes', $context->messages[4]->text());
     }
@@ -409,10 +409,10 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame($head, $context->messages[0]);
         $droppedOne = $context->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedOne);
-        self::assertSame('[Dropped]', self::resultText($droppedOne));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedOne));
         $droppedTwo = $context->messages[2]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedTwo);
-        self::assertSame('[Dropped]', self::resultText($droppedTwo));
+        self::assertSame('[Dropped: ~1 tokens]', self::resultText($droppedTwo));
         self::assertSame($keptOne, $context->messages[3]->content[0]);
         self::assertSame($keptTwo, $context->messages[4]->content[0]);
 
@@ -457,7 +457,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $content = $replaced->content;
         $media = $content[0];
         self::assertInstanceOf(TextBlock::class, $media);
-        self::assertSame('[Offloaded: ~4000 tokens]', $media->text);
+        self::assertSame('[Offloaded: image, ~4,000 tokens, removed from context after it was received]', $media->text);
         $truncatedResult = $content[1];
         self::assertInstanceOf(ToolResultBlock::class, $truncatedResult);
         self::assertSame('tu-1', $truncatedResult->toolUseId);
@@ -499,7 +499,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $text = $context->messages[0]->content[0];
         self::assertInstanceOf(TextBlock::class, $text);
         self::assertStringStartsWith('[Truncated: 1 block, ~', $text->text);
-        self::assertStringEndsWith("\n\n[Stashed] [ref: msg-1_0]", $text->text);
+        self::assertStringEndsWith(" [ref: msg-1_0]", $text->text);
 
         $resultOne = new ToolResultBlock('tu-1', 'success', [
             new TextBlock(str_repeat('a', 5000)),
@@ -514,7 +514,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame('tu-1', $truncated->toolUseId);
         $preview = $truncated->content[0];
         self::assertInstanceOf(TextBlock::class, $preview);
-        self::assertStringEndsWith("\n\n[Stashed] [refs: tu-1_0, tu-1_1]", $preview->text);
+        self::assertStringEndsWith(" [ref: tu-1]", $preview->text);
     }
 
     public function testTruncateThresholdMustExceedPreviewTokens(): void
@@ -570,13 +570,13 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertSame('huge retrieval output', self::resultText($keptResult));
         $droppedLookup = $withStash->messages[3]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedLookup);
-        self::assertSame('[Dropped] [ref: tu-2_0]', self::resultText($droppedLookup));
+        self::assertSame('[Dropped: ~5,000 tokens] [ref: tu-2]', self::resultText($droppedLookup));
 
         $withoutStash = new ContextState([$useRetrieval, $resultRetrieval], self::agent($model), 0.1);
         self::assertTrue(Offload::drop(OffloadTarget::ToolResults)->when(blockThreshold: 100)->apply($withoutStash));
         $droppedRetrieval = $withoutStash->messages[1]->content[0];
         self::assertInstanceOf(ToolResultBlock::class, $droppedRetrieval);
-        self::assertSame('[Dropped]', self::resultText($droppedRetrieval));
+        self::assertSame('[Dropped: ~5,000 tokens]', self::resultText($droppedRetrieval));
     }
 
     public function testEmergencyTruncateOnlyFiresAtFullUtilizationOrOverflow(): void
@@ -594,7 +594,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             0.9,
         );
         self::assertTrue($strategy->apply($atLimit), 'Recomputed utilization of exactly 1.0 fires.');
-        self::assertSame(['m0', 'm3[... 2 messages elided ...]'], self::texts($atLimit->messages));
+        self::assertSame(['m0', 'm3[... earlier messages elided, ~2 tokens ...]'], self::texts($atLimit->messages));
 
         $tiny = new ContextState(
             self::alternating(['m0', 'm1', 'm2']),
@@ -614,7 +614,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         self::assertTrue((new EmergencyTruncateStrategy())->apply($context));
 
         self::assertCount(4, $context->messages, 'The 20% cut advances to an assistant boundary and includes a marker.');
-        self::assertSame(['m0', 'm3[... 2 messages elided ...]', 'm4', 'm5'], self::texts($context->messages));
+        self::assertSame(['m0', 'm3[... earlier messages elided, ~2 tokens ...]', 'm4', 'm5'], self::texts($context->messages));
     }
 
     public function testEmergencyTruncateRegistersNoEagerHooks(): void
@@ -655,7 +655,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         );
         self::assertTrue($strategy->apply($context));
         self::assertSame(
-            ['head', "[Summarized: 1 messages, ~5 tokens]\n\nSUMMARY BODY", 'tail'],
+            ['head', "[Summarized: earlier messages, ~5 tokens]\n\nSUMMARY BODY", 'tail'],
             self::texts($context->messages),
         );
         self::assertSame(Role::Assistant, $context->messages[1]->role);
@@ -730,9 +730,9 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
             "[Summarized: text block, ~3,000 tokens]\n\nT-SUMMARY",
             self::textOf($summaryMessage, 0),
         );
-        self::assertSame('[Offloaded: ~400 tokens]', self::textOf($summaryMessage, 1));
+        self::assertSame('[Offloaded: image, ~400 tokens, removed from context after it was received]', self::textOf($summaryMessage, 1));
         self::assertSame(
-            "[Summarized: media block, ~150 tokens]\n\nD-SUMMARY",
+            "[Summarized: document, ~150 tokens]\n\nD-SUMMARY",
             self::textOf($summaryMessage, 2),
         );
         $summarizedResult = $context->messages[2]->content[0];
@@ -822,7 +822,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
         $replaced = $messages[1];
         self::assertNotSame($big, $replaced);
         self::assertSame('big-1', $replaced->trackingId, 'The replacement carries the original tracking id.');
-        self::assertSame('[Dropped]', $replaced->text());
+        self::assertSame('[Dropped: ~5,000 tokens]', $replaced->text());
     }
 
     public function testEagerHookSkipsPinnedMessages(): void
@@ -870,7 +870,7 @@ final class UpstreamContextOffloadStrategiesTest extends TestCase
 
         $messages = $result->messages;
         self::assertCount(2, $messages);
-        self::assertSame('[Dropped]', $messages[0]->text(), 'The added message was offloaded eagerly.');
+        self::assertSame('[Dropped: ~5,000 tokens]', $messages[0]->text(), 'The added message was offloaded eagerly.');
         self::assertSame(Role::Assistant, $messages[1]->role);
         self::assertSame('done', $messages[1]->text());
     }

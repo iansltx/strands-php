@@ -6,15 +6,14 @@ namespace Strands\ContextManager\Strategies;
 
 use Strands\Agent\Agent;
 use Strands\ContextManager\OffloadConditions;
-use Strands\ContextManager\StashRefs;
+use Strands\ContextManager\OffloadPlaceholder;
 use Strands\Messages\ContentBlock;
-use Strands\Messages\Message;
-use Strands\Messages\TextBlock;
-use Strands\Messages\ToolResultBlock;
 
 /** Drop strategy — replaces matching content with a [Dropped] marker. */
 final class DropStrategy extends BaseOffloadStrategy
 {
+    protected const string METHOD = 'drop';
+
     public const MARKER = '[Dropped]';
 
     public function name(): string
@@ -36,25 +35,17 @@ final class DropStrategy extends BaseOffloadStrategy
         );
     }
 
-    protected function makeRemovalMarker(int $count): string
+    protected function makeRemovalMarker(int $tokens): string
     {
-        $word = $count === 1 ? 'message' : 'messages';
-
-        return "[Dropped: {$count} {$word}]";
+        return OffloadPlaceholder::droppedMessages($tokens);
     }
 
-    protected function replaceBlock(
+    protected function previewBlock(
         ContentBlock $block,
         int $tokens,
-        Message $message,
         Agent $agent,
-        array $stashRefs,
-    ): ContentBlock {
-        $marker = self::MARKER . StashRefs::formatStashRefs($stashRefs);
-        if ($block instanceof ToolResultBlock) {
-            return new ToolResultBlock($block->toolUseId, $block->status, [new TextBlock($marker)]);
-        }
-
-        return new TextBlock($marker);
+        ?string $toolName,
+    ): array {
+        return ['preview' => OffloadPlaceholder::dropped($tokens, OffloadPlaceholder::mediaKind($block)), 'kept' => []];
     }
 }
