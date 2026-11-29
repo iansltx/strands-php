@@ -9,9 +9,15 @@ use Amp\TimeoutCancellation;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
+use Strands\Agent\StateStore;
 use Strands\BackgroundTasks\BackgroundTasksConfig;
+use Strands\BackgroundTasks\InProcessTaskManager;
+use Strands\BackgroundTasks\TaskExecution;
+use Strands\BackgroundTasks\TaskStatus;
 use Strands\Hooks\AfterToolCallEvent;
 use Strands\Messages\StopReason;
+use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
 use Strands\Middleware\ExecuteToolContext;
 use Strands\Middleware\MiddlewareStages;
 use Strands\Support\Json;
@@ -115,5 +121,36 @@ final class CurrentBackgroundAgentTest extends TestCase
         self::assertSame(1, $runs);
         self::assertSame([], $agent->backgroundTaskManager()?->list());
         $agent->shutdown();
+    }
+
+    public function testBackgroundCancellationIsOptInAndIdleCancellationDoesNotCarryForward(): void
+    {
+        $model = new AgenticScriptedModel([Events::text('next invocation completed')]);
+        $agent = new Agent(new AgentConfig($model, backgroundTasks: new BackgroundTasksConfig(waitForCompletion: false)));
+        $manager = $agent->backgroundTaskManager();
+        self::assertInstanceOf(InProcessTaskManager::class, $manager);
+        $release = new DeferredFuture();
+        $task = $manager->submit(
+            new ToolUseBlock('slow', 'work', []),
+            new StateStore(),
+            static function (TaskExecution $execution) use ($release): ToolResultBlock {
+                $release->getFuture()->await($execution->cancellation);
+                return new ToolResultBlock('work', 'success', []);
+            },
+        );
+        try {
+            $agent->cancel();
+            self::assertSame(StopReason::Cancelled, $agent->invoke('cancelled invocation')->stopReason);
+            self::assertFalse($manager->get($task->id)->status->isTerminal());
+            self::assertSame(0, $model->calls);
+
+            $agent->cancel(message: 'Background stop only', afterCurrentTools: true, cancelBackgroundTasks: true);
+            self::assertSame(TaskStatus::Cancelled, $manager->get($task->id)->status);
+            self::assertFalse($agent->isCancelled());
+            self::assertSame('next invocation completed', $agent->invoke('continue')->text());
+        } finally {
+            $release->complete();
+            $agent->shutdown();
+        }
     }
 }

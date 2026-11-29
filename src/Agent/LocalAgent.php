@@ -91,7 +91,11 @@ interface LocalAgent
 
     public function isCancelled(): bool;
 
-    public function cancel(?string $message = null, bool $afterCurrentTools = false): void;
+    public function cancel(
+        ?string $message = null,
+        bool $afterCurrentTools = false,
+        bool $cancelBackgroundTasks = false,
+    ): void;
 
     /**
      * @param callable(object): void $callback

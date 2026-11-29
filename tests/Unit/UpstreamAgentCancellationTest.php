@@ -4,12 +4,17 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use Amp\DeferredFuture;
+use Amp\TimeoutCancellation;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Agent\CancellationToken;
 use Strands\Agent\InvokeOptions;
 use Strands\Hooks\AfterInvocationEvent;
+use Strands\Hooks\AfterToolCallEvent;
+use Strands\Hooks\BeforeToolCallEvent;
 use Strands\Exceptions\ModelException;
 use Strands\Messages\Message;
 use Strands\Messages\StopReason;
@@ -20,6 +25,8 @@ use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\ToolContext;
+
+use function Amp\async;
 
 final class UpstreamAgentCancellationTest extends TestCase
 {
@@ -86,6 +93,53 @@ final class UpstreamAgentCancellationTest extends TestCase
         self::assertSame('Tool execution cancelled', $toolResults[1]->toArray()['toolResult']['content'][0]['text']);
         self::assertTrue($result->cancelSignalSet);
         self::assertFalse($agent->isCancelled());
+    }
+
+    #[DataProvider('hookCancellationReasons')]
+    public function testCancellationWhileABeforeToolHookWaitsPreventsTheToolFromStarting(string|false $hookReason): void
+    {
+        $entered = new DeferredFuture();
+        $release = new DeferredFuture();
+        $calls = 0;
+        $tool = FunctionTool::fromCallable(static function () use (&$calls): string {
+            $calls++;
+            return 'tool ran';
+        }, 'work');
+        $model = new ScriptedModel([Events::toolUse('work', 'one', '{}')]);
+        $agent = new Agent(new AgentConfig($model, tools: [$tool]));
+        $agent->addHook(BeforeToolCallEvent::class, static function (object $event) use ($entered, $release, $hookReason): void {
+            self::assertInstanceOf(BeforeToolCallEvent::class, $event);
+            $entered->complete();
+            $release->getFuture()->await();
+            $event->cancel = $hookReason;
+        });
+        $reason = null;
+        $agent->addHook(AfterToolCallEvent::class, static function (object $event) use (&$reason): void {
+            self::assertInstanceOf(AfterToolCallEvent::class, $event);
+            $reason = $event->cancelMessage;
+            self::assertNull($event->duration);
+        });
+        $invocation = async(static fn () => $agent->invoke('begin'));
+        $timeout = new TimeoutCancellation(2);
+        try {
+            $entered->getFuture()->await($timeout);
+            $agent->cancel();
+        } finally {
+            $release->complete();
+        }
+
+        $result = $invocation->await($timeout);
+
+        self::assertSame(StopReason::Cancelled, $result->stopReason);
+        self::assertSame(0, $calls);
+        self::assertSame($hookReason ?: 'Tool execution cancelled', $reason);
+    }
+
+    /** @return iterable<string, array{string|false}> */
+    public static function hookCancellationReasons(): iterable
+    {
+        yield 'signal' => [false];
+        yield 'explicit reason' => ['Tool declined by hook.'];
     }
 
     public function testCleanupFailureIsNotDispatchedAgain(): void

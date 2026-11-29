@@ -252,8 +252,14 @@ abstract class LocalBidiAgent implements LocalAgent
         return $this->cancellation->isCancelled();
     }
 
-    public function cancel(?string $message = null, bool $afterCurrentTools = false): void
-    {
+    public function cancel(
+        ?string $message = null,
+        bool $afterCurrentTools = false,
+        bool $cancelBackgroundTasks = false,
+    ): void {
+        if ($cancelBackgroundTasks && !$this->started) {
+            return;
+        }
         if ($afterCurrentTools && $this->started) {
             $this->deferredStop = true;
             return;

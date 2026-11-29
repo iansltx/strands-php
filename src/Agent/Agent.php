@@ -906,17 +906,26 @@ final class Agent implements AgentBase, LocalAgent
      * Stop at the next safe point, or let the current tool batch finish first.
      * Deferred cancellation does not set the signal and is a no-op on a plain-text turn.
      * Non-null messages replace earlier cancellation messages; null leaves them unchanged.
+     * Setting cancelBackgroundTasks also stops outstanding background work. On an idle agent,
+     * that setting cancels only background work and leaves the next invocation available.
      */
-    public function cancel(?string $message = null, bool $afterCurrentTools = false): void
-    {
-        if ($message !== null) {
-            $this->cancelMessage = $message;
+    public function cancel(
+        ?string $message = null,
+        bool $afterCurrentTools = false,
+        bool $cancelBackgroundTasks = false,
+    ): void {
+        if (!$cancelBackgroundTasks || $this->isInvoking()) {
+            if ($message !== null) {
+                $this->cancelMessage = $message;
+            }
+            if ($afterCurrentTools) {
+                $this->deferredCancel = true;
+            } else {
+                $this->cancelled = true;
+                $this->invocationCancellation?->cancel();
+            }
         }
-        if ($afterCurrentTools) {
-            $this->deferredCancel = true;
-        } else {
-            $this->cancelled = true;
-            $this->invocationCancellation?->cancel();
+        if ($cancelBackgroundTasks) {
             $this->backgroundTasks?->manager->cancelAll();
         }
     }
@@ -2334,7 +2343,7 @@ final class Agent implements AgentBase, LocalAgent
                 $cancel = $beforeToolCall->cancel !== false
                     ? $beforeToolCall->cancel
                     : $beforeToolCall->cancelTool;
-                if ($this->isCancelled()) {
+                if ($cancel === false && $this->isCancelled()) {
                     $cancel = 'Tool execution cancelled';
                 }
                 $background = $this->backgroundTasks;
