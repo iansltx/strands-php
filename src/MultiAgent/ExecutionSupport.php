@@ -10,7 +10,9 @@ use Strands\Agent\AgentResult;
 use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
+use Strands\Interrupt\Interrupt;
 use Strands\Messages\ContentBlock;
+use Strands\Messages\ContentBlockFactory;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\StopReason;
@@ -56,18 +58,162 @@ final class ExecutionSupport
 
     /**
      * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @param array<string, mixed>|null $responses
      * @return Generator<int, object, mixed, AgentResult|MultiAgentRunResult>
      */
     public static function stream(
         Agent|MultiAgentOrchestrator $executor,
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
+        ?array $responses = null,
     ): Generator {
         if ($executor instanceof Agent) {
+            if ($responses !== null && $executor->isInterrupted()) {
+                return yield from $executor->streamResume(
+                    array_intersect_key($responses, array_column($executor->interrupts(), null, 'id')),
+                    $options?->cancellationSignal,
+                    $options?->invocationContext,
+                    $options?->tools,
+                );
+            }
+
             return yield from $executor->stream($input, $options);
         }
 
+        if ($responses !== null && ($executor instanceof Graph || $executor instanceof Swarm)) {
+            $known = self::interruptMap($executor->serializeState()['interrupts'] ?? []);
+            $input = self::interruptInput(array_intersect_key($responses, $known));
+        }
+
         return yield from $executor->stream($input, $options);
+    }
+
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @return array<string, mixed>|null
+     */
+    public static function interruptResponses(string|ContentBlock|array $input): ?array
+    {
+        if (
+            !is_array($input) || !array_any(
+                $input,
+                static fn (mixed $item): bool => is_array($item) && array_key_exists('interruptResponse', $item),
+            )
+        ) {
+            return null;
+        }
+
+        $responses = [];
+        foreach ($input as $item) {
+            $response = is_array($item) ? ($item['interruptResponse'] ?? null) : null;
+            if (!is_array($response) || !is_string($response['interruptId'] ?? null) || !isset($response['response'])) {
+                throw new \InvalidArgumentException('Provide only interrupt responses with an ID and a non-null response.');
+            }
+            $responses[$response['interruptId']] = $response['response'];
+        }
+
+        return $responses;
+    }
+
+    /**
+     * @param array<string, mixed> $responses
+     * @return list<array<string, mixed>>
+     */
+    public static function interruptInput(array $responses): array
+    {
+        $input = [];
+        foreach ($responses as $id => $response) {
+            $input[] = ['interruptResponse' => ['interruptId' => $id, 'response' => $response]];
+        }
+
+        return $input;
+    }
+
+    /** @return array<string, Interrupt> */
+    public static function interruptMap(mixed $data): array
+    {
+        $interrupts = [];
+        foreach (is_array($data) ? $data : [] as $item) {
+            $interrupt = $item instanceof Interrupt ? $item : (is_array($item) ? Interrupt::fromArray($item) : null);
+            if ($interrupt !== null && $interrupt->id !== '') {
+                $interrupts[$interrupt->id] = $interrupt;
+            }
+        }
+
+        return $interrupts;
+    }
+
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $fallback
+     * @return string|ContentBlock|list<ContentBlock|array<string, mixed>>
+     */
+    public static function restoreInput(mixed $data, string|ContentBlock|array $fallback): string|ContentBlock|array
+    {
+        if (is_string($data) || $data instanceof ContentBlock) {
+            return $data;
+        }
+        if (is_array($data)) {
+            return array_is_list($data) ? Message::user($data)->content : ContentBlockFactory::fromArray($data);
+        }
+
+        return $fallback;
+    }
+
+    /**
+     * @param array<string, Agent|MultiAgentOrchestrator> $executors
+     * @return array<string, mixed>
+     */
+    public static function takeInterruptedSnapshots(array $executors): array
+    {
+        $snapshots = [];
+        foreach ($executors as $id => $executor) {
+            if ($executor instanceof Agent && $executor->isInterrupted()) {
+                $snapshots[$id] = $executor->takeSnapshot()->toDict();
+            }
+            if ($executor instanceof Graph || $executor instanceof Swarm) {
+                $snapshot = MultiAgentSnapshot::takeSnapshot($executor);
+                $state = $snapshot->data()['state'] ?? null;
+                if (is_array($state) && ($state['status'] ?? null) === MultiAgentStatus::Interrupted->value) {
+                    $snapshots[$id] = $snapshot->toDict();
+                }
+            }
+        }
+
+        return $snapshots;
+    }
+
+    /**
+     * @param array<string, Agent|MultiAgentOrchestrator> $executors
+     * @param array<string, mixed> $state
+     * @param array<string, mixed> $responses
+     */
+    public static function restoreInterruptedExecutors(array $executors, array $state, array $responses): void
+    {
+        $interrupts = self::interruptMap($state['interrupts'] ?? null);
+        if (($state['status'] ?? null) !== MultiAgentStatus::Interrupted->value || $interrupts === []) {
+            throw new \LogicException('The orchestrator is not waiting for interrupt responses.');
+        }
+        foreach ($responses as $id => $response) {
+            if (!isset($interrupts[$id])) {
+                throw new \InvalidArgumentException(sprintf('Unknown interrupt "%s".', $id));
+            }
+        }
+
+        $snapshots = $state['executorSnapshots'] ?? null;
+        if (!is_array($snapshots) || $snapshots === []) {
+            throw new \LogicException('The interrupted node state is unavailable.');
+        }
+        foreach ($snapshots as $id => $data) {
+            $executor = $executors[$id] ?? null;
+            if (!is_array($data) || $executor === null) {
+                throw new \LogicException('The interrupted node state does not match the current orchestrator.');
+            }
+            if ($executor instanceof Agent && !$executor->isInterrupted()) {
+                $executor->loadSnapshot(Snapshot::fromDict($data));
+            } elseif ($executor instanceof Graph || $executor instanceof Swarm) {
+                MultiAgentSnapshot::loadSnapshot($executor, Snapshot::fromDict($data));
+            }
+        }
     }
 
     public static function resultStatus(
@@ -93,6 +239,11 @@ final class ExecutionSupport
                     StopReason::Error,
                     StopReason::GuardrailIntervened,
                     StopReason::MaxTokens,
+                    StopReason::Refusal,
+                    StopReason::LimitTurns,
+                    StopReason::LimitTotalTokens,
+                    StopReason::LimitOutputTokens,
+                    StopReason::LimitStructuredOutputAttempts,
                     StopReason::StopSequence,
                     StopReason::ModelContextWindowExceeded,
                 ],
@@ -420,7 +571,7 @@ final class ExecutionSupport
     }
 
     /** Open one request for the graph or swarm and forward it to all members. */
-    public static function sharedRequestOptions(?InvokeOptions $options): InvokeOptions
+    public static function sharedRequestOptions(?InvokeOptions $options, ?InvocationContext $restoredContext = null): InvokeOptions
     {
         return new InvokeOptions(
             tools: $options?->tools,
@@ -431,7 +582,8 @@ final class ExecutionSupport
             useNativeStructuredOutput: $options->useNativeStructuredOutput ?? true,
             cancellationSignal: $options?->cancellationSignal,
             idempotencyToken: $options?->idempotencyToken,
-            invocationContext: InvocationContext::resolve($options?->limits, $options?->invocationContext),
+            invocationContext: $restoredContext !== null && $options?->invocationContext === null
+                ? $restoredContext : InvocationContext::resolve($options?->limits, $options?->invocationContext),
         );
     }
 

@@ -36,6 +36,7 @@ final class DefaultAgentBuilder
             systemPrompt: $spec->instructions ?? '',
             contextManager: $model instanceof Model && $model->isStateful() ? false : 'auto',
             name: $spec->name ?? 'subagent',
+            id: $spec->name ?? 'subagent',
             plugins: array_values(array_filter(
                 $parent->pluginRegistry()->all(),
                 static fn (object $plugin): bool => $plugin instanceof InterventionPlugin,

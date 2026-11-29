@@ -10,6 +10,8 @@ use Strands\Messages\Message;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Models\StructuredOutputRequest;
+use Strands\Support\Json;
+use Strands\Tools\Tool;
 use Strands\Tools\ToolChoice;
 use Strands\Types\SnapshotException;
 
@@ -25,6 +27,7 @@ final readonly class PendingInvocation
      *   one is replaying. An agent-stream middleware interrupt halts a whole pass, so resuming it
      *   means re-running that pass — either the resume-mode invocation that was in flight
      *   (`resumedFrom`) or the fresh-mode one rebuilt from `input`/`options` when there is none.
+     * @param list<string>|null $requiredToolSignatures
      */
     public function __construct(
         public string $stage,
@@ -41,6 +44,7 @@ final readonly class PendingInvocation
         public ?PendingInvocation $resumedFrom = null,
         public ?InvocationContext $invocationContext = null,
         public bool $structuredOutputRetry = false,
+        private ?array $requiredToolSignatures = null,
     ) {
     }
 
@@ -52,8 +56,10 @@ final readonly class PendingInvocation
     {
         $resumedFrom = $this->resumedFrom?->toArray();
         $schema = $this->options?->structuredOutputSchema;
+        $tools = $this->options?->tools;
+        $toolSignatures = $tools === null ? $this->requiredToolSignatures : self::toolSignatures($tools);
         if (
-            $this->options?->tools !== null || $this->structuredOutputRequest?->outputClass !== null ||
+            ($tools !== null && $toolSignatures === null) || $this->structuredOutputRequest?->outputClass !== null ||
             (is_string($schema) && !str_starts_with(ltrim($schema), '{')) ||
             !self::isPortable($this->invocationState) || !self::isPortable($this->structuredOutput) ||
             ($this->resumedFrom !== null && $resumedFrom === null)
@@ -92,6 +98,7 @@ final readonly class PendingInvocation
             'resumedFrom' => $resumedFrom,
             'invocationContext' => $this->invocationContext?->exportState(),
             'structuredOutputRetry' => $this->structuredOutputRetry,
+            'requiredToolSignatures' => $toolSignatures,
         ];
     }
 
@@ -118,6 +125,15 @@ final readonly class PendingInvocation
         $request = self::optionalArray($data['structuredOutputRequest'] ?? null);
         $resumedFrom = self::optionalArray($data['resumedFrom'] ?? null);
         $context = self::optionalArray($data['invocationContext'] ?? null);
+        $toolSignatures = $data['requiredToolSignatures'] ?? null;
+        if (
+            $toolSignatures !== null && (!is_array($toolSignatures) || !array_is_list($toolSignatures) || !array_all(
+                $toolSignatures,
+                static fn (mixed $signature): bool => is_string($signature),
+            ))
+        ) {
+            throw new SnapshotException('Invalid pending invocation tool signatures.');
+        }
 
         return new self(
             stage: $stage,
@@ -134,7 +150,57 @@ final readonly class PendingInvocation
             resumedFrom: $resumedFrom === null ? null : self::fromArray($resumedFrom),
             invocationContext: $context === null ? null : InvocationContext::restoreState($context),
             structuredOutputRetry: ($data['structuredOutputRetry'] ?? false) === true,
+            requiredToolSignatures: $toolSignatures,
         );
+    }
+
+    /**
+     * @internal
+     * @param list<Tool|callable|AgentBase|iterable<mixed>>|null $tools
+     */
+    public function bindRuntimeTools(?array $tools): self
+    {
+        if ($this->requiredToolSignatures !== null && ($tools === null || self::toolSignatures($tools) !== $this->requiredToolSignatures)) {
+            throw new \InvalidArgumentException('Supply the original tool specifications to resume this interrupted invocation.');
+        }
+        $resumedFrom = $this->resumedFrom?->bindRuntimeTools($tools);
+        if ($tools === null) {
+            return $this;
+        }
+
+        return new self(...array_replace(get_object_vars($this), [
+            'options' => new InvokeOptions(
+                tools: $tools,
+                toolChoice: $this->options?->toolChoice,
+                structuredOutputSchema: $this->options?->structuredOutputSchema,
+                invocationState: $this->invocationState,
+                structuredOutputPrompt: $this->options?->structuredOutputPrompt,
+                useNativeStructuredOutput: $this->options->useNativeStructuredOutput ?? true,
+                limits: $this->options?->limits,
+                cancellationSignal: $this->options?->cancellationSignal,
+                idempotencyToken: $this->options?->idempotencyToken,
+                invocationContext: $this->options?->invocationContext,
+            ),
+            'resumedFrom' => $resumedFrom,
+            'requiredToolSignatures' => null,
+        ]));
+    }
+
+    /**
+     * @param list<mixed> $tools
+     * @return list<string>|null
+     */
+    private static function toolSignatures(array $tools): ?array
+    {
+        $signatures = [];
+        foreach ($tools as $tool) {
+            if (!$tool instanceof Tool) {
+                return null;
+            }
+            $signatures[] = hash('sha256', Json::encode($tool->spec()));
+        }
+
+        return $signatures;
     }
 
     /**

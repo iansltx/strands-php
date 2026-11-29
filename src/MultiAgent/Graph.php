@@ -296,7 +296,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
-        $options = ExecutionSupport::sharedRequestOptions($options);
+        $responses = ExecutionSupport::interruptResponses($input);
         $invocationState =
             ExecutionSupport::mergeInvocationState($options, []);
 
@@ -308,12 +308,22 @@ final readonly class Graph implements MultiAgentOrchestrator
         yield $this->event("multiAgentBeforeInvocation", [
             "type" => "graph",
             "id" => $this->graphId,
-            "input" => ExecutionSupport::inputToText($input),
+            "input" => $responses === null ? ExecutionSupport::inputToText($input) : '',
             "restored" => $this->restoredState->payload() !== null,
             "invocationState" => $invocationState,
         ]);
 
-        $restored = $this->restoredState->consume();
+        $restored = $this->restoredState->payload();
+        if ($responses !== null) {
+            $restored ??= $this->serializeState();
+            ExecutionSupport::restoreInterruptedExecutors($this->nodes, $restored, $responses);
+        }
+        $this->restoredState->clear();
+        $savedContext = $restored['invocationContext'] ?? null;
+        $options = ExecutionSupport::sharedRequestOptions(
+            $options,
+            is_array($savedContext) ? InvocationContext::restoreState($savedContext) : null,
+        );
         if ($restored === null) {
             $this->latestRunState->clear();
             $this->nodeStatuses->exchangeArray([]);
@@ -323,7 +333,7 @@ final readonly class Graph implements MultiAgentOrchestrator
             $this->restoredSharedContext($restored) ??
             $this->initialSharedContext->copy();
         /** @var string|ContentBlock|list<ContentBlock|array<string, mixed>> $task */
-        $task = $this->restoredCurrentInput($restored, $input);
+        $task = $this->restoredCurrentInput($restored, $input, $responses !== null);
         $this->currentTask->offsetSet(0, $task);
 
         $results = $this->indexResults($history);
@@ -365,6 +375,10 @@ final readonly class Graph implements MultiAgentOrchestrator
         }
 
         $readyNodeIds = $this->initialReadyNodeIds($restored, $history);
+        if ($responses !== null) {
+            $history = array_values(array_filter($history, static fn (GraphNodeResult $node): bool =>
+                $node->status() !== MultiAgentStatus::Interrupted));
+        }
         $step = count($history);
 
         while ($readyNodeIds !== []) {
@@ -452,6 +466,7 @@ final readonly class Graph implements MultiAgentOrchestrator
                     $agent,
                     $nodeInput,
                     $options,
+                    isset($resumedInterrupted[$nodeId]) ? $responses : null,
                 );
                 foreach ($executionStream as $event) {
                     yield $this->event("multiAgentNodeStream", [
@@ -743,6 +758,9 @@ final readonly class Graph implements MultiAgentOrchestrator
             "interrupts" =>
                 $result?->interrupts() ??
                 $this->arrayList($restored["interrupts"] ?? []),
+            'executorSnapshots' => $result?->status() === MultiAgentStatus::Interrupted
+                ? ExecutionSupport::takeInterruptedSnapshots($this->nodes) : ($restored['executorSnapshots'] ?? []),
+            'invocationContext' => $result?->invocationContext?->exportState() ?? ($restored['invocationContext'] ?? null),
             "shared" => $shared,
             "reason" =>
                 $result?->failureReason() ??
@@ -930,27 +948,19 @@ final readonly class Graph implements MultiAgentOrchestrator
     private function restoredCurrentInput(
         ?array $payload,
         string|ContentBlock|array $input,
+        bool $hasResponses,
     ): string|ContentBlock|array {
         // An interrupted run resumes with the caller's response as the pending task,
         // mirroring upstream `resume(task)` applying the interrupt response to the
         // restored state rather than reusing the interrupted node's recorded output.
         if (
-            $payload !== null &&
+            !$hasResponses && $payload !== null &&
             $this->statusFromPayload($payload) === MultiAgentStatus::Interrupted
         ) {
             return $input;
         }
 
-        $currentInput = $payload["currentInput"] ?? null;
-        if (is_string($currentInput) || $currentInput instanceof ContentBlock) {
-            return $currentInput;
-        }
-        if (is_array($currentInput)) {
-            // Rehydrate the provider-neutral content blocks after a JSON session round trip.
-            return \Strands\Messages\Message::user(array_values($currentInput))->content;
-        }
-
-        return $input;
+        return ExecutionSupport::restoreInput($payload['currentInput'] ?? null, $hasResponses ? '' : $input);
     }
 
     /**

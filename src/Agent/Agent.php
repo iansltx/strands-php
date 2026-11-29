@@ -615,14 +615,16 @@ final class Agent implements AgentBase
 
     /**
      * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
+     * @param list<Tool|callable|AgentBase|iterable<mixed>>|null $tools Runtime invocation overrides for a restored turn.
      */
     public function resume(
         array $responses,
         ?CancellationSignal $cancellationSignal = null,
         ?InvocationContext $invocationContext = null,
+        ?array $tools = null,
     ): AgentResult {
-        return $this->finishSyncCall(function () use ($responses, $cancellationSignal, $invocationContext): AgentResult {
-            $stream = $this->streamResume($responses, $cancellationSignal, $invocationContext);
+        return $this->finishSyncCall(function () use ($responses, $cancellationSignal, $invocationContext, $tools): AgentResult {
+            $stream = $this->streamResume($responses, $cancellationSignal, $invocationContext, $tools);
             foreach ($stream as $_) {
             }
 
@@ -644,12 +646,14 @@ final class Agent implements AgentBase
 
     /**
      * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
+     * @param list<Tool|callable|AgentBase|iterable<mixed>>|null $tools Runtime invocation overrides for a restored turn.
      * @return Generator<int, object, mixed, AgentResult>
      */
     public function streamResume(
         array $responses,
         ?CancellationSignal $cancellationSignal = null,
         ?InvocationContext $invocationContext = null,
+        ?array $tools = null,
     ): Generator {
         if (!$this->interruptState->isActivated()) {
             throw new ConfigurationException('Agent is not waiting for interrupt responses.');
@@ -658,7 +662,7 @@ final class Agent implements AgentBase
             throw new ConfigurationException('This snapshot does not contain a portable interrupted invocation.');
         }
 
-        $pendingInvocation = $this->pendingInvocation;
+        $pendingInvocation = $this->pendingInvocation->bindRuntimeTools($tools);
         $begin = $this->openInvocation($pendingInvocation->options?->idempotencyToken);
         if ($begin->waitingOn instanceof InflightInvocation) {
             return $this->replayInvocation($begin->waitingOn);

@@ -58,6 +58,9 @@ final readonly class Swarm implements MultiAgentOrchestrator
 
     private LatestRunState $latestRunState;
 
+    /** @var \ArrayObject<int, string|ContentBlock|list<ContentBlock|array<string, mixed>>> */
+    private \ArrayObject $currentTask;
+
     /**
      * @param list<Agent|MultiAgentOrchestrator>|array<string, Agent|MultiAgentOrchestrator> $agents
      * @param (callable(SwarmMemberResult, SwarmContext): ?SwarmHandoff)|null $handoffDecider
@@ -197,6 +200,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         $this->injectCoordinationTools = $injectCoordinationTools;
         $this->restoredState = new RestoredMultiAgentState();
         $this->latestRunState = new LatestRunState();
+        $this->currentTask = new \ArrayObject();
 
         foreach ($plugins as $plugin) {
             if (!$plugin instanceof MultiAgentPlugin) {
@@ -278,7 +282,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
-        $options = ExecutionSupport::sharedRequestOptions($options);
+        $responses = ExecutionSupport::interruptResponses($input);
         // Lifecycle hooks run before the run consumes restored state, mirroring upstream
         // `5d5ffd2b`: the before-invocation event is dispatched before the orchestrator reads
         // its in-memory state, so a snapshot session manager restores the persisted state
@@ -287,11 +291,26 @@ final readonly class Swarm implements MultiAgentOrchestrator
         yield $this->event("multiAgentBeforeInvocation", [
             "type" => "swarm",
             "id" => $this->swarmId,
-            "input" => ExecutionSupport::inputToText($input),
+            "input" => $responses === null ? ExecutionSupport::inputToText($input) : '',
             "restored" => $this->restoredState->payload() !== null,
         ]);
 
-        $restored = $this->restoredState->consume();
+        $restored = $this->restoredState->payload();
+        if ($responses !== null) {
+            $restored ??= $this->serializeState();
+            if ($this->restoredFrontier($restored) === null) {
+                throw new \LogicException('The interrupted swarm member is unavailable.');
+            }
+            ExecutionSupport::restoreInterruptedExecutors($this->agents, $restored, $responses);
+            $input = ExecutionSupport::restoreInput($restored['currentInput'] ?? null, '');
+        }
+        $this->restoredState->clear();
+        $savedContext = $restored['invocationContext'] ?? null;
+        $options = ExecutionSupport::sharedRequestOptions(
+            $options,
+            is_array($savedContext) ? InvocationContext::restoreState($savedContext) : null,
+        );
+        $this->currentTask->offsetSet(0, $input);
         if ($restored === null) {
             $this->latestRunState->clear();
         }
@@ -436,7 +455,9 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 $agent,
                 $memberInput,
                 $memberOptions,
+                $responses,
             );
+            $responses = null;
             foreach ($executionStream as $event) {
                 yield $this->event("multiAgentNodeStream", [
                     "memberId" => $currentMemberId,
@@ -774,6 +795,11 @@ final readonly class Swarm implements MultiAgentOrchestrator
             "interrupts" =>
                 $result?->interrupts() ??
                 $this->arrayList($restored["interrupts"] ?? []),
+            'currentInput' => $this->currentTask->offsetExists(0)
+                ? $this->currentTask->offsetGet(0) : ($restored['currentInput'] ?? null),
+            'executorSnapshots' => $result?->status() === MultiAgentStatus::Interrupted
+                ? ExecutionSupport::takeInterruptedSnapshots($this->agents) : ($restored['executorSnapshots'] ?? []),
+            'invocationContext' => $result?->invocationContext?->exportState() ?? ($restored['invocationContext'] ?? null),
             "shared" => $shared,
             "reason" =>
                 $result?->failureReason() ??
@@ -809,6 +835,8 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 ),
             );
         }
+
+        $this->currentTask->exchangeArray([]);
 
         if (
             ($payload["readyMemberIds"] ?? null) === [] ||
