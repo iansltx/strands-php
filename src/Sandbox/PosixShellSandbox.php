@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Strands\Sandbox;
 
 use Generator;
+use Strands\Tools\Tool;
+use Strands\VendedTools\FileEditor;
+use Strands\VendedTools\Shell;
 
 /**
  * Shell-backed defaults for remote runtimes. Subclasses implement executeStreaming()
@@ -12,6 +15,17 @@ use Generator;
  */
 abstract class PosixShellSandbox extends AbstractSandbox
 {
+    /** @return list<Tool> */
+    protected function remoteTools(string $location, ?string $workingDirectory): array
+    {
+        $cwd = $workingDirectory === null ? '' : ' Working directory: ' . $workingDirectory . '.';
+
+        return [
+            FileEditor::forSandbox($this, FileEditor::DESCRIPTION . ' Files are ' . $location . '.'),
+            Shell::make($this, 'sandbox_shell', Shell::DESCRIPTION . ' Runs ' . $location . '.' . $cwd),
+        ];
+    }
+
     public function executeCodeStreaming(string $code, string $language, ?ExecuteOptions $options = null): Generator
     {
         PosixShell::validateLanguage($language);

@@ -6,6 +6,8 @@ namespace Strands\Tests\Unit;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Strands\Agent\Agent;
+use Strands\Agent\AgentConfig;
 use Strands\Agent\CancellationToken;
 use Strands\Sandbox\DockerSandbox;
 use Strands\Sandbox\DockerSandboxOptions;
@@ -31,6 +33,7 @@ use Strands\Sandbox\StreamProcessOptions;
 use Strands\Sandbox\StreamType;
 use Strands\Tests\Fixtures\CurrentSandboxRemoteLocalRunner;
 use Strands\Tests\Fixtures\CurrentSandboxRemoteRunner;
+use Strands\Tests\Fixtures\ScriptedModel;
 
 final class CurrentSandboxRemoteTest extends TestCase
 {
@@ -605,6 +608,50 @@ final class CurrentSandboxRemoteTest extends TestCase
             self::assertNotInstanceOf(SandboxTimeoutError::class, $error);
         }
         self::assertFileDoesNotExist($this->directory . '/should-not-exist');
+    }
+
+    #[DataProvider('backends')]
+    public function testRemoteAgentRegistersShellAndSandboxFileEditor(string $backend): void
+    {
+        $this->requirePosix();
+        $runner = new CurrentSandboxRemoteLocalRunner($this->directory);
+        $sandbox = $this->sandbox($backend, $runner, $this->directory);
+        $agent = new Agent(new AgentConfig(new ScriptedModel([]), sandbox: $sandbox));
+        self::assertContains('sandbox_file_editor', $agent->toolNames());
+        self::assertContains('sandbox_shell', $agent->toolNames());
+        $initialCalls = count($runner->calls);
+
+        $path = $this->directory . '/nested/notes';
+        $call = static fn (string $command, array $input = []): mixed =>
+            $agent->callTool('sandbox_file_editor', ['command' => $command, 'path' => $path] + $input);
+        self::assertSame('File created successfully at ' . $path . '.', $call('create', ['file_text' => "\talpha\nsame\nsame\n"]));
+        $view = $call('view', ['view_range' => [1, 1]]);
+        self::assertIsString($view);
+        self::assertStringContainsString("     1          alpha\n", $view);
+        self::assertSame("\talpha\nsame\nsame\n", file_get_contents($path));
+        self::assertSame('error', $agent->callToolResult('sandbox_file_editor', [
+            'command' => 'str_replace', 'path' => $path, 'old_str' => 'same', 'new_str' => 'lost',
+        ])->status);
+        self::assertSame("\talpha\nsame\nsame\n", file_get_contents($path));
+        $call('str_replace', ['old_str' => "\talpha", 'new_str' => "\tβ"]);
+        $call('insert', ['insert_line' => 1, 'new_str' => "\tinserted"]);
+        self::assertSame("\tβ\n\tinserted\nsame\nsame\n", file_get_contents($path));
+        self::assertSame('error', $agent->callToolResult('sandbox_file_editor', [
+            'command' => 'create', 'path' => $path, 'file_text' => 'would overwrite',
+        ])->status);
+        file_put_contents($this->directory . '/nested/.hidden', 'hidden');
+        mkdir($this->directory . '/nested/subdir');
+        file_put_contents($this->directory . '/nested/subdir/child', 'child file');
+        $listing = $agent->callTool('sandbox_file_editor', ['command' => 'view', 'path' => $this->directory . '/nested']);
+        self::assertIsString($listing);
+        self::assertStringContainsString("notes\n", $listing);
+        self::assertStringContainsString("subdir/child\n", $listing);
+        self::assertStringNotContainsString('.hidden', $listing);
+        self::assertSame(['output' => 'remote-shell', 'error' => '', 'exit_code' => 0], $agent->callTool('sandbox_shell', ['command' => 'printf remote-shell']));
+        foreach ($runner->calls as $entry) {
+            self::assertSame($backend, $entry['program']);
+        }
+        self::assertSame(0, $initialCalls);
     }
 
     private function sandbox(string $backend, ProcessRunner $runner, string $workingDir = '/work'): Sandbox

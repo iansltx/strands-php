@@ -29,6 +29,12 @@ final class SshSandbox extends PosixShellSandbox
         $this->workingDir = $options->workingDir;
     }
 
+    /** @inheritDoc */
+    public function getTools(): array
+    {
+        return $this->remoteTools(sprintf('on host "%s"', $this->host), $this->workingDir);
+    }
+
     public function executeStreaming(string $command, ?ExecuteOptions $options = null): Generator
     {
         $options ??= new ExecuteOptions();

@@ -27,6 +27,12 @@ final class DockerSandbox extends PosixShellSandbox
         $this->workingDir = $options->workingDir;
     }
 
+    /** @inheritDoc */
+    public function getTools(): array
+    {
+        return $this->remoteTools(sprintf('in Docker container "%s"', $this->container), $this->workingDir);
+    }
+
     public function executeStreaming(string $command, ?ExecuteOptions $options = null): Generator
     {
         $options ??= new ExecuteOptions();
