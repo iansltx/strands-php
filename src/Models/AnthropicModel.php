@@ -58,7 +58,7 @@ final class AnthropicModel extends Model
     ];
 
     private ClientInterface $client;
-    private string $apiKey;
+    private ?string $apiKey;
     private ?string $dropStaleThinkingModelId = null;
     private ?AwsHttpClient $bedrockClient = null;
     private ?string $bedrockEndpoint = null;
@@ -84,7 +84,7 @@ final class AnthropicModel extends Model
             if ($apiKey !== null) {
                 throw new ConfigurationException('Bedrock InvokeModel cannot use an Anthropic API key.');
             }
-            $this->apiKey = '';
+            $this->apiKey = null;
             $this->client = $client ?? $this->createHttpClient();
             $this->bedrockClient = new AwsHttpClient(
                 $this->client,
@@ -103,11 +103,11 @@ final class AnthropicModel extends Model
 
             return;
         }
-        $apiKey ??=
-            getenv("ANTHROPIC_API_KEY") !== false
-                ? (string) getenv("ANTHROPIC_API_KEY")
-                : null;
-        if ($apiKey === null || $apiKey === "") {
+        if ($apiKey === null && $client === null) {
+            $key = getenv('ANTHROPIC_API_KEY');
+            $apiKey = $key === false ? null : $key;
+        }
+        if ($apiKey === '' || ($apiKey === null && $client === null)) {
             throw new ConfigurationException(
                 "Anthropic API key must be provided or set in ANTHROPIC_API_KEY.",
             );
@@ -355,10 +355,12 @@ final class AnthropicModel extends Model
     private function headers(array $request = []): array
     {
         $headers = [
-            "x-api-key" => $this->apiKey,
             "anthropic-version" => $this->defaultApiVersion(),
             "content-type" => "application/json",
         ];
+        if ($this->apiKey !== null) {
+            $headers['x-api-key'] = $this->apiKey;
+        }
         $betas = $this->configArray("betas");
         if ($betas !== []) {
             $headers["anthropic-beta"] = implode(",", $betas);

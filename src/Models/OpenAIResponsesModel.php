@@ -33,9 +33,9 @@ final class OpenAIResponsesModel extends Model
     private const array CACHEABLE_INPUT_TYPES = ['input_text', 'input_image', 'input_file'];
 
     private ClientInterface $client;
-    private string $apiKey;
+    private ?string $apiKey;
     private ?BedrockMantleConfig $bedrockMantle = null;
-    private string $requestPath = "/v1/responses";
+    private string $requestPath = '/v1/responses';
     private ?string $rejectedReasoningModelId = null;
 
     /** @param array<string, mixed> $additionalConfig */
@@ -54,22 +54,18 @@ final class OpenAIResponsesModel extends Model
                 );
             }
             $this->bedrockMantle = $bedrockMantle;
-            $this->apiKey = "";
-            $this->requestPath =
-                BedrockMantle::basePath($modelId, $bedrockMantle->endpoint) .
-                "/responses";
-            $this->client =
-                $client ??
-                $this->createHttpClient(BedrockMantle::origin(BedrockMantle::region($bedrockMantle), $bedrockMantle->endpoint));
+            $this->apiKey = null;
+            $this->requestPath = BedrockMantle::basePath($modelId, $bedrockMantle->endpoint) . '/responses';
+            $this->client = $client ?? $this->createHttpClient(BedrockMantle::origin(BedrockMantle::region($bedrockMantle), $bedrockMantle->endpoint));
 
             return;
         }
 
-        $apiKey ??=
-            getenv("OPENAI_API_KEY") !== false
-                ? (string) getenv("OPENAI_API_KEY")
-                : null;
-        if ($apiKey === null || $apiKey === "") {
+        if ($apiKey === null && $client === null) {
+            $key = getenv('OPENAI_API_KEY');
+            $apiKey = $key === false ? null : $key;
+        }
+        if ($apiKey === '' || ($apiKey === null && $client === null)) {
             throw new ConfigurationException(
                 "OpenAI API key must be provided or set in OPENAI_API_KEY.",
             );
@@ -89,7 +85,7 @@ final class OpenAIResponsesModel extends Model
         return $this->openAIUsageProvider($this->client);
     }
 
-    private function bearerToken(): string
+    private function bearerToken(): ?string
     {
         if ($this->bedrockMantle instanceof BedrockMantleConfig) {
             return BedrockMantle::bearerToken($this->bedrockMantle);
@@ -110,7 +106,7 @@ final class OpenAIResponsesModel extends Model
         unset($config["stateful"]);
         parent::updateConfig($config);
         if ($this->bedrockMantle !== null && $this->modelId() !== null) {
-            $this->requestPath = BedrockMantle::basePath($this->modelId(), $this->bedrockMantle->endpoint) . "/responses";
+            $this->requestPath = BedrockMantle::basePath($this->modelId(), $this->bedrockMantle->endpoint) . '/responses';
         }
     }
 
@@ -168,18 +164,18 @@ final class OpenAIResponsesModel extends Model
     /** @param array<string, mixed> $body */
     private function requestWithReasoningFallback(array $body): ResponseInterface
     {
-        $options = [
-            'headers' => [
-                'Authorization' => 'Bearer ' . $this->bearerToken(),
-                'Content-Type' => 'application/json',
-            ],
-            'json' => $body,
-        ];
+        $headers = ['Content-Type' => 'application/json'];
+        $token = $this->bearerToken();
+        if ($token !== null) {
+            $headers['Authorization'] = 'Bearer ' . $token;
+        }
+        $options = ['headers' => $headers, 'json' => $body];
         if (($body['stream'] ?? false) === true) {
             $options['stream'] = true;
         }
+        $path = $this->requestPath;
         try {
-            return $this->client->request('POST', $this->requestPath, $options);
+            return $this->client->request('POST', $path, $options);
         } catch (ClientException $error) {
             $response = $error->getResponse();
             $input = $body['input'] ?? null;
@@ -198,7 +194,7 @@ final class OpenAIResponsesModel extends Model
             $this->rejectedReasoningModelId = is_string($body['model'] ?? null) ? $body['model'] : $this->modelId();
             $options['json']['input'] = $withoutReasoning;
 
-            return $this->client->request('POST', $this->requestPath, $options);
+            return $this->client->request('POST', $path, $options);
         }
     }
 

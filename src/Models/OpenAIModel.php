@@ -10,7 +10,6 @@ use Strands\Exceptions\ConfigurationException;
 final class OpenAIModel extends OpenAICompatibleModel
 {
     private ?BedrockMantleConfig $bedrockMantle = null;
-    private ?string $mantleBasePath = null;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -27,10 +26,6 @@ final class OpenAIModel extends OpenAICompatibleModel
                 );
             }
             $this->bedrockMantle = $bedrockMantle;
-            $this->mantleBasePath = BedrockMantle::basePath(
-                $modelId,
-                $bedrockMantle->endpoint,
-            );
             parent::__construct(
                 modelId: $modelId,
                 baseUri: BedrockMantle::origin(
@@ -45,11 +40,11 @@ final class OpenAIModel extends OpenAICompatibleModel
             return;
         }
 
-        $apiKey ??=
-            getenv("OPENAI_API_KEY") !== false
-                ? (string) getenv("OPENAI_API_KEY")
-                : null;
-        if ($apiKey === null || $apiKey === "") {
+        if ($apiKey === null && $client === null) {
+            $key = getenv('OPENAI_API_KEY');
+            $apiKey = $key === false ? null : $key;
+        }
+        if ($apiKey === '' || ($apiKey === null && $client === null)) {
             throw new ConfigurationException(
                 "OpenAI API key must be provided or set in OPENAI_API_KEY.",
             );
@@ -76,8 +71,8 @@ final class OpenAIModel extends OpenAICompatibleModel
 
     protected function path(): string
     {
-        if ($this->mantleBasePath !== null) {
-            return $this->mantleBasePath . "/chat/completions";
+        if ($this->bedrockMantle !== null) {
+            return BedrockMantle::basePath($this->modelId() ?? '', $this->bedrockMantle->endpoint) . '/chat/completions';
         }
 
         return parent::path();

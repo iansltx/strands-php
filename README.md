@@ -42,6 +42,8 @@ $result = $agent->invoke('What is 2 + 2?');
 echo $result->text();
 ```
 
+`OpenAIModel`, `OpenAIResponsesModel`, and `AnthropicModel` accept a configured Guzzle client via `client:`. The supplied client handles authentication when `apiKey:` is omitted.
+
 ## Vercel AI SDK models
 
 Install Node and a provider that implements Vercel's `LanguageModelV3`, such as `@ai-sdk/openai@3`. Create a trusted local module that exports the configured model. The Node provider inherits the application's environment for credentials.
