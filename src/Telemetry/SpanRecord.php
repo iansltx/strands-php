@@ -9,6 +9,7 @@ final readonly class SpanRecord implements \JsonSerializable
     /**
      * @param array<string, bool|int|float|string|null> $attributes
      * @param list<ExceptionEvent> $exceptions
+     * @param list<SpanEvent> $events
      */
     public function __construct(
         public string $name,
@@ -16,6 +17,8 @@ final readonly class SpanRecord implements \JsonSerializable
         public ?int $endedAt,
         public array $attributes = [],
         public array $exceptions = [],
+        public ?TelemetryContext $context = null,
+        public array $events = [],
     ) {
     }
 
@@ -31,7 +34,7 @@ final readonly class SpanRecord implements \JsonSerializable
     /** @return array<string, mixed> */
     public function toArray(): array
     {
-        return [
+        $data = [
             'name' => $this->name,
             'startedAt' => $this->startedAt,
             'endedAt' => $this->endedAt,
@@ -42,6 +45,18 @@ final readonly class SpanRecord implements \JsonSerializable
                 $this->exceptions,
             ),
         ];
+        if ($this->context !== null) {
+            $data['traceId'] = $this->context->traceId;
+            $data['spanId'] = $this->context->spanId;
+            if ($this->context->parentSpanId !== null) {
+                $data['parentSpanId'] = $this->context->parentSpanId;
+            }
+        }
+        if ($this->events !== []) {
+            $data['events'] = array_map(static fn (SpanEvent $event): array => $event->toArray(), $this->events);
+        }
+
+        return $data;
     }
 
     /** @return array<string, mixed> */

@@ -12,10 +12,14 @@ final readonly class TelemetryContext implements \JsonSerializable
         public string $spanId,
         public string $traceFlags = "01",
         public array $baggage = [],
+        public ?string $parentSpanId = null,
     ) {
         self::assertHex($this->traceId, 32, "traceId");
         self::assertHex($this->spanId, 16, "spanId");
         self::assertHex($this->traceFlags, 2, "traceFlags");
+        if ($this->parentSpanId !== null) {
+            self::assertHex($this->parentSpanId, 16, 'parentSpanId');
+        }
 
         foreach ($this->baggage as $key => $value) {
             if (preg_match('/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/D', $key) !== 1) {
@@ -32,12 +36,29 @@ final readonly class TelemetryContext implements \JsonSerializable
         ?string $spanId = null,
         string $traceFlags = "01",
         array $baggage = [],
+        ?string $parentSpanId = null,
     ): self {
         return new self(
             traceId: $traceId ?? bin2hex(random_bytes(16)),
             spanId: $spanId ?? bin2hex(random_bytes(8)),
             traceFlags: $traceFlags,
             baggage: $baggage,
+            parentSpanId: $parentSpanId,
+        );
+    }
+
+    /** @internal */
+    public static function childOf(?self $parent): self
+    {
+        if ($parent === null) {
+            return self::create();
+        }
+
+        return self::create(
+            traceId: $parent->traceId,
+            traceFlags: $parent->traceFlags,
+            baggage: $parent->baggage,
+            parentSpanId: $parent->spanId,
         );
     }
 

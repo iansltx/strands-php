@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Strands\Telemetry;
 
-final class ExportingSpan implements Span
+final class ExportingSpan implements EventSpan
 {
     /** @var array<string, bool|int|float|string|null> */
     private array $attributes;
 
     /** @var list<ExceptionEvent> */
     private array $exceptions = [];
+
+    /** @var list<SpanEvent> */
+    private array $events = [];
 
     private ?int $endedAt = null;
 
@@ -29,6 +32,7 @@ final class ExportingSpan implements Span
         callable $clock,
         private readonly TelemetryExporter $exporter,
         private readonly TelemetryResource $resource,
+        private readonly ?TelemetryContext $context = null,
     ) {
         $this->attributes = $attributes;
         $this->clock = \Closure::fromCallable($clock);
@@ -55,6 +59,16 @@ final class ExportingSpan implements Span
         $this->exceptions[] = ExceptionEvent::fromThrowable($exception);
     }
 
+    /** @param array<string, bool|int|float|string|null> $attributes */
+    public function addEvent(string $name, array $attributes = []): void
+    {
+        $this->assertOpen();
+        $this->events[] = new SpanEvent($name, ($this->clock)(), $attributes);
+        if ($this->delegate instanceof EventSpan) {
+            $this->delegate->addEvent($name, $attributes);
+        }
+    }
+
     public function end(): void
     {
         if ($this->endedAt !== null) {
@@ -71,6 +85,8 @@ final class ExportingSpan implements Span
                 endedAt: $this->endedAt,
                 attributes: $this->attributes,
                 exceptions: $this->exceptions,
+                context: $this->context,
+                events: $this->events,
             ),
             $this->resource,
         );

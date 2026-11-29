@@ -207,23 +207,37 @@ final class OtlpHttpTelemetryExporter implements TelemetryExporter
     /** @return array<string, mixed> */
     private function spanToOtlp(SpanRecord $span): array
     {
-        return [
+        $context = $span->context ?? TelemetryContext::create();
+        $payload = [
             "name" => $span->name,
+            "traceId" => $context->traceId,
+            "spanId" => $context->spanId,
+            "flags" => hexdec($context->traceFlags),
             "startTimeUnixNano" => (string) $span->startedAt,
             "endTimeUnixNano" => (string) ($span->endedAt ?? $span->startedAt),
             "attributes" => $this->attributesToOtlp($span->attributes),
-            "events" => array_map(
-                fn(ExceptionEvent $event): array => [
+            "events" => [
+                ...array_map(fn (SpanEvent $event): array => [
+                    "name" => $event->name,
+                    "timeUnixNano" => (string) $event->time,
+                    "attributes" => $this->attributesToOtlp($event->attributes),
+                ], $span->events),
+                ...array_map(fn (ExceptionEvent $event): array => [
                     "name" => "exception",
+                    "timeUnixNano" => (string) ($span->endedAt ?? $span->startedAt),
                     "attributes" => $this->attributesToOtlp([
                         "exception.type" => $event->class,
                         "exception.message" => $event->message,
                         "exception.code" => $event->code,
                     ]),
-                ],
-                $span->exceptions,
-            ),
+                ], $span->exceptions),
+            ],
         ];
+        if ($context->parentSpanId !== null) {
+            $payload['parentSpanId'] = $context->parentSpanId;
+        }
+
+        return $payload;
     }
 
     /** @return array<string, mixed> */

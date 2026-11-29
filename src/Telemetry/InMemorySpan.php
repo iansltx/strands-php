@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Strands\Telemetry;
 
-final class InMemorySpan implements Span
+final class InMemorySpan implements EventSpan
 {
     /** @var array<string, bool|int|float|string|null> */
     private array $attributes;
 
     /** @var list<ExceptionEvent> */
     private array $exceptions = [];
+
+    /** @var list<SpanEvent> */
+    private array $events = [];
 
     private ?int $endedAt = null;
 
@@ -31,6 +34,7 @@ final class InMemorySpan implements Span
         array $attributes,
         callable $clock,
         callable $onEnd,
+        private readonly ?TelemetryContext $context = null,
     ) {
         $this->attributes = $attributes;
         $this->clock = \Closure::fromCallable($clock);
@@ -56,6 +60,13 @@ final class InMemorySpan implements Span
         $this->exceptions[] = ExceptionEvent::fromThrowable($exception);
     }
 
+    /** @param array<string, bool|int|float|string|null> $attributes */
+    public function addEvent(string $name, array $attributes = []): void
+    {
+        $this->assertOpen();
+        $this->events[] = new SpanEvent($name, ($this->clock)(), $attributes);
+    }
+
     public function end(): void
     {
         if ($this->endedAt !== null) {
@@ -73,6 +84,8 @@ final class InMemorySpan implements Span
                 endedAt: $this->endedAt,
                 attributes: $this->attributes,
                 exceptions: $this->exceptions,
+                context: $this->context,
+                events: $this->events,
             ),
         );
     }
