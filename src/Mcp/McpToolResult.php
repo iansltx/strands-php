@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace Strands\Mcp;
 
 use Strands\Messages\ContentBlock;
+use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\Sandbox\Internal\Utf8Decoder;
+use Strands\Support\Media;
 
 final readonly class McpToolResult implements \JsonSerializable
 {
@@ -132,6 +135,10 @@ final readonly class McpToolResult implements \JsonSerializable
             return new JsonBlock($item["json"] ?? null);
         }
 
+        if ($type === 'image') {
+            return self::image($item['data'] ?? null, $item['mimeType'] ?? null) ?? new JsonBlock($item);
+        }
+
         if (
             $type === "resource" &&
             isset($item["resource"]) &&
@@ -153,8 +160,10 @@ final readonly class McpToolResult implements \JsonSerializable
             ) {
                 $decoded = base64_decode($blob, true);
 
-                return new TextBlock($decoded === false ? "" : $decoded);
+                return new TextBlock($decoded === false ? '' : (new Utf8Decoder())->decode($decoded, final: true));
             }
+
+            return self::image($blob, $mimeType) ?? new JsonBlock($item);
         }
 
         return new JsonBlock($item);
@@ -162,6 +171,7 @@ final readonly class McpToolResult implements \JsonSerializable
 
     private static function isTextualMimeType(string $mimeType): bool
     {
+        $mimeType = strtolower(trim(explode(';', $mimeType, 2)[0]));
         return str_starts_with($mimeType, "text/") ||
             in_array(
                 $mimeType,
@@ -176,5 +186,17 @@ final readonly class McpToolResult implements \JsonSerializable
             ) ||
             str_ends_with($mimeType, "+json") ||
             str_ends_with($mimeType, "+xml");
+    }
+
+    private static function image(mixed $encoded, mixed $mimeType): ?ImageBlock
+    {
+        if (!is_string($encoded) || !is_string($mimeType)) {
+            return null;
+        }
+        $mimeType = strtolower(trim(explode(';', $mimeType, 2)[0]));
+        $format = str_starts_with($mimeType, 'image/') ? Media::toMediaFormat($mimeType) : null;
+        $bytes = $format === null ? false : base64_decode($encoded, true);
+
+        return $format === null || $bytes === false ? null : new ImageBlock($format, ['bytes' => $bytes]);
     }
 }

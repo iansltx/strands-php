@@ -32,6 +32,9 @@ use Strands\Mcp\McpToolAdapter;
 use Strands\Mcp\McpTransport;
 use Strands\Mcp\StdioMcpTransport;
 use Strands\Mcp\TransportMcpClient;
+use Strands\Messages\ImageBlock;
+use Strands\Messages\JsonBlock;
+use Strands\Messages\TextBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Support\Json;
 use Strands\Tests\Fixtures\Events;
@@ -45,6 +48,32 @@ use function Amp\delay;
 
 final class CurrentMcpConnectionTest extends TestCase
 {
+    public function testToolResultsPreserveDirectAndEmbeddedImagesAcrossTheAdapter(): void
+    {
+        $first = "\x89PNG\r\n\x1a\n\xff";
+        $second = "\xff\xd8\xff\x00";
+        $unknown = ['type' => 'image', 'data' => 'YQ==', 'mimeType' => 'image/unsupported'];
+        $transport = new RecordingMcpTransport(['tools/call' => ['content' => [
+            ['type' => 'image', 'mimeType' => 'image/png', 'data' => base64_encode($first)],
+            ['type' => 'resource', 'resource' => ['uri' => 'test://jpg', 'mimeType' => 'image/jpeg', 'blob' => base64_encode($second)]],
+            ['type' => 'resource', 'resource' => ['uri' => 'test://text', 'mimeType' => 'application/json; charset=utf-8', 'blob' => 'e30=']],
+            $unknown,
+        ]]]);
+        $client = new TransportMcpClient($transport);
+        $adapter = McpToolAdapter::fromRemoteTool($client, new McpTool('render'));
+        $agent = new Agent(new AgentConfig(new ScriptedModel([]), tools: [$adapter]));
+
+        $result = $agent->callToolResult('render', []);
+
+        self::assertSame('success', $result->status);
+        self::assertEquals([
+            new ImageBlock('png', ['bytes' => $first]),
+            new ImageBlock('jpeg', ['bytes' => $second]),
+            new TextBlock('{}'),
+            new JsonBlock($unknown),
+        ], $result->content);
+    }
+
     public function testConcurrentWaitersShareTheHandshakeAndOneCanCancelIndependently(): void
     {
         $started = new DeferredFuture();
