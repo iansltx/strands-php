@@ -18,6 +18,7 @@ use PHPUnit\Framework\TestCase;
 use Strands\Models\CooperativeHttpHandler;
 
 use function Amp\async;
+use function Amp\delay;
 
 final class CurrentCooperativeHttpTest extends TestCase
 {
@@ -90,5 +91,35 @@ final class CurrentCooperativeHttpTest extends TestCase
             self::assertSame('schema rejected', (string) $error->getResponse()->getBody());
             self::assertSame('schema rejected', (string) $error->getResponse()->getBody());
         }
+    }
+
+    public function testResponseBodyOwnsTheTransferUntilReadOrClosed(): void
+    {
+        $owner = new DeferredFuture();
+        $amp = $this->createMock(DelegateHttpClient::class);
+        $amp->expects(self::once())->method('request')->willReturnCallback(static function (
+            Request $request,
+            Cancellation $cancellation,
+        ) use ($owner): Response {
+            $owner->complete($cancellation);
+            $chunks = static function () use ($cancellation): \Generator {
+                delay(0.01);
+                $cancellation->throwIfRequested();
+                yield 'still streaming';
+            };
+
+            return new Response('1.1', 200, null, [], new ReadableIterableStream($chunks()), $request);
+        });
+        $client = new Client(['handler' => HandlerStack::create(new CooperativeHttpHandler($amp)), 'proxy' => []]);
+        $body = $client->request('GET', 'https://model.example/response', ['stream' => true])->getBody();
+        $cancellation = $owner->getFuture()->await();
+        try {
+            self::assertSame('still streaming', $body->read(8_192));
+            self::assertInstanceOf(Cancellation::class, $cancellation);
+            self::assertFalse($cancellation->isRequested());
+        } finally {
+            $body->close();
+        }
+        self::assertTrue($cancellation->isRequested());
     }
 }

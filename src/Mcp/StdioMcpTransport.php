@@ -98,7 +98,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
                 'onProgress' => $options->onProgress,
             ];
             $this->writeFrame($process, [
-                'jsonrpc' => '2.0', 'id' => $id, 'method' => $method, 'params' => (object) $params,
+                'jsonrpc' => '2.0', 'id' => $id, 'method' => $method, 'params' => McpWireMessage::parameters($method, $params),
             ], $cancellation);
             try {
                 $message = $reply->getFuture()->await($cancellation);
@@ -139,7 +139,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
         }
 
         /** @var array<string, mixed> $result */
-        return $result;
+        return $method === 'server/discover' ? McpInitializeResult::withDiscoveredIdentity($result, $message) : $result;
     }
 
     public function notify(string $method, array $params = []): void

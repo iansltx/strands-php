@@ -23,6 +23,23 @@ final readonly class McpInitializeResult implements \JsonSerializable
         }
     }
 
+    /**
+     * @internal
+     * @param array<string, mixed> $result
+     * @param array<string, mixed> $message
+     * @return array<string, mixed>
+     */
+    public static function withDiscoveredIdentity(array $result, array $message): array
+    {
+        $meta = $result['_meta'] ?? $message['_meta'] ?? null;
+        $identity = is_array($meta) ? ($meta['io.modelcontextprotocol/serverInfo'] ?? null) : null;
+        if (!isset($result['serverInfo']) && is_array($identity)) {
+            $result['serverInfo'] = $identity;
+        }
+
+        return $result;
+    }
+
     /** @param array<string, mixed> $data */
     public static function fromArray(array $data): self
     {

@@ -9,6 +9,8 @@ use Strands\Tools\ToolName;
 
 final readonly class McpClientConfig
 {
+    public const string MODERN_PROTOCOL_VERSION = '2026-07-28';
+
     /**
      * The shared default for SEP-2322 multi round-trip input-required retries,
      * matching the official SDKs.
@@ -100,7 +102,7 @@ final readonly class McpClientConfig
         }
     }
 
-    /** @return array<string, mixed> */
+    /** @return array{protocolVersion: string, capabilities: array<string, mixed>, clientInfo: array<string, mixed>} */
     public function initializeParams(): array
     {
         $capabilities = $this->capabilities;

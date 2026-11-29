@@ -128,7 +128,7 @@ trait McpV2TaskMethods
     private function supportsV2Tasks(): bool
     {
         return $this->config->taskExecution !== null && !$this->legacySession &&
-            $this->initializeResult?->protocolVersion === '2026-07-28' &&
+            $this->initializeResult?->protocolVersion === McpClientConfig::MODERN_PROTOCOL_VERSION &&
             $this->advertisesTasksExtension($this->serverCapabilities());
     }
 
@@ -147,20 +147,6 @@ trait McpV2TaskMethods
             throw new \RuntimeException('SEP-2663 task operations require negotiated MCP protocol 2026-07-28 and the ' . self::TASKS_EXTENSION . ' extension.');
         }
         return $config;
-    }
-
-    /** @return array<string, mixed> */
-    private function taskMetadata(): array
-    {
-        $capabilities = $this->config->initializeParams()['capabilities'];
-        $extensions = $capabilities['extensions'] ?? [];
-        $extensions[self::TASKS_EXTENSION] = (object) [];
-        $capabilities['extensions'] = $extensions;
-        return [
-            'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
-            'io.modelcontextprotocol/clientInfo' => $this->config->clientInfo,
-            'io.modelcontextprotocol/clientCapabilities' => $capabilities,
-        ];
     }
 
     /**

@@ -87,7 +87,7 @@ final class CooperativeHttpHandler
         try {
             $response = $this->client->request($request, $cancellation->getCancellation());
             $body = ($options['stream'] ?? false) === true && $response->getStatus() < 400
-                ? new CooperativeResponseBody($response->getBody())
+                ? new CooperativeResponseBody($response->getBody(), $cancellation)
                 : $response->getBody()->buffer($cancellation->getCancellation());
         } catch (SocketException | TimeoutException $error) {
             throw new ConnectException($error->getMessage(), $original, $error);

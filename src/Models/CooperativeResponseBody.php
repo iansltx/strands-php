@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use Amp\ByteStream\ReadableStream;
+use Amp\Cancellation;
+use Amp\DeferredCancellation;
 use Psr\Http\Message\StreamInterface;
 
 /** @internal Presents a cooperative HTTP body to existing PSR response consumers. */
@@ -14,8 +16,10 @@ final class CooperativeResponseBody implements StreamInterface
     private int $position = 0;
     private bool $ended = false;
 
-    public function __construct(private readonly ReadableStream $body)
-    {
+    public function __construct(
+        private readonly ReadableStream $body,
+        private ?DeferredCancellation $transfer = null,
+    ) {
     }
 
     public function __toString(): string
@@ -32,6 +36,8 @@ final class CooperativeResponseBody implements StreamInterface
         $this->pending = '';
         $this->ended = true;
         $this->body->close();
+        $this->transfer?->cancel();
+        $this->transfer = null;
     }
 
     public function detach(): mixed
@@ -88,6 +94,11 @@ final class CooperativeResponseBody implements StreamInterface
 
     public function read(int $length): string
     {
+        return $this->readWithCancellation($length);
+    }
+
+    public function readWithCancellation(int $length, ?Cancellation $cancellation = null): string
+    {
         if ($length < 0) {
             throw new \InvalidArgumentException('The read length must be nonnegative.');
         }
@@ -95,9 +106,12 @@ final class CooperativeResponseBody implements StreamInterface
             return '';
         }
         while ($this->pending === '' && !$this->ended) {
-            $chunk = $this->body->read();
+            $chunk = $this->body->read($cancellation);
             $this->pending = $chunk ?? '';
             $this->ended = $chunk === null;
+        }
+        if ($this->ended) {
+            $this->transfer = null;
         }
         $result = substr($this->pending, 0, $length);
         $this->pending = substr($this->pending, strlen($result));

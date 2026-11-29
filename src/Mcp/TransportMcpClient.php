@@ -105,12 +105,12 @@ final class TransportMcpClient implements McpTaskClient
             try {
                 $discovered = $this->initializationRequest('server/discover', [], $deadline, $cancellation);
                 $versions = $discovered['supportedVersions'] ?? ($discovered['protocolVersions'] ?? []);
-                if (is_array($versions) && in_array('2026-07-28', $versions, true)) {
-                    $discovered['protocolVersion'] = '2026-07-28';
+                if (is_array($versions) && in_array(McpClientConfig::MODERN_PROTOCOL_VERSION, $versions, true)) {
+                    $discovered['protocolVersion'] = McpClientConfig::MODERN_PROTOCOL_VERSION;
                 }
-                $this->initializeResult = McpInitializeResult::fromArray($discovered);
-
-                return $this->initializeResult;
+                if ($versions === [] || ($discovered['protocolVersion'] ?? null) === McpClientConfig::MODERN_PROTOCOL_VERSION) {
+                    return McpInitializeResult::fromArray($discovered);
+                }
             } catch (McpProtocolException $exception) {
                 if (!in_array($exception->jsonRpcCode, [-32601, -32000], true)) {
                     throw $exception;
@@ -860,10 +860,13 @@ final class TransportMcpClient implements McpTaskClient
             );
         }
 
-        if ($this->supportsV2Tasks()) {
+        $modern = $method === 'server/discover' || (
+            !$this->legacySession && $this->initializeResult?->protocolVersion === McpClientConfig::MODERN_PROTOCOL_VERSION
+        );
+        if ($modern) {
             $params['_meta'] = array_replace(
                 is_array($params['_meta'] ?? null) ? $params['_meta'] : [],
-                $this->taskMetadata(),
+                $this->modernMetadata(),
             );
         }
 
@@ -898,6 +901,24 @@ final class TransportMcpClient implements McpTaskClient
 
             throw $exception;
         }
+    }
+
+    /** @return array<string, mixed> */
+    private function modernMetadata(): array
+    {
+        $capabilities = $this->config->initializeParams()['capabilities'];
+        if ($this->config->taskExecution !== null) {
+            $extensions = $capabilities['extensions'] ?? [];
+            $extensions = is_array($extensions) ? $extensions : [];
+            $extensions[self::TASKS_EXTENSION] = (object) [];
+            $capabilities['extensions'] = $extensions;
+        }
+
+        return [
+            'io.modelcontextprotocol/protocolVersion' => McpClientConfig::MODERN_PROTOCOL_VERSION,
+            'io.modelcontextprotocol/clientInfo' => $this->config->clientInfo,
+            'io.modelcontextprotocol/clientCapabilities' => (object) $capabilities,
+        ];
     }
 
     /**
