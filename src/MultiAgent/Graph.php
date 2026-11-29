@@ -382,12 +382,6 @@ final readonly class Graph implements MultiAgentOrchestrator
         $step = count($history);
 
         while ($readyNodeIds !== []) {
-            if ($step >= $this->maxSteps) {
-                throw new \RuntimeException(
-                    sprintf("Graph exceeded max steps (%d).", $this->maxSteps),
-                );
-            }
-
             if ($this->isOverallTimeoutExceeded($startedAt)) {
                 $reason = $this->overallTimeoutReason();
 
@@ -423,6 +417,20 @@ final readonly class Graph implements MultiAgentOrchestrator
             }
 
             foreach ($batch as $nodeId) {
+                if ($step >= $this->maxSteps) {
+                    $reason = sprintf('Graph exceeded max steps (%d).', $this->maxSteps);
+                    return yield from $this->finalize($this->buildResult(
+                        invocationContext: $options->invocationContext,
+                        history: $history,
+                        status: MultiAgentStatus::Failed,
+                        reason: $reason,
+                        shared: $shared,
+                        accumulatedUsage: $accumulatedUsage,
+                        accumulatedMetrics: $accumulatedMetrics,
+                        executionCount: $executionCount,
+                        executionTimeMs: $committedExecutionTime + $this->elapsedMilliseconds($startedAt),
+                    ));
+                }
                 if ($this->resetOnRevisit && isset($visited[$nodeId])) {
                     ExecutionSupport::restoreSnapshot(
                         $this->nodes[$nodeId],

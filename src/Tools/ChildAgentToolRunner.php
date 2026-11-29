@@ -15,6 +15,11 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\StopReason;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\MultiAgent\ExecutionSupport;
+use Strands\MultiAgent\Graph;
+use Strands\MultiAgent\MultiAgentSnapshot;
+use Strands\MultiAgent\MultiAgentStatus;
+use Strands\MultiAgent\Swarm;
 
 /** @internal */
 final readonly class ChildAgentToolRunner
@@ -102,18 +107,7 @@ final readonly class ChildAgentToolRunner
             $this->context->invocationState->replace($result->invocationState);
         }
         if ($result->stopReason === StopReason::Interrupt && $result->interrupts !== []) {
-            if ($state === null) {
-                throw new InterruptException($result->interrupts[0], array_slice($result->interrupts, 1));
-            }
-            if ($persistInterruptedTurn) {
-                $state->setChildTurn($this->scope, $child->takeSnapshot()->toDict());
-            }
-            $interrupts = array_map(fn (Interrupt $interrupt): Interrupt => new Interrupt(
-                $this->scope . $interrupt->id,
-                $interrupt->name,
-                $interrupt->reason,
-            ), $result->interrupts);
-            throw new InterruptException($interrupts[0], array_slice($interrupts, 1));
+            $this->suspend($result->interrupts, $state !== null && $persistInterruptedTurn ? $child->takeSnapshot() : null);
         }
 
         $state?->setChildTurn($this->scope, null);
@@ -131,6 +125,83 @@ final readonly class ChildAgentToolRunner
         return $error === null
             ? new ToolResultBlock($toolUse->toolUseId, 'success', $render($result))
             : $this->failed($error);
+    }
+
+    /** @return Generator<int, ToolStreamEvent, mixed, ToolResultBlock> */
+    public function runTeam(Graph|Swarm $team, string $task): Generator
+    {
+        $state = $this->context->interruptState;
+        $parentInterrupts = $this->scopedInterrupts();
+        $input = $task;
+        if ($parentInterrupts !== []) {
+            $saved = $state?->childTurn($this->scope);
+            if ($saved === null) {
+                return $this->failed($team->name() . ' could not restore its interrupted turn.');
+            }
+            MultiAgentSnapshot::loadSnapshot($team, Snapshot::fromDict($saved));
+            $pending = ExecutionSupport::interruptMap($team->serializeState()['interrupts'] ?? null);
+            if ($pending === []) {
+                return $this->failed($team->name() . ' has no pending turn to resume.');
+            }
+            $responses = [];
+            foreach ($parentInterrupts as $interrupt) {
+                $id = substr($interrupt->id, strlen($this->scope));
+                if (isset($pending[$id]) && $interrupt->response !== null) {
+                    $responses[$id] = $interrupt->response;
+                }
+            }
+            if ($responses === []) {
+                $this->suspend(array_values($pending), null);
+            }
+            $input = ExecutionSupport::interruptInput($responses);
+        }
+
+        $stream = $team->stream($input, new InvokeOptions(
+            invocationState: array_diff_key($this->context->invocationState->all(), ['request_state' => true]),
+            invocationContext: $this->context->invocationContext,
+        ));
+        $toolUse = $this->context->toolUse;
+        foreach ($stream as $event) {
+            yield new ToolStreamEvent(['toolUse' => $toolUse->toArray()['toolUse'], 'event' => $event]);
+        }
+        $result = $stream->getReturn();
+        $interrupts = array_values(ExecutionSupport::interruptMap($result->interrupts()));
+        if ($result->status() === MultiAgentStatus::Interrupted && $interrupts !== []) {
+            $this->suspend($interrupts, $state === null ? null : MultiAgentSnapshot::takeSnapshot($team));
+        }
+        $state?->setChildTurn($this->scope, null);
+
+        $outputs = [];
+        foreach ($result->nodeResults() as $node) {
+            if ($node->text() !== '') {
+                $outputs[$node->nodeId()] = $node->nodeId() . ': ' . $node->text();
+            }
+        }
+        $text = implode("\n", $outputs);
+        if ($result->status() !== MultiAgentStatus::Completed) {
+            $reason = $result->failureReason() ?? 'status=' . $result->status()->value;
+            return $this->failed(sprintf("%s stopped before completing (%s).\nPartial output:\n%s", $team->name(), $reason, $text));
+        }
+
+        return new ToolResultBlock($toolUse->toolUseId, 'success', [new TextBlock($text)]);
+    }
+
+    /** @param non-empty-list<Interrupt> $interrupts */
+    private function suspend(array $interrupts, ?Snapshot $snapshot): never
+    {
+        $state = $this->context->interruptState;
+        if ($state !== null) {
+            if ($snapshot !== null) {
+                $state->setChildTurn($this->scope, $snapshot->toDict());
+            }
+            $interrupts = array_map(fn (Interrupt $interrupt): Interrupt => new Interrupt(
+                $this->scope . $interrupt->id,
+                $interrupt->name,
+                $interrupt->reason,
+            ), $interrupts);
+        }
+
+        throw new InterruptException($interrupts[0], array_slice($interrupts, 1));
     }
 
     public function failed(string $message): ToolResultBlock

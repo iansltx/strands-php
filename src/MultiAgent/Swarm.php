@@ -84,7 +84,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         int $repetitiveHandoffMinUniqueAgents = 0,
         ?SharedContext $sharedContext = null,
         bool $injectCoordinationTools = true,
-        ?int $maxHandoffs = null,
+        private ?int $maxHandoffs = null,
         ?int $maxIterations = null,
         array $plugins = [],
         private readonly ?SnapshotSessionManager $sessionManager = null,
@@ -117,6 +117,9 @@ final readonly class Swarm implements MultiAgentOrchestrator
         $overallTimeout ??= $executionTimeout;
         $this->assertTimeout($nodeTimeout, "Swarm node timeout");
         $this->assertTimeout($overallTimeout, "Swarm overall timeout");
+        if ($maxHandoffs !== null && $maxHandoffs < 1) {
+            throw new \InvalidArgumentException('Swarm max handoffs must be greater than zero.');
+        }
         $this->assertNonNegative(
             $repetitiveHandoffDetectionWindow,
             "Swarm repetitive handoff detection window",
@@ -623,6 +626,19 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 );
             }
 
+            if ($this->maxHandoffs !== null && count($handoffs) >= $this->maxHandoffs) {
+                return yield from $this->finish(
+                    $history,
+                    $sharedOutputs,
+                    $handoffs,
+                    MultiAgentStatus::Failed,
+                    sprintf('Max handoffs reached: %d', $this->maxHandoffs),
+                    $shared,
+                    $accounting,
+                    $startedAt,
+                    $options->invocationContext,
+                );
+            }
             $handoffs[] = $handoff;
             $previousHandoff = $handoff;
             yield $this->event("multiAgentHandoff", [
