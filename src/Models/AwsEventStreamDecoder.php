@@ -56,11 +56,23 @@ final class AwsEventStreamDecoder
         $offset = 0;
         $length = strlen($body);
         while ($offset < $length) {
-            $encoded = self::eventAt($body, $offset);
+            $encoded = self::decodeEvent(self::frameAt($body, $offset));
             if ($encoded !== null) {
                 yield $encoded;
             }
         }
+    }
+
+    /** Consume one complete frame while retaining a partially received frame for the next read. */
+    public static function takeFrame(string &$buffer): ?AwsEventStreamFrame
+    {
+        $offset = 0;
+        $frame = self::frameAt($buffer, $offset, allowIncomplete: true);
+        if ($frame !== null) {
+            $buffer = substr($buffer, $offset);
+        }
+
+        return $frame;
     }
 
     private static function looksLike(string $body): bool
@@ -78,23 +90,33 @@ final class AwsEventStreamDecoder
         return self::uint32($body, 8) === self::crc32(substr($body, 0, 8));
     }
 
-    private static function eventAt(string $body, int &$offset): ?string
+    /** @return ($allowIncomplete is true ? AwsEventStreamFrame|null : AwsEventStreamFrame) */
+    private static function frameAt(string $body, int &$offset, bool $allowIncomplete = false): ?AwsEventStreamFrame
     {
         $remaining = strlen($body) - $offset;
         if ($remaining < 12) {
+            if ($allowIncomplete) {
+                return null;
+            }
             throw new ModelException("Truncated AWS event stream prelude.");
         }
 
         $total = self::uint32($body, $offset);
         $headersLength = self::uint32($body, $offset + 4);
         $preludeCrc = self::uint32($body, $offset + 8);
-        if ($total < 16 || $headersLength > $total - 16) {
+        if (
+            $total < 16 || $headersLength > $total - 16 || $headersLength > AwsEventStreamFrame::MAX_HEADER_BYTES
+            || $total - $headersLength - 16 > AwsEventStreamFrame::MAX_PAYLOAD_BYTES
+        ) {
             throw new ModelException("Invalid AWS event stream frame length.");
         }
         if ($preludeCrc !== self::crc32(substr($body, $offset, 8))) {
             throw new ModelException("Invalid AWS event stream prelude checksum.");
         }
         if ($remaining < $total) {
+            if ($allowIncomplete) {
+                return null;
+            }
             throw new ModelException("Truncated AWS event stream frame.");
         }
 
@@ -108,7 +130,7 @@ final class AwsEventStreamDecoder
         $payload = substr($frame, 12 + $headersLength, $total - $headersLength - 16);
         $offset += $total;
 
-        return self::bedrockEvent($headers, $payload);
+        return new AwsEventStreamFrame($headers, $payload);
     }
 
     /**
@@ -193,11 +215,10 @@ final class AwsEventStreamDecoder
         }
     }
 
-    /**
-     * @param array<string, bool|int|string> $headers
-     */
-    private static function bedrockEvent(array $headers, string $payload): ?string
+    public static function decodeEvent(AwsEventStreamFrame $frame): ?string
     {
+        $headers = $frame->headers;
+        $payload = $frame->payload;
         $messageType = $headers[":message-type"] ?? "event";
         if ($messageType === "exception" || $messageType === "error") {
             self::throwServiceError($headers, $payload);
