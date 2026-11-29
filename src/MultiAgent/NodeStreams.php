@@ -19,7 +19,7 @@ use Strands\Runtime\TaskPool;
 use Strands\Telemetry\CurrentContext;
 
 /** @internal Owns a batch of independently progressing child streams. */
-final class GraphBatch
+final class NodeStreams
 {
     /**
      * @param array<string, Closure(CancellationSignal): Generator<int, object, mixed, AgentResult|MultiAgentRunResult>> $nodes
@@ -41,7 +41,7 @@ final class GraphBatch
                 $pool->spawn(static function (Cancellation $scope) use ($node, $nodeId, $queue, $nodeTimeout, $abort, $trace, &$remaining): void {
                     try {
                         $run = new CompositeCancellation($scope, $abort);
-                        $result = CurrentContext::run($trace, static fn (): GraphNodeExecution => self::execute($node, $nodeTimeout, $run, static function (object $event) use ($queue, $nodeId): void {
+                        $result = CurrentContext::run($trace, static fn (): NodeExecution => self::execute($node, $nodeTimeout, $run, static function (object $event) use ($queue, $nodeId): void {
                             $queue->push([$nodeId, $event]);
                         }));
                         if (!$run->isRequested()) {
@@ -73,7 +73,7 @@ final class GraphBatch
      * @param Closure(CancellationSignal): Generator<int, object, mixed, AgentResult|MultiAgentRunResult> $node
      * @param Closure(object): void $publish
      */
-    private static function execute(Closure $node, ?float $nodeTimeout, Cancellation $run, Closure $publish): GraphNodeExecution
+    private static function execute(Closure $node, ?float $nodeTimeout, Cancellation $run, Closure $publish): NodeExecution
     {
         $start = hrtime(true);
         $deadline = $nodeTimeout === null ? null : new ExecutionDeadline($nodeTimeout);
@@ -100,6 +100,6 @@ final class GraphBatch
 
         $seconds = (hrtime(true) - $start) / 1_000_000_000;
 
-        return new GraphNodeExecution($result, $seconds, $nodeTimeout !== null && $seconds >= $nodeTimeout, $error);
+        return new NodeExecution($result, $seconds, $nodeTimeout !== null && $seconds >= $nodeTimeout, $error);
     }
 }

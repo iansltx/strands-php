@@ -26,11 +26,12 @@ use Strands\MultiAgent\ExecutionSupport;
 use Strands\MultiAgent\GraphBuilder;
 use Strands\MultiAgent\MultiAgentEvent;
 use Strands\MultiAgent\MultiAgentStatus;
+use Strands\MultiAgent\Swarm;
 use Strands\Runtime\CancellationBridge;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
 
-final class CurrentConcurrentGraphTest extends TestCase
+final class CurrentMultiAgentRuntimeTest extends TestCase
 {
     public function testFastSiblingStreamsAndFinishesWhileTheFirstIsWaiting(): void
     {
@@ -70,16 +71,19 @@ final class CurrentConcurrentGraphTest extends TestCase
         self::assertSame(6, $result->accumulatedUsage()->inputTokens);
     }
 
-    /** @return iterable<string, array{string, string}> */
+    /** @return iterable<string, array{bool, string, string}> */
     public static function terminationModes(): iterable
     {
-        yield 'node deadline' => ['node', 'Node "waiting" execution timed out'];
-        yield 'whole graph deadline' => ['overall', 'Graph execution timed out'];
-        yield 'external abort' => ['cancel', 'Graph execution cancelled'];
+        yield 'graph node deadline' => [false, 'node', 'Node "waiting" execution timed out'];
+        yield 'whole graph deadline' => [false, 'overall', 'Graph execution timed out'];
+        yield 'external graph abort' => [false, 'cancel', 'Graph execution cancelled'];
+        yield 'swarm member deadline' => [true, 'node', 'Swarm member "waiting" execution timed out'];
+        yield 'whole swarm deadline' => [true, 'overall', 'Swarm execution timed out'];
+        yield 'external swarm abort' => [true, 'cancel', 'Swarm execution cancelled'];
     }
 
     #[DataProvider('terminationModes')]
-    public function testDeadlinesAndCancellationCloseAStillWaitingChild(string $mode, string $expectedReason): void
+    public function testDeadlinesAndCancellationCloseAStillWaitingChild(bool $swarm, string $mode, string $expectedReason): void
     {
         /** @var DeferredFuture<null> $unresolved */
         $unresolved = new DeferredFuture();
@@ -88,19 +92,22 @@ final class CurrentConcurrentGraphTest extends TestCase
             self::waitFor($unresolved, $signal);
             $cancelled = $signal?->isCancelled() ?? false;
         });
-        $builder = GraphBuilder::create()->addNode('waiting', $agent);
         $token = new CancellationToken();
-        $timer = null;
-        if ($mode === 'node') {
-            $builder->nodeTimeout(0.03);
-        } elseif ($mode === 'overall') {
-            $builder->overallTimeout(0.03);
+        $timer = $mode === 'cancel' ? EventLoop::delay(0.03, $token->cancel(...)) : null;
+        if ($swarm) {
+            $orchestrator = new Swarm(['waiting' => $agent], nodeTimeout: $mode === 'node' ? 0.03 : null, overallTimeout: $mode === 'overall' ? 0.03 : null);
         } else {
-            $timer = EventLoop::delay(0.03, $token->cancel(...));
+            $builder = GraphBuilder::create()->addNode('waiting', $agent);
+            if ($mode === 'node') {
+                $builder->nodeTimeout(0.03);
+            } elseif ($mode === 'overall') {
+                $builder->overallTimeout(0.03);
+            }
+            $orchestrator = $builder->build();
         }
 
         try {
-            $result = $builder->build()->run('wait', new InvokeOptions(cancellationSignal: $token));
+            $result = $orchestrator->run('wait', new InvokeOptions(cancellationSignal: $token));
             self::assertSame(MultiAgentStatus::Failed, $result->status());
             self::assertStringContainsString($expectedReason, $result->failureReason() ?? '');
             self::assertTrue($cancelled);

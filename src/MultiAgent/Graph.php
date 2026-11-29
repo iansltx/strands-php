@@ -501,10 +501,10 @@ final readonly class Graph implements MultiAgentOrchestrator
                 };
             }
 
-            $batchStream = GraphBatch::stream($workers, $this->nodeTimeout, $abort);
+            $batchStream = NodeStreams::stream($workers, $this->nodeTimeout, $abort);
             try {
                 foreach ($batchStream as $nodeId => $outcome) {
-                    if (!$outcome instanceof GraphNodeExecution) {
+                    if (!$outcome instanceof NodeExecution) {
                         yield $this->event('multiAgentNodeStream', ['nodeId' => $nodeId, 'event' => $outcome]);
                         continue;
                     }

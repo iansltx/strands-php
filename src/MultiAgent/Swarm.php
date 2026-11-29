@@ -4,12 +4,19 @@ declare(strict_types=1);
 
 namespace Strands\MultiAgent;
 
+use Amp\Cancellation;
+use Amp\CancelledException;
+use Amp\CompositeCancellation;
+use Amp\NullCancellation;
 use Generator;
 use Strands\Agent\Agent;
+use Strands\Agent\CancellationSignal;
 use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Snapshot;
 use Strands\Messages\ContentBlock;
+use Strands\Runtime\CancellationBridge;
+use Strands\Runtime\ExecutionDeadline;
 use Strands\Session\SnapshotSessionManager;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\ToolContext;
@@ -361,6 +368,12 @@ final readonly class Swarm implements MultiAgentOrchestrator
         }
         $startedAt = microtime(true);
         $accounting = AccountingSnapshot::fromArray($restored);
+        $deadline = $this->overallTimeout === null ? null : new ExecutionDeadline($this->overallTimeout);
+        $caller = $options->cancellationSignal === null ? null : new CancellationBridge($options->cancellationSignal);
+        $abort = new CompositeCancellation(
+            $deadline?->cancellation() ?? new NullCancellation(),
+            $caller?->cancellation() ?? new NullCancellation(),
+        );
 
         for ($step = count($history); $step < $this->maxSteps; $step++) {
             $reason = $this->repetitiveHandoffReason($history);
@@ -381,12 +394,16 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 );
             }
 
-            if (
-                $history !== [] &&
-                $this->isOverallTimeoutExceeded($startedAt)
-            ) {
-                $reason = $this->overallTimeoutReason();
-
+            $reason = $this->cancellationReason($abort, $options->cancellationSignal, $startedAt);
+            if ($reason !== null) {
+                if ($history === []) {
+                    $history[] = new SwarmMemberResult(
+                        $currentMemberId,
+                        $this->agents[$currentMemberId],
+                        ExecutionSupport::syntheticAgentResult($reason, MultiAgentStatus::Failed),
+                        MultiAgentStatus::Failed,
+                    );
+                }
                 return yield from $this->finish(
                     $history,
                     $sharedOutputs,
@@ -397,7 +414,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $accounting,
                     $startedAt,
                     $options->invocationContext,
-                    $this->event("multiAgentTimeout", [
+                    $this->event($options->cancellationSignal?->isCancelled() ? 'multiAgentCancelled' : 'multiAgentTimeout', [
                         "scope" => "overall",
                         "reason" => $reason,
                     ]),
@@ -438,7 +455,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                         $requestedHandoff,
                     )
                     : [],
-            );
+            ) ?? $options;
 
             yield $this->event("multiAgentBeforeNode", [
                 "memberId" => $currentMemberId,
@@ -453,31 +470,42 @@ final readonly class Swarm implements MultiAgentOrchestrator
             ]);
 
             $beforeAccounting = AccountingSnapshot::before($agent);
-            $nodeStartedAt = microtime(true);
-            $executionStream = ExecutionSupport::stream(
-                $agent,
-                $memberInput,
-                $memberOptions,
-                $responses,
-            );
+            $memberResponses = $responses;
             $responses = null;
-            foreach ($executionStream as $event) {
-                yield $this->event("multiAgentNodeStream", [
-                    "memberId" => $currentMemberId,
-                    "nodeId" => $currentMemberId,
-                    "event" => $event,
-                ]);
+            $worker = static function (CancellationSignal $signal) use ($agent, $memberInput, $memberOptions, $memberResponses): Generator {
+                return yield from ExecutionSupport::stream($agent, $memberInput, $memberOptions->withCancellationSignal($signal), $memberResponses);
+            };
+            $executionStream = NodeStreams::stream([$currentMemberId => $worker], $this->nodeTimeout, $abort);
+            $outcome = null;
+            try {
+                foreach ($executionStream as $event) {
+                    if ($event instanceof NodeExecution) {
+                        $outcome = $event;
+                        continue;
+                    }
+                    yield $this->event('multiAgentNodeStream', [
+                        'memberId' => $currentMemberId, 'nodeId' => $currentMemberId, 'event' => $event,
+                    ]);
+                }
+            } catch (CancelledException $error) {
+                if ($this->cancellationReason($abort, $options->cancellationSignal, $startedAt) === null) {
+                    throw $error;
+                }
+            } finally {
+                unset($executionStream);
             }
 
-            $execution = $executionStream->getReturn();
-            $accounting = $accounting->plus(AccountingSnapshot::fromResult($execution, $beforeAccounting));
-            $elapsed = microtime(true) - $nodeStartedAt;
-            $status = ExecutionSupport::resultStatus($execution);
-            $reason = null;
-            if ($this->isNodeTimeoutExceeded($elapsed)) {
-                $status = MultiAgentStatus::Failed;
-                $reason = $this->nodeTimeoutReason($currentMemberId);
+            $overallReason = $this->cancellationReason($abort, $options->cancellationSignal, $startedAt);
+            $reason = $overallReason ?? ($outcome?->timedOut ? $this->nodeTimeoutReason($currentMemberId) : null);
+            $elapsed = $outcome->seconds ?? microtime(true) - $startedAt;
+            $execution = $outcome?->result;
+            if ($execution !== null) {
+                $accounting = $accounting->plus(AccountingSnapshot::fromResult($execution, $beforeAccounting));
+            } elseif ($reason === null) {
+                throw $outcome->error ?? new \RuntimeException(sprintf('Swarm member "%s" ended without a result.', $currentMemberId));
             }
+            $execution ??= ExecutionSupport::syntheticAgentResult($reason ?? '', MultiAgentStatus::Failed);
+            $status = $reason === null ? ExecutionSupport::resultStatus($execution) : MultiAgentStatus::Failed;
 
             $memberResult = new SwarmMemberResult(
                 memberId: $currentMemberId,
@@ -525,6 +553,9 @@ final readonly class Swarm implements MultiAgentOrchestrator
             ]);
 
             if ($reason !== null) {
+                $detail = $overallReason === null
+                    ? $this->event('multiAgentNodeTimeout', ['memberId' => $currentMemberId, 'nodeId' => $currentMemberId, 'reason' => $reason])
+                    : $this->event($options->cancellationSignal?->isCancelled() ? 'multiAgentCancelled' : 'multiAgentTimeout', ['scope' => 'overall', 'reason' => $reason]);
                 return yield from $this->finish(
                     $history,
                     $sharedOutputs,
@@ -535,11 +566,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $accounting,
                     $startedAt,
                     $options->invocationContext,
-                    $this->event("multiAgentNodeTimeout", [
-                        "memberId" => $currentMemberId,
-                        "nodeId" => $currentMemberId,
-                        "reason" => $reason,
-                    ]),
+                    $detail,
                 );
             }
 
@@ -569,9 +596,8 @@ final readonly class Swarm implements MultiAgentOrchestrator
                 );
             }
 
-            if ($this->isOverallTimeoutExceeded($startedAt)) {
-                $reason = $this->overallTimeoutReason();
-
+            $reason = $this->cancellationReason($abort, $options->cancellationSignal, $startedAt);
+            if ($reason !== null) {
                 return yield from $this->finish(
                     $history,
                     $sharedOutputs,
@@ -582,7 +608,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
                     $accounting,
                     $startedAt,
                     $options->invocationContext,
-                    $this->event("multiAgentTimeout", [
+                    $this->event($options->cancellationSignal?->isCancelled() ? 'multiAgentCancelled' : 'multiAgentTimeout', [
                         "scope" => "overall",
                         "reason" => $reason,
                     ]),
@@ -1556,15 +1582,17 @@ final readonly class Swarm implements MultiAgentOrchestrator
             : "agent";
     }
 
-    private function isNodeTimeoutExceeded(float $elapsed): bool
+    /** @phpstan-impure */
+    private function cancellationReason(Cancellation $abort, ?CancellationSignal $caller, float $startedAt): ?string
     {
-        return $this->nodeTimeout !== null && $elapsed > $this->nodeTimeout;
-    }
+        if ($caller?->isCancelled()) {
+            return 'Swarm execution cancelled.';
+        }
+        if ($abort->isRequested() || ($this->overallTimeout !== null && microtime(true) - $startedAt > $this->overallTimeout)) {
+            return $this->overallTimeoutReason();
+        }
 
-    private function isOverallTimeoutExceeded(float $startedAt): bool
-    {
-        return $this->overallTimeout !== null &&
-            microtime(true) - $startedAt > $this->overallTimeout;
+        return null;
     }
 
     private function nodeTimeoutReason(string $memberId): string
@@ -1586,7 +1614,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
 
     private function assertTimeout(?float $timeout, string $label): void
     {
-        if ($timeout !== null && $timeout <= 0.0) {
+        if ($timeout !== null && (!is_finite($timeout) || $timeout <= 0.0)) {
             throw new \InvalidArgumentException(
                 sprintf("%s must be greater than zero.", $label),
             );

@@ -6,8 +6,8 @@ namespace Strands\MultiAgent;
 
 use Strands\Agent\AgentResult;
 
-/** @internal Terminal result of one concurrent graph node stream. */
-final readonly class GraphNodeExecution
+/** @internal Terminal result of a node stream. */
+final readonly class NodeExecution
 {
     public function __construct(
         public AgentResult|MultiAgentRunResult|null $result,
