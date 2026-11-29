@@ -11,6 +11,7 @@ use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\ContextManager\ContextManagerConfig;
 use Strands\ContextManager\StashConfig;
 use Strands\Harness\Internal\McpServers;
+use Strands\Harness\Tools\WebFetch;
 use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
@@ -35,7 +36,6 @@ use Strands\VendedTools\Edit;
 use Strands\VendedTools\Read;
 use Strands\VendedTools\Shell;
 use Strands\VendedTools\Subagent;
-use Strands\VendedTools\WebFetch;
 use Strands\VendedTools\Write;
 
 final class Harness
@@ -57,12 +57,21 @@ final class Harness
         $values = $options->toArray();
         $selection = self::toolSelection($values['builtinTools'] ?? null);
         $modelSpec = (string) $values['model'];
+        $main = $model ?? $modelSpec;
+        $cooperativeHttp = ($values['backgroundTasks'] ?? true) !== false;
         $model ??= ModelResolver::resolve(
             $modelSpec,
             effort: (string) $values['effort'],
             webSearch: $selection['web_search'] !== false,
             caching: ($values['caching'] ?? true) !== false,
-            cooperativeHttp: ($values['backgroundTasks'] ?? true) !== false,
+            cooperativeHttp: $cooperativeHttp,
+        );
+        $webFetch = $selection['web_fetch'];
+        $configuredAnalyst = $webFetch instanceof \stdClass ? ($webFetch->model ?? null) : null;
+        $webFetchModel = $webFetch === false ? null : ModelResolver::resolveWebFetch(
+            $main,
+            is_string($configuredAnalyst) ? $configuredAnalyst : null,
+            $cooperativeHttp,
         );
         $servers = $values['mcpServers'] ?? null;
         $mcp = is_string($servers) || $servers instanceof \stdClass ? McpServers::load($servers) : [];
@@ -75,6 +84,7 @@ final class Harness
             $plugins,
             $sandbox ?? new NotASandboxLocalEnvironment(),
             $storage,
+            webFetchModel: $webFetchModel,
         );
     }
 
@@ -93,10 +103,11 @@ final class Harness
         Sandbox $sandbox,
         ?Storage $storage = null,
         ?AgentSpec $child = null,
+        ?Model $webFetchModel = null,
     ): Agent {
         $values = $options->toArray();
         $plugins = self::plugins($values, $options, $consumerPlugins);
-        $builtins = self::builtinTools($selection);
+        $builtins = self::builtinTools($selection, $webFetchModel ?? $model);
         $subagent = $selection['subagent'];
         if ($subagent !== false) {
             $depth = $subagent instanceof \stdClass ? ($subagent->maxDepth ?? null) : null;
@@ -107,7 +118,7 @@ final class Harness
             ));
             $choices = array_values(array_unique([...$builtinNames, ...$namedConsumerTools]));
             $builtins['subagent'] = Subagent::create(
-                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox): Agent {
+                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webFetchModel): Agent {
                     $childTools = $tools;
                     $childSelection = $selection;
                     if ($spec->tools !== null) {
@@ -120,7 +131,7 @@ final class Harness
                             $tool instanceof McpClient || ($tool instanceof Tool && in_array($tool->name(), $spec->tools, true))));
                     }
 
-                    return self::assemble($options, $model, $childSelection, $childTools, $consumerPlugins, $sandbox, child: $spec);
+                    return self::assemble($options, $model, $childSelection, $childTools, $consumerPlugins, $sandbox, child: $spec, webFetchModel: $webFetchModel);
                 },
                 tools: new Choice($choices, multiple: true),
                 context: new Choice(['none', 'all', 'no_tools']),
@@ -236,7 +247,7 @@ final class Harness
      * @param array<string, bool|\stdClass> $selection
      * @return array<string, Tool>
      */
-    private static function builtinTools(array $selection): array
+    private static function builtinTools(array $selection, Model $webFetchModel): array
     {
         $tools = [];
         foreach ($selection as $name => $option) {
@@ -245,12 +256,13 @@ final class Harness
             }
             $settings = $option instanceof \stdClass ? get_object_vars($option) : [];
             $description = $settings['description'] ?? null;
+            $transport = $settings['transport'] ?? 'curl';
             $tool = match ($name) {
                 'shell' => Shell::make(description: is_string($description) ? $description : Shell::DESCRIPTION),
                 'read' => Read::create(media: ($settings['media'] ?? true) === true),
                 'write' => Write::create(),
                 'edit' => Edit::create(),
-                'web_fetch' => WebFetch::make(mode: 'markdown'),
+                'web_fetch' => WebFetch::make($webFetchModel, is_string($transport) ? $transport : 'curl'),
                 default => null,
             };
             if ($tool !== null) {

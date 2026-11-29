@@ -16,6 +16,7 @@ use Strands\Models\Model;
 use Strands\Models\ModelMetadata;
 use Strands\Models\OllamaModel;
 use Strands\Models\OpenAIResponsesModel;
+use Strands\Models\Routing\ModelRouter;
 
 final class ModelResolver
 {
@@ -23,6 +24,12 @@ final class ModelResolver
     private const array CLAUDE_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
     private const array OPENAI_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'none'];
     private const array BASIC_LEVELS = ['low', 'medium', 'high'];
+    private const array WEB_FETCH_MODELS = [
+        'bedrock-mantle' => 'openai.gpt-5.6-luna',
+        'anthropic' => 'claude-haiku-4-5-20251001',
+        'openai' => 'gpt-5.6-luna',
+        'google' => 'gemini-3.5-flash',
+    ];
     private const array CLAUDE_BUDGETS = ['low' => 2048, 'medium' => 8192, 'high' => 16384, 'xhigh' => 32768, 'max' => 49152];
 
     public static function resolve(
@@ -84,6 +91,32 @@ final class ModelResolver
 
         return in_array($provider, ['anthropic', 'openai', 'google'], true)
             || ($provider === 'bedrock-mantle' && preg_match('/^(?:openai\.)?gpt-(?:5[.\-]|6[.\-]|daybreak-)/', $id) === 1);
+    }
+
+    public static function resolveWebFetch(string|Model $main, string|Model|null $configured = null, bool $cooperativeHttp = false): Model
+    {
+        $selected = $configured ?? $main;
+        if ($selected instanceof Model) {
+            return $selected instanceof ModelRouter ? $selected->defaultModel() : $selected;
+        }
+        if ($configured !== null) {
+            return self::resolve($selected, effort: 'off', caching: false, cooperativeHttp: $cooperativeHttp);
+        }
+        [$provider, $id] = self::split($selected);
+        $small = self::WEB_FETCH_MODELS[$provider] ?? null;
+        if ($provider === 'bedrock') {
+            $family = self::bedrockFamily($id);
+            $small = match (true) {
+                str_starts_with($family, 'anthropic.') => 'global.anthropic.claude-haiku-4-5-20251001-v1:0',
+                str_starts_with($family, 'openai.') => (str_starts_with($id, 'arn:') ? '' : substr($id, 0, strlen($id) - strlen($family)))
+                    . 'openai.' . self::WEB_FETCH_MODELS['openai'],
+                str_starts_with($family, 'amazon.') => 'amazon.nova-lite-v1:0',
+                str_starts_with($family, 'mistral.') => 'mistral.mistral-small-2402-v1:0',
+                default => null,
+            };
+        }
+
+        return self::resolve($provider . '/' . ($small ?? $id), effort: 'off', caching: false, cooperativeHttp: $cooperativeHttp);
     }
 
     /** @return array{0: 'bedrock'|'bedrock-mantle'|'anthropic'|'openai'|'google'|'ollama'|'litellm', 1: string} */
