@@ -55,6 +55,8 @@ final class SshSandbox extends PosixShellSandbox
             $args[] = '-o';
             $args[] = $option;
         }
+        // OpenSSH uses the first value, so explicit caller logging options take precedence.
+        array_push($args, '-o', 'LogLevel=ERROR');
         // No host or remote command text is ever interpolated into a local shell.
         array_push($args, '--', $this->host, $remoteCommand);
         yield from $this->runner->stream('ssh', $args, new StreamProcessOptions(

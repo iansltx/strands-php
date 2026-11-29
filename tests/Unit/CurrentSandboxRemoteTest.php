@@ -125,7 +125,7 @@ final class CurrentSandboxRemoteTest extends TestCase
         $sandbox->execute('echo hi');
         self::assertSame([
             '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes', '-p', '22',
-            '--', 'user@host', "cd '/workspace' || exit; echo hi",
+            '-o', 'LogLevel=ERROR', '--', 'user@host', "cd '/workspace' || exit; echo hi",
         ], $this->call($runner)['args']);
         self::assertEquals(new StreamProcessOptions(enoentMessage: 'ssh is not installed or not on PATH'), $this->call($runner)['options']);
         $sandbox->execute('pwd', new ExecuteOptions(cwd: '/override'));
@@ -146,7 +146,7 @@ final class CurrentSandboxRemoteTest extends TestCase
             workingDir: '/remote',
             identityFile: "/keys/it's a key; literal",
             port: 2222,
-            sshOptions: ['ConnectTimeout=5', 'ServerAliveInterval=30', 'Compression yes'],
+            sshOptions: ['ConnectTimeout=5', 'ServerAliveInterval=30', 'Compression yes', 'LogLevel=VERBOSE'],
             allowUnknownHosts: true,
         ), $runner);
         $sandbox->execute('ls');
@@ -154,7 +154,7 @@ final class CurrentSandboxRemoteTest extends TestCase
             '-o', 'StrictHostKeyChecking=no', '-o', 'BatchMode=yes', '-p', '2222',
             '-i', "/keys/it's a key; literal",
             '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=30', '-o', 'Compression yes',
-            '--', 'host-alias', "cd '/remote' || exit; ls",
+            '-o', 'LogLevel=VERBOSE', '-o', 'LogLevel=ERROR', '--', 'host-alias', "cd '/remote' || exit; ls",
         ], $this->call($runner)['args']);
         self::assertNull($this->call($runner)['options']->cwd);
         self::assertNull($this->call($runner)['options']->env);
@@ -169,7 +169,7 @@ final class CurrentSandboxRemoteTest extends TestCase
             if ($identity !== null && $identity !== '') {
                 array_push($expected, '-i', $identity);
             }
-            array_push($expected, '--', 'h', "cd '/w' || exit; pwd");
+            array_push($expected, '-o', 'LogLevel=ERROR', '--', 'h', "cd '/w' || exit; pwd");
             self::assertSame($expected, $this->call($runner)['args']);
         }
     }
@@ -215,7 +215,7 @@ final class CurrentSandboxRemoteTest extends TestCase
         $runner = new CurrentSandboxRemoteRunner();
         $option = strtoupper($name) . '=literal';
         (new SshSandbox(new SshSandboxOptions('h', '/w', sshOptions: [$option]), $runner))->execute('command');
-        self::assertSame(['-o', $option, '--', 'h', "cd '/w' || exit; command"], array_slice($this->call($runner)['args'], -5));
+        self::assertSame(['-o', $option, '-o', 'LogLevel=ERROR', '--', 'h', "cd '/w' || exit; command"], array_slice($this->call($runner)['args'], -7));
     }
 
     public function testAllowlistIsExactlyThePinnedUpstreamSet(): void
@@ -271,7 +271,7 @@ final class CurrentSandboxRemoteTest extends TestCase
         (new SshSandbox(new SshSandboxOptions('h', '/w', sshOptions: $unsafe, allowUnsafeSshOptions: true), $runner))->execute('cmd');
         self::assertSame([
             '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes', '-p', '22',
-            '-o', $unsafe[0], '-o', $unsafe[1], '-o', $unsafe[2], '--', 'h', "cd '/w' || exit; cmd",
+            '-o', $unsafe[0], '-o', $unsafe[1], '-o', $unsafe[2], '-o', 'LogLevel=ERROR', '--', 'h', "cd '/w' || exit; cmd",
         ], $this->call($runner)['args']);
     }
 
@@ -288,7 +288,7 @@ final class CurrentSandboxRemoteTest extends TestCase
         }
         $runner = new CurrentSandboxRemoteRunner();
         (new SshSandbox($options, $runner))->execute('cmd');
-        self::assertSame(['-o', 'ConnectTimeout=5', '--', 'h', "cd '/w' || exit; cmd"], array_slice($this->call($runner)['args'], -5));
+        self::assertSame(['-o', 'ConnectTimeout=5', '-o', 'LogLevel=ERROR', '--', 'h', "cd '/w' || exit; cmd"], array_slice($this->call($runner)['args'], -7));
     }
 
     /** @return iterable<string, array{string, array<string, mixed>}> */
