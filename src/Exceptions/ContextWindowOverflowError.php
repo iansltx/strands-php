@@ -4,6 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\Exceptions;
 
-class ContextWindowOverflowError extends ModelException
+class ContextWindowOverflowError extends ContextWindowOverflowException
 {
 }

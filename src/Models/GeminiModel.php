@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\ConnectException;
 use Strands\Exceptions\ConfigurationException;
+use Strands\Exceptions\ModelNetworkError;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\ReasoningBlock;
@@ -143,6 +145,8 @@ final class GeminiModel extends Model
             } finally {
                 $stream->close();
             }
+        } catch (ConnectException $exception) {
+            throw new ModelNetworkError($exception->getMessage(), 0, $exception);
         } catch (\Throwable $exception) {
             throw $this->mapProviderException($exception, "gemini");
         }

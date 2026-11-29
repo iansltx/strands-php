@@ -8,6 +8,7 @@ use Amp\CancelledException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\StreamInterface;
 use Strands\Agent\CancellationSignal;
+use Strands\Exceptions\ModelNetworkError;
 use Strands\Runtime\CancellationBridge;
 use Strands\Support\ServerSentEvents;
 
@@ -170,12 +171,14 @@ final class ProviderResponseStream
                 return null;
             }
             throw $error;
+        } catch (\RuntimeException $error) {
+            throw new ModelNetworkError($error->getMessage(), 0, $error);
         }
         if ($buffer !== '') {
             return $buffer;
         }
         if (!$this->body->eof()) {
-            throw new \RuntimeException('The provider HTTP response stopped producing data.');
+            throw new ModelNetworkError('The provider HTTP response stopped producing data.');
         }
 
         return null;

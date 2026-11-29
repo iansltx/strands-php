@@ -4,17 +4,24 @@ declare(strict_types=1);
 
 namespace Strands\Retry;
 
+use Amp\CancelledException;
+use Strands\Agent\CancellationSignal;
 use Strands\Exceptions\MaxTokensException;
 use Strands\Hooks\AfterModelCallEvent;
 use Strands\Hooks\HookOrder;
 use Strands\Hooks\HookProvider;
 use Strands\Hooks\HookRegistry;
 use Strands\Models\ModelStreamEvent;
+use Strands\Runtime\CancellationBridge;
+
+use function Amp\delay;
 
 class ModelRetryStrategy implements HookProvider
 {
-    /** @var \Closure(int): void */
-    private \Closure $sleep;
+    /** @var (\Closure(int): void)|null */
+    private readonly ?\Closure $sleep;
+
+    private readonly bool $usesBuiltInWait;
 
     /** @var \Closure(\Throwable, int): bool */
     private \Closure $retryWhen;
@@ -28,14 +35,9 @@ class ModelRetryStrategy implements HookProvider
         ?callable $sleep = null,
         ?callable $retryWhen = null,
     ) {
-        $this->sleep = \Closure::fromCallable(
-            $sleep ??
-                static function (int $delayMs): void {
-                    if ($delayMs > 0) {
-                        usleep($delayMs * 1_000);
-                    }
-                },
-        );
+        $this->sleep = $sleep === null ? null : \Closure::fromCallable($sleep);
+        $this->usesBuiltInWait = $sleep === null
+            && (new \ReflectionMethod($this, 'waitBeforeRetry'))->getDeclaringClass()->getName() === self::class;
         $this->retryWhen = \Closure::fromCallable(
             $retryWhen ??
                 static fn(\Throwable $exception): bool => !$exception instanceof
@@ -66,7 +68,15 @@ class ModelRetryStrategy implements HookProvider
             return;
         }
 
-        $this->waitBeforeRetry($event->attemptCount);
+        $signal = $event->agent->currentCancellationSignal();
+        if (!$signal?->isCancelled()) {
+            if ($this->usesBuiltInWait && $signal !== null) {
+                $this->waitForDelay($event->attemptCount, $signal);
+            } else {
+                $this->waitBeforeRetry($event->attemptCount);
+            }
+        }
+        // The agent checks cancellation before starting the next model attempt.
         $event->retry = true;
     }
 
@@ -89,7 +99,29 @@ class ModelRetryStrategy implements HookProvider
     public function waitBeforeRetry(int $attempt): void
     {
         $sleep = $this->sleep;
-        $sleep($this->delayMs($attempt));
+        if ($sleep !== null) {
+            $sleep($this->delayMs($attempt));
+        } else {
+            $this->waitForDelay($attempt);
+        }
+    }
+
+    private function waitForDelay(int $attempt, ?CancellationSignal $signal = null): void
+    {
+        $delay = $this->delayMs($attempt);
+        if ($delay <= 0) {
+            return;
+        }
+        $bridge = $signal === null ? null : new CancellationBridge($signal);
+        try {
+            delay($delay / 1_000, cancellation: $bridge?->cancellation());
+        } catch (CancelledException $exception) {
+            if (!$signal?->isCancelled()) {
+                throw $exception;
+            }
+        } finally {
+            $bridge?->close();
+        }
     }
 
     /**
