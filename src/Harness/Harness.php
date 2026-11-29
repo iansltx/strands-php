@@ -1,0 +1,257 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Strands\Harness;
+
+use Strands\Agent\Agent;
+use Strands\Agent\AgentBase;
+use Strands\Agent\AgentConfig;
+use Strands\ContextManager\ContextManagerConfig;
+use Strands\ContextManager\StashConfig;
+use Strands\Harness\Internal\McpServers;
+use Strands\Mcp\McpClient;
+use Strands\Memory\MemoryManager;
+use Strands\Messages\ContentBlock;
+use Strands\Messages\ContentBlockFactory;
+use Strands\Models\Model;
+use Strands\Plugins\Plugin;
+use Strands\Sandbox\Sandbox;
+use Strands\Session\SaveLatestStrategy;
+use Strands\Session\SessionManager;
+use Strands\Session\SnapshotSessionManager;
+use Strands\Storage\LocalFileStorage;
+use Strands\Storage\Storage;
+use Strands\Tools\Tool;
+use Strands\VendedMemoryStores\FileMemoryStore;
+use Strands\VendedPlugins\AgentSkills;
+use Strands\VendedPlugins\HumanInTheLoop;
+use Strands\VendedPlugins\Todos;
+use Strands\VendedTools\Edit;
+use Strands\VendedTools\Read;
+use Strands\VendedTools\Shell;
+use Strands\VendedTools\WebFetch;
+use Strands\VendedTools\Write;
+
+final class Harness
+{
+    /**
+     * @param list<Tool|callable|AgentBase|McpClient> $tools
+     * @param list<Plugin> $plugins
+     */
+    public static function create(
+        Config|Options|null $config = null,
+        ?Model $model = null,
+        array $tools = [],
+        array $plugins = [],
+        ?Sandbox $sandbox = null,
+        ?string $baseDir = null,
+        ?Storage $storage = null,
+    ): Agent {
+        $options = $config instanceof Options ? $config : ($config ?? Config::define())->toOptions($baseDir);
+        $values = $options->toArray();
+        $selection = self::toolSelection($values['builtinTools'] ?? null);
+        $modelSpec = (string) $values['model'];
+        $model ??= ModelResolver::resolve(
+            $modelSpec,
+            effort: (string) $values['effort'],
+            webSearch: $selection['web_search'] !== false,
+            caching: ($values['caching'] ?? true) !== false,
+        );
+        $plugins = self::plugins($values, $options, $plugins);
+        $builtins = self::builtinTools($selection);
+        foreach ($tools as $tool) {
+            if ($tool instanceof Tool && isset($builtins[$tool->name()])) {
+                throw new \InvalidArgumentException('A custom tool conflicts with an enabled built-in: ' . $tool->name());
+            }
+        }
+        $servers = $values['mcpServers'] ?? null;
+        $mcp = is_string($servers) || $servers instanceof \stdClass ? McpServers::load($servers) : [];
+        [$session, $sessionStorage] = self::session($options->session(), $storage);
+        $description = $values['description'] ?? null;
+        $id = $values['id'] ?? 'agent';
+        $maxIterations = $values['maxIterations'] ?? 20;
+        $appState = $values['appState'] ?? null;
+        $modelState = $values['modelState'] ?? null;
+
+        return new Agent(new AgentConfig(
+            $model,
+            tools: [...$tools, ...$mcp, ...array_values($builtins)],
+            systemPrompt: self::systemPrompt($options),
+            appState: $appState instanceof \stdClass ? get_object_vars($appState) : [],
+            modelState: $modelState instanceof \stdClass ? get_object_vars($modelState) : [],
+            contextManager: self::context($values['contextManager'] ?? null),
+            displayOutput: ($values['displayOutput'] ?? false) === true,
+            name: (string) $values['name'],
+            id: is_string($id) ? $id : 'agent',
+            description: is_string($description) ? $description : null,
+            maxIterations: is_int($maxIterations) ? $maxIterations : 20,
+            sessionManager: $session,
+            plugins: $plugins,
+            autoLoadSession: ($values['autoLoadSession'] ?? true) === true,
+            autoSaveSession: ($values['autoSaveSession'] ?? true) === true,
+            storage: $storage ?? $sessionStorage,
+            memoryManager: self::memory($options->memory()),
+            checkpointing: ($values['checkpointing'] ?? false) === true,
+            sandbox: $sandbox,
+        ));
+    }
+
+    /** @return array<string, bool|\stdClass> */
+    private static function toolSelection(mixed $requested): array
+    {
+        $selected = [];
+        foreach (Defaults::BUILTIN_TOOL_NAMES as $name) {
+            $choice = match (true) {
+                is_array($requested) => in_array($name, $requested, true),
+                $requested instanceof \stdClass => $requested->{$name} ?? $requested->{'*'} ?? true,
+                default => true,
+            };
+            $selected[$name] = $choice instanceof \stdClass ? $choice : $choice === true;
+        }
+
+        return $selected;
+    }
+
+    /**
+     * @param array<string, bool|\stdClass> $selection
+     * @return array<string, Tool>
+     */
+    private static function builtinTools(array $selection): array
+    {
+        $tools = [];
+        foreach ($selection as $name => $option) {
+            if ($option === false) {
+                continue;
+            }
+            $settings = $option instanceof \stdClass ? get_object_vars($option) : [];
+            $description = $settings['description'] ?? null;
+            $tool = match ($name) {
+                'shell' => Shell::make(description: is_string($description) ? $description : Shell::DESCRIPTION),
+                'read' => Read::create(media: ($settings['media'] ?? true) === true),
+                'write' => Write::create(),
+                'edit' => Edit::create(),
+                'web_fetch' => WebFetch::make(mode: 'markdown'),
+                default => null,
+            };
+            if ($tool !== null) {
+                $tools[$name] = $tool;
+            }
+        }
+
+        return $tools;
+    }
+
+    /**
+     * @param array<string, mixed> $values
+     * @param list<Plugin> $plugins
+     * @return list<Plugin>
+     */
+    private static function plugins(array $values, Options $options, array $plugins): array
+    {
+        $hasSkills = array_any($plugins, static fn(Plugin $plugin): bool => $plugin instanceof AgentSkills);
+        $skills = $values['skills'] ?? false;
+        if ($skills === true) {
+            $directory = rtrim($options->baseDir, '/\\') . '/' . Defaults::DEFAULT_SKILLS_DIR;
+            $skills = is_dir($directory) ? [$directory] : [];
+        }
+        if (!$hasSkills && is_array($skills) && $skills !== []) {
+            $plugins[] = new AgentSkills($skills);
+        }
+        $names = array_map(static fn(Plugin $plugin): string => $plugin->name(), $plugins);
+        $requested = $values['builtinPlugins'] ?? Defaults::DEFAULT_BUILTIN_PLUGINS;
+        foreach (is_array($requested) ? $requested : [] as $name) {
+            $plugin = match ($name) {
+                'todos' => new Todos(),
+                'environment' => new EnvironmentContext(),
+                default => null,
+            };
+            if ($plugin !== null && !in_array($plugin->name(), $names, true)) {
+                $plugins[] = $plugin;
+            }
+        }
+        if (($values['interventions'] ?? null) === 'ask') {
+            $plugins[] = new HumanInTheLoop();
+        } elseif (isset($values['interventions'])) {
+            throw new \InvalidArgumentException('Configure policy and classifier interventions with an SDK plugin.');
+        }
+
+        return $plugins;
+    }
+
+    /** @return array{?SessionManager, ?Storage} */
+    private static function session(bool|\stdClass|SessionManager $option, ?Storage $storage): array
+    {
+        if ($option instanceof SessionManager) {
+            return [$option, $storage];
+        }
+        if ($option === false) {
+            return [null, $storage];
+        }
+        $configured = $option->id ?? null;
+        $id = is_string($configured) && $configured !== ''
+            ? preg_replace('/[^a-z0-9_-]/', '-', strtolower(trim($configured))) ?: 'default'
+            : bin2hex(random_bytes(4));
+        $storage ??= new LocalFileStorage((string) ($option->dir ?? Defaults::DEFAULT_SESSION_DIR));
+
+        return [new SnapshotSessionManager($id, $storage, SaveLatestStrategy::Message), $storage];
+    }
+
+    private static function memory(bool|\stdClass|MemoryManager $option): ?MemoryManager
+    {
+        if ($option instanceof MemoryManager) {
+            return $option;
+        }
+        if ($option === false) {
+            return null;
+        }
+        $storage = new LocalFileStorage((string) ($option->dir ?? Defaults::DEFAULT_MEMORY_DIR));
+
+        return new MemoryManager([new FileMemoryStore('memory', $storage, extraction: true)]);
+    }
+
+    private static function context(mixed $value): ContextManagerConfig|string|false
+    {
+        if ($value === false || is_string($value)) {
+            return $value;
+        }
+        if (!$value instanceof \stdClass) {
+            return 'auto';
+        }
+        $strategies = $value->strategies ?? null;
+        if (is_array($strategies) && !array_all($strategies, is_string(...))) {
+            throw new \InvalidArgumentException('Portable context strategies must be preset names.');
+        }
+        $archive = $value->archive ?? $value->stash ?? null;
+        if ($archive instanceof \stdClass) {
+            $archive = new StashConfig(retrievalTool: ($archive->retrievalTool ?? true) === true);
+        }
+
+        return new ContextManagerConfig(
+            strategies: is_array($strategies) ? array_values(array_filter($strategies, is_string(...))) : null,
+            stash: is_bool($archive) || $archive instanceof StashConfig ? $archive : null,
+        );
+    }
+
+    /** @return string|list<ContentBlock>|null */
+    private static function systemPrompt(Options $options): string|array|null
+    {
+        $prompt = $options->systemPrompt();
+        if (!is_array($prompt)) {
+            return $prompt;
+        }
+        $blocks = [];
+        foreach ($prompt as $item) {
+            $item = $item instanceof \stdClass ? get_object_vars($item) : $item;
+            if (is_array($item)) {
+                $item = ContentBlockFactory::fromArray(array_filter($item, is_string(...), ARRAY_FILTER_USE_KEY));
+            }
+            if (!$item instanceof ContentBlock) {
+                throw new \InvalidArgumentException('System prompt entries must be content blocks.');
+            }
+            $blocks[] = $item;
+        }
+
+        return $blocks;
+    }
+}

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\VendedMemoryStores;
 
+use Strands\Memory\Extraction\ExtractionConfig;
 use Strands\Memory\MemoryEntry;
 use Strands\Memory\MemoryStoreConfig;
 use Strands\Memory\SearchOptions;
@@ -24,8 +25,9 @@ final readonly class FileMemoryStore implements WritableMemoryStore
         bool $writable = true,
         ?string $description = null,
         ?int $maxSearchResults = null,
+        ExtractionConfig|bool|null $extraction = null,
     ) {
-        $this->configuration = new MemoryStoreConfig($name, $description, $maxSearchResults, $writable);
+        $this->configuration = new MemoryStoreConfig($name, $description, $maxSearchResults, $writable, $extraction);
         $backend = $storage ?? new LocalFileStorage('.strands');
         $this->storage = $backend instanceof NamespacedStorage ? $backend : $backend->namespace('memory/' . $name);
     }

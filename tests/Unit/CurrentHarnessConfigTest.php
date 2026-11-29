@@ -18,7 +18,7 @@ use Strands\VendedMemoryStores\TestMemoryStore;
 final class CurrentHarnessConfigTest extends TestCase
 {
     private const DEFAULT_JSON = <<<'JSON'
-{"name":"Strands harness","description":"","instructions":"","model":"bedrock/global.anthropic.claude-opus-5","modelModule":null,"effort":"auto","tools":[],"subagents":[],"mcpServers":{},"builtinTools":["shell","read","write","edit","web_fetch","web_search","programmatic_tool_caller","subagent"],"caching":true,"contextManager":"auto","session":true,"skills":true,"memory":true,"memoryStores":[],"plugins":[],"builtinPlugins":["todos","environment"],"interventions":null,"interventionModules":[],"sandbox":null,"agentConfigModules":{},"dependencies":{"typescript":{},"python":[]},"agentConfig":{}}
+{"name":"Strands harness","description":"","instructions":"","model":"bedrock/global.anthropic.claude-opus-5-5","modelModule":null,"effort":"auto","tools":[],"subagents":[],"mcpServers":{},"builtinTools":["shell","read","write","edit","web_fetch","web_search","programmatic_tool_caller","subagent"],"caching":true,"contextManager":"auto","session":true,"skills":true,"memory":true,"memoryStores":[],"plugins":[],"builtinPlugins":["environment"],"interventions":null,"interventionModules":[],"sandbox":null,"agentConfigModules":{},"dependencies":{"typescript":{},"python":[]},"agentConfig":{}}
 JSON;
 
     public function testExactPortableDefaultsAndFreshObjects(): void
@@ -27,7 +27,7 @@ JSON;
         self::assertSame(self::DEFAULT_JSON, Config::normalize(new \stdClass())->toJson());
         self::assertSame(self::DEFAULT_JSON, Config::fromJson('{}')->toJson());
         self::assertSame(self::DEFAULT_JSON, Config::normalize(Defaults::config())->toJson());
-        self::assertSame('823eabffa8a18de92a781697eafb3c221103169e', Defaults::UPSTREAM_REVISION);
+        self::assertSame('19be7a25cc4e990ada8f309fe0130c0df094c297', Defaults::UPSTREAM_REVISION);
         self::assertSame('auto', Defaults::DEFAULT_CACHING);
         self::assertSame('./.agent/skills', Defaults::DEFAULT_SKILLS_DIR);
         self::assertSame(2, Defaults::DEFAULT_SUBAGENT_MAX_DEPTH);

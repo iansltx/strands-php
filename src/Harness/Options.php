@@ -14,9 +14,7 @@ use Strands\Memory\MemoryManager;
 use Strands\Session\SessionManager;
 
 /**
- * Immutable declarations for a future harness factory, NOT an executable factory or AgentConfig.
- * Model IDs, context pipelines, interventions and MCP configs remain declarations. Module loading
- * is unsupported and fails explicitly; no dependencies are installed and no files are opened.
+ * Immutable harness options with paths resolved against a base directory.
  *
  * Conversion follows TS baseDir semantics for default session/memory paths and single skill paths;
  * http:// skill URLs are also preserved, as in Python. SDK passthrough is carried in agentConfig.
@@ -24,7 +22,7 @@ use Strands\Session\SessionManager;
 final readonly class Options
 {
     /** @param array<string, mixed> $values */
-    private function __construct(private array $values)
+    private function __construct(private array $values, public string $baseDir)
     {
     }
 
@@ -83,7 +81,7 @@ final readonly class Options
             $options['mcpServers'] = $mcpServers;
         }
 
-        return new self($options);
+        return new self($options, $paths->baseDir());
     }
 
     /**
@@ -107,7 +105,7 @@ final readonly class Options
             }
         }
 
-        return new self($values);
+        return new self($values, $this->baseDir);
     }
 
     /** @return string|list<mixed>|null A supplied SDK prompt beats the harness contract/instructions. */

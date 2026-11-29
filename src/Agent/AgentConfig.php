@@ -9,6 +9,7 @@ use Strands\ContextManager\ContextManager;
 use Strands\ContextManager\ContextManagerConfig;
 use Strands\Handlers\CallbackHandler;
 use Strands\Hooks\HookProvider;
+use Strands\Mcp\McpClient;
 use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
@@ -29,7 +30,7 @@ final readonly class AgentConfig
      *   Component-specific models take precedence. ModelRouter is not accepted here.
      * @param Sandbox|null $sandbox Execution environment; null creates a per-agent host default with no isolation.
      * @param list<Message> $messages
-     * @param list<Tool|callable|AgentBase|iterable<mixed>> $tools
+     * @param list<Tool|callable|AgentBase|McpClient|iterable<mixed>> $tools
      * @param string|list<ContentBlock>|null $systemPrompt
      * @param array<string, mixed> $appState
      * @param array<string, mixed> $modelState

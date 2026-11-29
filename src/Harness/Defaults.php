@@ -11,8 +11,8 @@ namespace Strands\Harness;
 
 final class Defaults
 {
-    public const UPSTREAM_REVISION = '823eabffa8a18de92a781697eafb3c221103169e';
-    public const DEFAULT_MODEL = 'bedrock/global.anthropic.claude-opus-5';
+    public const UPSTREAM_REVISION = '19be7a25cc4e990ada8f309fe0130c0df094c297';
+    public const DEFAULT_MODEL = 'bedrock/global.anthropic.claude-opus-5-5';
     public const DEFAULT_EFFORT = 'auto';
     public const DEFAULT_CONTEXT_MANAGER = 'auto';
     public const DEFAULT_CACHING = 'auto';
@@ -29,7 +29,7 @@ final class Defaults
     ];
     public const DEFAULT_BUILTIN_TOOLS = self::BUILTIN_TOOL_NAMES;
     public const BUILTIN_PLUGIN_NAMES = ['todos', 'environment'];
-    public const DEFAULT_BUILTIN_PLUGINS = self::BUILTIN_PLUGIN_NAMES;
+    public const DEFAULT_BUILTIN_PLUGINS = ['environment'];
     public const EFFORT_LEVELS = ['auto', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
     public const MODULE_KINDS = [
         'tool', 'subagent', 'plugin', 'sandbox', 'memory-store', 'model', 'intervention', 'agent-config',
