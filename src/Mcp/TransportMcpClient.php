@@ -4,10 +4,17 @@ declare(strict_types=1);
 
 namespace Strands\Mcp;
 
+use Amp\CancelledException;
+use Amp\CompositeCancellation;
+use Amp\DeferredCancellation;
+use Amp\Future;
 use Strands\Messages\TextBlock;
+use Strands\Runtime\StopAll;
 use Strands\Telemetry\CurrentContext;
 use Strands\Telemetry\TraceContextPropagator;
 use Strands\Types\PaginatedList;
+
+use function Amp\async;
 
 final class TransportMcpClient implements McpTaskClient
 {
@@ -32,6 +39,15 @@ final class TransportMcpClient implements McpTaskClient
     public const CANCELLED_REASON = "Strands agent invocation cancelled";
 
     private ?McpInitializeResult $initializeResult = null;
+
+    /** @var Future<McpInitializeResult>|null */
+    private ?Future $initialization = null;
+    /** @var \Fiber<mixed, mixed, mixed, mixed>|null */
+    private ?\Fiber $initializationFiber = null;
+    private ?DeferredCancellation $disconnection = null;
+    private ?\Throwable $connectionFailure = null;
+    private int $connectionGeneration = 0;
+    private bool $closing = false;
 
     /** @var array<string, string> */
     private array $toolTaskSupport = [];
@@ -72,50 +88,153 @@ final class TransportMcpClient implements McpTaskClient
         return $this->initializeSession();
     }
 
+    public function connect(bool $reconnect = false, ?McpCancellationToken $cancellation = null): void
+    {
+        if ($cancellation?->isCancelled()) {
+            throw new McpRequestCancelledException('The MCP connection wait was cancelled.');
+        }
+        if ($reconnect && ($this->initializeResult !== null || $this->initialization !== null || $this->connectionFailure !== null)) {
+            $this->close();
+        }
+        try {
+            $this->initializeSession(cancellation: $cancellation);
+        } catch (McpTaskCancelledException $error) {
+            throw new McpRequestCancelledException('The MCP connection wait was cancelled.', previous: $error);
+        } catch (\Throwable $error) {
+            if (!$this->config->continueOnError || $this->connectionFailure === null) {
+                throw $error;
+            }
+        }
+    }
+
+    public function connectionFailed(): bool
+    {
+        return $this->connectionFailure !== null;
+    }
+
     private function initializeSession(?float $deadline = null, ?McpCancellationToken $cancellation = null): McpInitializeResult
     {
+        $this->assertTaskActive(new McpTaskRequestOptions(cancellation: $cancellation));
         if ($this->initializeResult instanceof McpInitializeResult) {
             return $this->initializeResult;
         }
-
-        $this->closed = false;
-        $result = $this->negotiateSession($deadline, $cancellation);
-        $this->initializeResult = $result;
-
-        if ($this->legacySession && $this->transport instanceof McpNotificationTransport) {
-            $this->transport->notify("notifications/initialized");
+        if ($this->closing) {
+            throw new McpConnectionException('The MCP client is disconnecting.');
         }
+        if ($this->connectionFailure !== null) {
+            throw new McpConnectionException('MCP server failed to connect. Call connect(true) to retry.', previous: $this->connectionFailure);
+        }
+        if ($this->initializationFiber !== null && $this->initializationFiber === \Fiber::getCurrent()) {
+            throw new McpConnectionException('The MCP handshake cannot issue a nested connection request.');
+        }
+        $this->closed = false;
+        $generation = $this->connectionGeneration;
+        $disconnection = $this->disconnection ??= new DeferredCancellation();
+        $limit = $deadline === null ? $this->config->startupTimeoutSeconds * 1_000 : $this->taskRemaining($deadline);
+        $waitingDeadline = new McpResponseDeadline(new McpRequestOptions($limit, cancellation: $cancellation));
+        $wait = new CompositeCancellation($disconnection->getCancellation(), $waitingDeadline->cancellation());
+        try {
+            if ($this->initialization === null) {
+                $context = CurrentContext::current();
+                $this->initialization = async(fn (): McpInitializeResult => CurrentContext::run(
+                    $context,
+                    fn (): McpInitializeResult => $this->initializeTransport($generation, $deadline),
+                ))->ignore();
+            }
+            $result = $this->initialization->await($wait);
+            $wait->throwIfRequested();
+            $this->assertTaskActive(new McpTaskRequestOptions(cancellation: $cancellation));
+            return $result;
+        } catch (CancelledException $error) {
+            if (!$wait->isRequested()) {
+                throw $error;
+            }
+            $this->assertConnectionGeneration($generation);
+            $this->assertTaskActive(new McpTaskRequestOptions(cancellation: $cancellation));
+            if ($deadline === null) {
+                throw new McpConnectionException('Timed out waiting for MCP initialization.', previous: $error);
+            }
+            throw new McpTaskTimeoutException('MCP task negotiation deadline exceeded.', previous: $error);
+        } finally {
+            $waitingDeadline->close();
+        }
+    }
 
-        $this->dispatchEvent(
-            "mcp.client.initialized",
-            result: $result->toArray(),
-        );
+    private function initializeTransport(int $generation, ?float $deadline): McpInitializeResult
+    {
+        try {
+            $this->assertConnectionGeneration($generation);
+            $this->initializationFiber = \Fiber::getCurrent();
+            $negotiated = $this->negotiateSession($generation, $deadline);
+            $this->assertConnectionGeneration($generation);
+            if ($negotiated['legacy'] && $this->transport instanceof McpNotificationTransport) {
+                $this->transport->notify('notifications/initialized');
+            }
+            $this->assertConnectionGeneration($generation);
+            if ($deadline !== null) {
+                $this->taskRemaining($deadline);
+            }
+            $this->legacySession = $negotiated['legacy'];
+            $result = $this->initializeResult = $negotiated['result'];
+            $this->dispatchEvent('mcp.client.initialized', result: $result->toArray());
+            $this->assertConnectionGeneration($generation);
+            $this->handleServerNotifications();
+            return $result;
+        } catch (\Throwable $error) {
+            if ($generation === $this->connectionGeneration) {
+                $this->initializeResult = null;
+                if ($this->config->continueOnError) {
+                    $this->connectionFailure = $error;
+                }
+                if ($this->transport instanceof McpClosableTransport) {
+                    try {
+                        $this->transport->close();
+                    } catch (\Throwable) {
+                        // Keep the original negotiation error.
+                    }
+                }
+            }
+            throw $error;
+        } finally {
+            if ($generation === $this->connectionGeneration) {
+                $this->initialization = null;
+                $this->initializationFiber = null;
+            }
+        }
+    }
 
-        return $result;
+    private function assertConnectionGeneration(int $generation): void
+    {
+        if ($generation !== $this->connectionGeneration) {
+            throw new McpConnectionException('The MCP client was disconnected.');
+        }
     }
 
     /**
      * Probe `server/discover` (SEP-2575), falling back to the legacy
      * `initialize` handshake for pre-2026 servers.
+     * @return array{result: McpInitializeResult, legacy: bool}
      */
-    private function negotiateSession(?float $deadline, ?McpCancellationToken $cancellation): McpInitializeResult
+    private function negotiateSession(int $generation, ?float $deadline): array
     {
-        $this->legacySession = false;
         if ($this->config->useServerDiscovery && !$this->transport instanceof SseMcpTransport) {
             try {
-                $discovered = $this->initializationRequest('server/discover', [], $deadline, $cancellation);
+                $discovered = $this->initializationRequest('server/discover', [], $deadline);
                 $versions = $discovered['supportedVersions'] ?? ($discovered['protocolVersions'] ?? []);
                 if (is_array($versions) && in_array(McpClientConfig::MODERN_PROTOCOL_VERSION, $versions, true)) {
                     $discovered['protocolVersion'] = McpClientConfig::MODERN_PROTOCOL_VERSION;
                 }
                 if ($versions === [] || ($discovered['protocolVersion'] ?? null) === McpClientConfig::MODERN_PROTOCOL_VERSION) {
-                    return McpInitializeResult::fromArray($discovered);
+                    return ['result' => McpInitializeResult::fromArray($discovered), 'legacy' => false];
                 }
             } catch (McpProtocolException $exception) {
-                if (!in_array($exception->jsonRpcCode, [-32601, -32000], true)) {
+                $supportsLegacy = $exception->jsonRpcCode === -32022 && is_array($exception->data)
+                    && in_array($this->config->protocolVersion, (array) ($exception->data['supported'] ?? []), true);
+                if (!$supportsLegacy && !in_array($exception->jsonRpcCode, [-32601, -32000], true)) {
                     throw $exception;
                 }
             } catch (McpConnectionException $exception) {
+                $this->assertConnectionGeneration($generation);
                 // Legacy stdio servers may exit instead of answering an unknown
                 // probe. Discard the dead process and pipes before initializing.
                 if (!$this->transport instanceof StdioMcpTransport) {
@@ -126,24 +245,21 @@ final class TransportMcpClient implements McpTaskClient
             }
         }
 
-        $this->legacySession = true;
-
-        return McpInitializeResult::fromArray(
-            $this->initializationRequest('initialize', $this->config->initializeParams(), $deadline, $cancellation),
-        );
+        return [
+            'result' => McpInitializeResult::fromArray($this->initializationRequest('initialize', $this->config->initializeParams(), $deadline)),
+            'legacy' => true,
+        ];
     }
 
     /**
      * @param array<string, mixed> $params
      * @return array<string, mixed>
      */
-    private function initializationRequest(string $method, array $params, ?float $deadline, ?McpCancellationToken $cancellation): array
+    private function initializationRequest(string $method, array $params, ?float $deadline): array
     {
         if ($deadline === null) {
             return $this->request($method, $params);
         }
-        $options = new McpTaskRequestOptions(cancellation: $cancellation);
-        $this->assertTaskActive($options);
         $timeout = min($this->taskRemaining($deadline), $this->config->taskExecution->requestTimeoutMilliseconds ?? PHP_INT_MAX);
         try {
             $result = $this->request($method, $params, new McpRequestOptions($timeout));
@@ -153,7 +269,6 @@ final class TransportMcpClient implements McpTaskClient
             }
             throw $exception;
         }
-        $this->assertTaskActive($options);
         $this->taskRemaining($deadline);
         return $result;
     }
@@ -164,18 +279,37 @@ final class TransportMcpClient implements McpTaskClient
             return;
         }
 
-        $this->dispatchEvent("mcp.client.closing");
-        if ($this->transport instanceof McpClosableTransport) {
-            $this->transport->close();
-        }
-
+        $this->closed = true;
+        $this->closing = true;
+        $this->connectionGeneration++;
+        $this->disconnection?->cancel();
+        $this->disconnection = null;
+        $this->initialization = null;
+        $this->initializationFiber = null;
         $this->initializeResult = null;
+        $this->connectionFailure = null;
+        $this->legacySession = false;
         $this->toolTaskSupport = [];
         $this->toolDefinitions = [];
         $this->loadedTools = null;
         $this->progressHandlers = [];
-        $this->closed = true;
-        $this->dispatchEvent("mcp.client.closed");
+        try {
+            StopAll::run([
+                fn () => $this->dispatchEvent('mcp.client.closing'),
+                fn () => $this->transport instanceof McpClosableTransport ? $this->transport->close() : null,
+                fn () => $this->dispatchEvent('mcp.client.closed'),
+            ]);
+        } finally {
+            $this->closing = false;
+        }
+    }
+
+    public function disconnect(): void
+    {
+        $this->close();
+        if (!$this->closing) {
+            $this->closed = false;
+        }
     }
 
     public function isInitialized(): bool
@@ -860,6 +994,19 @@ final class TransportMcpClient implements McpTaskClient
             );
         }
 
+        $negotiating = $method === 'server/discover' || $method === 'initialize';
+        if (
+            !$negotiating && $this->initializeResult === null
+            && ($this->transport instanceof HttpMcpTransport || $this->transport instanceof StdioMcpTransport
+                || $this->initialization !== null || $this->connectionFailure !== null)
+        ) {
+            try {
+                $this->initializeSession(cancellation: $options?->cancellation);
+            } catch (McpTaskCancelledException $error) {
+                throw new McpRequestCancelledException('The MCP request was cancelled before dispatch.', previous: $error);
+            }
+        }
+        $generation = $this->connectionGeneration;
         $modern = $method === 'server/discover' || (
             !$this->legacySession && $this->initializeResult?->protocolVersion === McpClientConfig::MODERN_PROTOCOL_VERSION
         );
@@ -873,9 +1020,11 @@ final class TransportMcpClient implements McpTaskClient
         $this->dispatchEvent("mcp.request.started", $method, $params);
         $startedAt = hrtime(true);
         try {
+            $this->assertConnectionGeneration($generation);
             $result = $options !== null && $this->transport instanceof McpRequestOptionsTransport
                 ? $this->transport->requestWithOptions($method, $params, $options)
                 : $this->transport->request($method, $params);
+            $this->assertConnectionGeneration($generation);
             $durationMs = (hrtime(true) - $startedAt) / 1_000_000;
             $this->dispatchEvent(
                 "mcp.request.completed",
@@ -885,7 +1034,9 @@ final class TransportMcpClient implements McpTaskClient
                 null,
                 $durationMs,
             );
-            $this->handleServerNotifications();
+            if (!$negotiating) {
+                $this->handleServerNotifications();
+            }
 
             return $result;
         } catch (\Throwable $exception) {

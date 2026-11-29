@@ -369,6 +369,11 @@ final class McpConfigLoader
             resetTimeoutOnProgress: self::optionalBool($server, 'resetTimeoutOnProgress', $base->resetTimeoutOnProgress),
             maxTotalRequestSeconds: isset($server['maxTotalRequestSeconds'])
                 ? self::optionalInt($server, 'maxTotalRequestSeconds', 0) : $base->maxTotalRequestSeconds,
+            startupTimeoutSeconds: self::optionalInt(
+                $server,
+                'startupTimeoutSeconds',
+                self::optionalInt($server, 'startup_timeout', $base->startupTimeoutSeconds),
+            ),
             taskExecution: self::taskExecutionConfig(
                 $server,
                 $base->taskExecution,

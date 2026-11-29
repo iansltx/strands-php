@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use Amp\DeferredFuture;
+use Amp\TimeoutCancellation;
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
@@ -15,13 +17,17 @@ use Strands\Agent\AgentConfig;
 use Strands\Agent\CancellationSignal;
 use Strands\Agent\StateStore;
 use Strands\Mcp\HttpMcpTransport;
+use Strands\Mcp\McpCancellationToken;
 use Strands\Mcp\McpClientConfig;
+use Strands\Mcp\McpConnectionException;
 use Strands\Mcp\McpConfigLoader;
 use Strands\Mcp\McpInputRequiredRoundsExceededException;
 use Strands\Mcp\McpProgress;
 use Strands\Mcp\McpProgressHandler;
+use Strands\Mcp\McpRequestCancelledException;
 use Strands\Mcp\McpTool;
 use Strands\Mcp\McpToolAdapter;
+use Strands\Mcp\McpTransport;
 use Strands\Mcp\StdioMcpTransport;
 use Strands\Mcp\TransportMcpClient;
 use Strands\Messages\ToolUseBlock;
@@ -32,8 +38,139 @@ use Strands\Tests\Fixtures\RecordingMcpTransport;
 use Strands\Tests\Fixtures\ScriptedModel;
 use Strands\Tools\ToolContext;
 
+use function Amp\async;
+use function Amp\delay;
+
 final class CurrentMcpConnectionTest extends TestCase
 {
+    public function testConcurrentWaitersShareTheHandshakeAndOneCanCancelIndependently(): void
+    {
+        $started = new DeferredFuture();
+        $respond = new DeferredFuture();
+        $transport = new class ($started, $respond) implements McpTransport {
+            public int $attempts = 0;
+
+            /**
+             * @param DeferredFuture<null> $started
+             * @param DeferredFuture<null> $respond
+             */
+            public function __construct(private readonly DeferredFuture $started, private readonly DeferredFuture $respond)
+            {
+            }
+
+            public function request(string $method, array $params = []): array
+            {
+                $this->attempts++;
+                $this->started->complete();
+                $this->respond->getFuture()->await();
+                return ['supportedVersions' => ['2026-07-28'], 'instructions' => 'Shared handshake'];
+            }
+        };
+        $client = new TransportMcpClient($transport);
+        $token = new McpCancellationToken();
+        $timeout = new TimeoutCancellation(2);
+        $first = async(static fn () => $client->connect(cancellation: $token));
+        try {
+            $started->getFuture()->await($timeout);
+            $second = async($client->initialize(...));
+            $token->cancel();
+            try {
+                $first->await($timeout);
+                self::fail('Expected only the cancelled wait to end.');
+            } catch (McpRequestCancelledException) {
+                self::assertFalse($client->isInitialized());
+            }
+        } finally {
+            $respond->complete();
+        }
+
+        self::assertSame('Shared handshake', $second->await($timeout)->instructions);
+        self::assertSame(1, $transport->attempts);
+    }
+
+    public function testContinueOnErrorKeepsConnectionFailureUntilExplicitRetry(): void
+    {
+        $transport = new class implements McpTransport {
+            public int $attempts = 0;
+
+            public function request(string $method, array $params = []): array
+            {
+                if ($method === 'tools/list') {
+                    return ['tools' => [['name' => 'lookup']]];
+                }
+                if (++$this->attempts === 1) {
+                    throw new McpConnectionException('Connection refused.');
+                }
+
+                return ['protocolVersion' => '2026-07-28'];
+            }
+        };
+        $client = new TransportMcpClient($transport, new McpClientConfig(continueOnError: true));
+        $client->connect();
+        $client->connect();
+        self::assertTrue($client->connectionFailed());
+        self::assertSame(1, $transport->attempts);
+        try {
+            $client->listTools();
+            self::fail('Expected the recorded failure until reconnect.');
+        } catch (McpConnectionException $error) {
+            self::assertStringContainsString('connect(true)', $error->getMessage());
+            self::assertSame('Connection refused.', $error->getPrevious()?->getMessage());
+        }
+
+        $client->connect(true);
+        self::assertFalse($client->connectionFailed());
+        self::assertTrue($client->isInitialized());
+        self::assertSame(2, $transport->attempts);
+        self::assertSame('lookup', $client->listTools()[0]->name);
+    }
+
+    public function testDisconnectWakesWaitersAndFencesTheOldHandshake(): void
+    {
+        $started = new DeferredFuture();
+        $staleResponse = new DeferredFuture();
+        $transport = new class ($started, $staleResponse) implements McpTransport {
+            private int $attempts = 0;
+
+            /**
+             * @param DeferredFuture<null> $started
+             * @param DeferredFuture<null> $staleResponse
+             */
+            public function __construct(private readonly DeferredFuture $started, private readonly DeferredFuture $staleResponse)
+            {
+            }
+
+            public function request(string $method, array $params = []): array
+            {
+                if (++$this->attempts === 1) {
+                    $this->started->complete();
+                    $this->staleResponse->getFuture()->await();
+                    return ['protocolVersion' => '2026-07-28', 'instructions' => 'Stale'];
+                }
+
+                return ['protocolVersion' => '2026-07-28', 'instructions' => 'Current'];
+            }
+        };
+        $client = new TransportMcpClient($transport);
+        $first = async($client->initialize(...));
+        $timeout = new TimeoutCancellation(2);
+        try {
+            $started->getFuture()->await($timeout);
+            $client->disconnect();
+            try {
+                $first->await($timeout);
+                self::fail('Expected disconnect to cancel the original waiter.');
+            } catch (McpConnectionException $error) {
+                self::assertStringContainsString('disconnected', $error->getMessage());
+            }
+            $client->connect();
+        } finally {
+            $staleResponse->complete();
+        }
+        delay(0);
+        self::assertSame('Current', $client->serverInstructions());
+    }
+
     public function testDiscoveryIsDefaultAndDoesNotSendLegacyInitializedNotification(): void
     {
         $transport = new RecordingMcpTransport(['server/discover' => [

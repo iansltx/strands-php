@@ -145,8 +145,8 @@ final class CurrentMcpHttpStreamingTest extends TestCase
             'mcp-name' => 'stale',
         ]));
 
-        self::assertSame('stateless', $client->initialize()->serverInfo['name']);
         self::assertFalse($client->callTool('lookup', [])->isError);
+        self::assertSame('stateless', $client->serverInfo()['name']);
         $client->close();
 
         self::assertIsArray($history);

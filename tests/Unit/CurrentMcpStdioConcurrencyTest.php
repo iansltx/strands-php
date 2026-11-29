@@ -31,7 +31,7 @@ final class CurrentMcpStdioConcurrencyTest extends TestCase
                 echo json_encode(['jsonrpc'=>'2.0','id'=>$request['id'],'result'=>['content'=>[['type'=>'text','text'=>$name]]]]), "\n";
                 fflush(STDOUT);
             }
-            PHP);
+            PHP, handshake: true);
         $client = new TransportMcpClient($transport);
         $firstProgress = $this->createMock(McpProgressHandler::class);
         $firstProgress->expects(self::once())->method('handle')->with(self::callback(static fn (McpProgress $progress): bool => $progress->message === 'first'));
@@ -103,7 +103,7 @@ final class CurrentMcpStdioConcurrencyTest extends TestCase
             echo json_encode(['jsonrpc'=>'2.0','id'=>$next['id'],'result'=>['content'=>[
                 ['type'=>'text','text'=>$cancelled ? 'session reused' : 'invalid cancel'],
             ]]]), "\n";
-            PHP);
+            PHP, handshake: true);
         $token = new McpCancellationToken();
         $progress = $this->createMock(McpProgressHandler::class);
         $progress->expects(self::once())->method('handle')->willReturnCallback(static function () use ($token): void {
@@ -121,8 +121,19 @@ final class CurrentMcpStdioConcurrencyTest extends TestCase
         }
     }
 
-    private function transport(string $script): StdioMcpTransport
+    private function transport(string $script, bool $handshake = false): StdioMcpTransport
     {
+        if ($handshake) {
+            $discover = <<<'PHP'
+                $probe = json_decode(fgets(STDIN), true, flags: JSON_THROW_ON_ERROR);
+                echo json_encode(['jsonrpc'=>'2.0','id'=>$probe['id'],'result'=>[
+                    'supportedVersions'=>['2026-07-28'],
+                ]]), "\n";
+                fflush(STDOUT);
+                PHP;
+            $script = $discover . "\n" . $script;
+        }
+
         return new StdioMcpTransport(PHP_BINARY, ['-r', $script], timeoutSeconds: 2);
     }
 }

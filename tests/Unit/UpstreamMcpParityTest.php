@@ -61,10 +61,11 @@ final class UpstreamMcpParityTest extends TestCase
                 'expires_in' => 3600,
                 'token_type' => 'Bearer',
             ])),
+            self::modernDiscoveryResponse(),
             new Response(
                 200,
                 ['Content-Type' => 'application/json'],
-                Json::encode($this->toolResultResponse()),
+                Json::encode(['jsonrpc' => '2.0', 'id' => 2, 'result' => $this->toolResultResponse()]),
             ),
         ], $history);
 
@@ -76,7 +77,7 @@ final class UpstreamMcpParityTest extends TestCase
 
         (new TransportMcpClient($transport))->callTool('search', ['q' => 'php']);
 
-        self::assertCount(4, $history);
+        self::assertCount(5, $history);
         $tokenRequest = $history[2];
         self::assertSame(
             'Basic ' . base64_encode('client-id:client-secret'),
@@ -86,7 +87,7 @@ final class UpstreamMcpParityTest extends TestCase
         // The server's advertised scopes win over the configured ones.
         self::assertStringContainsString('scope=mcp%3Aread+mcp%3Awrite', (string) $tokenRequest->getBody());
 
-        $mcpRequest = $history[3];
+        $mcpRequest = $history[4];
         self::assertSame('Bearer token-abc', $mcpRequest->getHeaderLine('Authorization'));
         self::assertSame('https://mcp.example.com/mcp', (string) $mcpRequest->getUri());
     }
@@ -104,15 +105,16 @@ final class UpstreamMcpParityTest extends TestCase
                 'token_endpoint' => 'https://auth.example.com/token',
             ])),
             new Response(200, [], Json::encode(['access_token' => 'token-abc'])),
+            self::modernDiscoveryResponse(),
             new Response(
                 200,
                 [],
-                Json::encode($this->toolResultResponse()),
+                Json::encode(['jsonrpc' => '2.0', 'id' => 2, 'result' => $this->toolResultResponse()]),
             ),
             new Response(
                 200,
                 [],
-                Json::encode($this->toolResultResponse()),
+                Json::encode(['jsonrpc' => '2.0', 'id' => 3, 'result' => $this->toolResultResponse()]),
             ),
         ], $history);
 
@@ -126,9 +128,8 @@ final class UpstreamMcpParityTest extends TestCase
         $client->callTool('search', []);
         $client->callTool('search', []);
 
-        // 3 discovery/token round trips, then 2 MCP calls: no second token fetch.
-        self::assertSame(5, count($history));
-        self::assertSame('Bearer token-abc', $history[4]->getHeaderLine('Authorization'));
+        self::assertSame(6, count($history));
+        self::assertSame('Bearer token-abc', $history[5]->getHeaderLine('Authorization'));
     }
 
     /**
@@ -772,11 +773,12 @@ final class UpstreamMcpParityTest extends TestCase
             . "event: message\n"
             . 'data: ' . Json::encode([
                 'jsonrpc' => '2.0',
-                'id' => 1,
+                'id' => 2,
                 'result' => ['content' => [], 'isError' => false],
             ]) . "\n\n";
 
         $mock = new MockHandler([
+            self::modernDiscoveryResponse(),
             new Response(200, ['Content-Type' => 'text/event-stream'], $body),
         ]);
         $transport = new HttpMcpTransport(
@@ -931,6 +933,13 @@ final class UpstreamMcpParityTest extends TestCase
         $block = $result->content[0] ?? null;
 
         return $block instanceof \Strands\Messages\TextBlock ? $block->text : null;
+    }
+
+    private static function modernDiscoveryResponse(): Response
+    {
+        return new Response(200, [], Json::encode([
+            'jsonrpc' => '2.0', 'id' => 1, 'result' => ['supportedVersions' => ['2026-07-28']],
+        ]));
     }
 
     /** @return array<string, mixed> */
