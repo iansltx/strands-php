@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use Amp\CancelledException;
 use Amp\DeferredFuture;
 use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\StateStore;
 use Strands\BackgroundTasks\BackgroundTask;
@@ -83,6 +85,35 @@ final class CurrentBackgroundTaskManagerTest extends TestCase
             self::assertSame(TaskStatus::Queued, $manager->get($next->id)->status);
             self::assertSame(TaskStatus::Completed, $manager->wait($next->id, new TimeoutCancellation(2))->status);
             self::assertSame(TaskStatus::Failed, $manager->get($slow->id)->status);
+        } finally {
+            $manager->close();
+        }
+    }
+
+    public function testToolAbortIsDistinctFromATimeoutOrAnErrorMessage(): void
+    {
+        $manager = new InProcessTaskManager();
+        try {
+            $outcomes = [
+                [new CancelledException(), TaskStatus::Cancelled, null],
+                [new CancelledException(new TimeoutException()), TaskStatus::Failed, 'tool_error'],
+                [new \RuntimeException('The operation was cancelled'), TaskStatus::Failed, 'tool_error'],
+            ];
+            foreach ($outcomes as [$error, $status, $failure]) {
+                $task = $manager->submit(
+                    new ToolUseBlock('work', 'one'),
+                    new StateStore(),
+                    static fn (): ToolResultBlock => new ToolResultBlock('one', 'error', [], $error),
+                );
+                $settled = $manager->wait($task->id, new TimeoutCancellation(2));
+                self::assertSame($status, $settled->status);
+                self::assertSame($failure, $settled->error['type'] ?? null);
+            }
+
+            $thrown = $manager->submit(new ToolUseBlock('work', 'two'), new StateStore(), static function (): never {
+                throw new CancelledException();
+            });
+            self::assertSame(TaskStatus::Cancelled, $manager->wait($thrown->id)->status);
         } finally {
             $manager->close();
         }

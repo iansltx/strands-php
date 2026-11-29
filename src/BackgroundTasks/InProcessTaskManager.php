@@ -9,6 +9,7 @@ use Amp\CancelledException;
 use Amp\CompositeCancellation;
 use Amp\DeferredFuture;
 use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
 use Closure;
 use Strands\Agent\InvocationContext;
 use Strands\Agent\StateStore;
@@ -229,6 +230,8 @@ final class InProcessTaskManager
             }
             if ($result->status === 'success') {
                 $this->transition($record, TaskStatus::Completed, $result->content);
+            } elseif (self::isAbort($result->error)) {
+                $this->transition($record, TaskStatus::Cancelled);
             } else {
                 $text = $result->content[0] ?? null;
                 $message = $result->error?->getMessage() ?? ($text instanceof TextBlock ? $text->text : 'Background tool returned an error.');
@@ -248,7 +251,7 @@ final class InProcessTaskManager
             if ($record->task->status === TaskStatus::Working) {
                 if ($deadline?->isRequested() === true) {
                     $this->failure($record, 'timeout', 'Background task timed out.');
-                } elseif ($cancellation->isRequested()) {
+                } elseif ($cancellation->isRequested() || self::isAbort($error)) {
                     $this->transition($record, TaskStatus::Cancelled);
                 } else {
                     $this->failure($record, 'execution_error', $error->getMessage());
@@ -263,6 +266,11 @@ final class InProcessTaskManager
                 $deadline->unsubscribe($timer);
             }
         }
+    }
+
+    private static function isAbort(?\Throwable $error): bool
+    {
+        return $error instanceof CancelledException && !($error->getPrevious() instanceof TimeoutException);
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Tests\Unit;
 
+use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Amp\TimeoutCancellation;
 use PHPUnit\Framework\TestCase;
@@ -150,6 +151,35 @@ final class CurrentBackgroundAgentTest extends TestCase
             self::assertSame('next invocation completed', $agent->invoke('continue')->text());
         } finally {
             $release->complete();
+            $agent->shutdown();
+        }
+    }
+
+    public function testBackgroundToolAbortIsDeliveredAsCancelledAndLetsTheAgentFinish(): void
+    {
+        $tool = new FunctionTool('work', 'Run an independent operation.', [], static function (): never {
+            $cancellation = new DeferredCancellation();
+            $cancellation->cancel();
+            $cancellation->getCancellation()->throwIfRequested();
+            throw new \LogicException('The independently cancelled operation was allowed to proceed.');
+        });
+        $model = new AgenticScriptedModel([Events::toolUse('work', 'one', '{}'), Events::text('done')]);
+        $agent = new Agent(new AgentConfig($model, tools: [$tool], backgroundTasks: new BackgroundTasksConfig(always: ['work'])));
+
+        try {
+            self::assertSame('done', $agent->invoke('start')->text());
+            $delivery = array_last($model->inputs[1]);
+            self::assertNotNull($delivery);
+            $result = $delivery->content[0] ?? null;
+            self::assertInstanceOf(ToolResultBlock::class, $result);
+            self::assertSame('success', $result->status);
+            self::assertCount(1, $result->content);
+            $metadata = $result->content[0]->toArray()['json'];
+            self::assertSame('one', $metadata['tool_use_id']);
+            self::assertSame('cancelled', $metadata['status']);
+            self::assertArrayNotHasKey('error', $metadata);
+            self::assertSame([], $agent->backgroundTaskManager()?->list());
+        } finally {
             $agent->shutdown();
         }
     }
