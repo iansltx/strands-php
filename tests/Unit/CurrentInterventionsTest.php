@@ -45,7 +45,7 @@ final class CurrentInterventionsTest extends TestCase
             {
                 return new Transform(static function () use ($event): void {
                     $use = $event->toolUse;
-                    $event->toolUse = new ToolUseBlock($use->toolUseId, $use->name, ['message' => 'redacted']);
+                    $event->toolUse = new ToolUseBlock($use->name, $use->toolUseId, ['message' => 'redacted']);
                 });
             }
 

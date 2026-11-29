@@ -50,6 +50,8 @@ echo $result->text();
 
 Pass a `.cedar` policy path to the harness `interventions` option, or create `Strands\VendedInterventions\Cedar\CedarAuthorization` and add it to `AgentConfig::interventions`. Install `cedarpy==4.12.2` in a Python environment. Install `cedar-policy-mcp-schema-generator==0.7.0` there too if you want Cedar to generate schemas from tool specs. Set `STRANDS_CEDAR_PYTHON` to the interpreter path when it differs from `python3`.
 
+For temporal policies, pass `Strands\VendedInterventions\Dogwood\DogwoodAuthorization` to `AgentConfig::interventions`. Install `dogwood-aws==1.2.0` in a Python environment. Set `STRANDS_DOGWOOD_PYTHON` to the interpreter path when it differs from `python3`. The handler records tool requests and outcomes in the Dogwood engine for subsequent policy decisions.
+
 ## Quality gates
 
 ```sh
