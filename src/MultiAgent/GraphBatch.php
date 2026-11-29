@@ -13,6 +13,7 @@ use Generator;
 use Strands\Agent\AgentResult;
 use Strands\Agent\CancellationSignal;
 use Strands\Runtime\AmpCancellationSignal;
+use Strands\Runtime\CancellationScope;
 use Strands\Runtime\ExecutionDeadline;
 use Strands\Runtime\TaskPool;
 use Strands\Telemetry\CurrentContext;
@@ -80,20 +81,20 @@ final class GraphBatch
         $result = null;
         $error = null;
         try {
-            $stream = $node(new AmpCancellationSignal($cancel));
-            foreach ($stream as $event) {
-                if ($cancel->isRequested()) {
-                    break;
+            $result = CancellationScope::run($cancel, static function () use ($node, $publish, $cancel): AgentResult|MultiAgentRunResult|null {
+                $stream = $node(new AmpCancellationSignal($cancel));
+                foreach ($stream as $event) {
+                    if ($cancel->isRequested()) {
+                        return null;
+                    }
+                    $publish($event);
                 }
-                $publish($event);
-            }
-            if (!$stream->valid()) {
-                $result = $stream->getReturn();
-            }
+
+                return $stream->getReturn();
+            });
         } catch (\Throwable $caught) {
             $error = $caught;
         } finally {
-            unset($stream);
             $deadline?->close();
         }
 

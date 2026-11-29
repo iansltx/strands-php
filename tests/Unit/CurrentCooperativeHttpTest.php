@@ -6,6 +6,8 @@ namespace Strands\Tests\Unit;
 
 use Amp\ByteStream\ReadableIterableStream;
 use Amp\Cancellation;
+use Amp\CancelledException;
+use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Amp\Http\Client\DelegateHttpClient;
 use Amp\Http\Client\Request;
@@ -16,6 +18,7 @@ use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\HandlerStack;
 use PHPUnit\Framework\TestCase;
 use Strands\Models\CooperativeHttpHandler;
+use Strands\Runtime\CancellationScope;
 
 use function Amp\async;
 use function Amp\delay;
@@ -121,5 +124,26 @@ final class CurrentCooperativeHttpTest extends TestCase
             $body->close();
         }
         self::assertTrue($cancellation->isRequested());
+    }
+
+    public function testParentCancellationAbortsARequestStillWaitingForHeaders(): void
+    {
+        $parent = new DeferredCancellation();
+        $waiting = new DeferredFuture();
+        $never = new DeferredFuture();
+        $amp = $this->createMock(DelegateHttpClient::class);
+        $amp->expects(self::once())->method('request')->willReturnCallback(static function (Request $request, Cancellation $signal) use ($waiting, $never): Response {
+            $waiting->complete(null);
+            $never->getFuture()->await($signal);
+
+            return new Response('1.1', 200, null, [], '', $request);
+        });
+        $client = new Client(['handler' => HandlerStack::create(new CooperativeHttpHandler($amp)), 'proxy' => []]);
+        $transfer = async(static fn () => CancellationScope::run($parent->getCancellation(), static fn () => $client->request('GET', 'https://model.example/response')));
+        $waiting->getFuture()->await();
+        $parent->cancel();
+
+        $this->expectException(CancelledException::class);
+        $transfer->await();
     }
 }

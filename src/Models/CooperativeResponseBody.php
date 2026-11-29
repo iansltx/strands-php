@@ -6,6 +6,7 @@ namespace Strands\Models;
 
 use Amp\ByteStream\ReadableStream;
 use Amp\Cancellation;
+use Amp\CompositeCancellation;
 use Amp\DeferredCancellation;
 use Psr\Http\Message\StreamInterface;
 
@@ -19,6 +20,7 @@ final class CooperativeResponseBody implements StreamInterface
     public function __construct(
         private readonly ReadableStream $body,
         private ?DeferredCancellation $transfer = null,
+        private ?Cancellation $requestSignal = null,
     ) {
     }
 
@@ -38,6 +40,7 @@ final class CooperativeResponseBody implements StreamInterface
         $this->body->close();
         $this->transfer?->cancel();
         $this->transfer = null;
+        $this->requestSignal = null;
     }
 
     public function detach(): mixed
@@ -105,6 +108,9 @@ final class CooperativeResponseBody implements StreamInterface
         if ($length === 0 || $this->eof()) {
             return '';
         }
+        if ($this->requestSignal !== null) {
+            $cancellation = $cancellation === null ? $this->requestSignal : new CompositeCancellation($this->requestSignal, $cancellation);
+        }
         while ($this->pending === '' && !$this->ended) {
             $chunk = $this->body->read($cancellation);
             $this->pending = $chunk ?? '';
@@ -112,6 +118,7 @@ final class CooperativeResponseBody implements StreamInterface
         }
         if ($this->ended) {
             $this->transfer = null;
+            $this->requestSignal = null;
         }
         $result = substr($this->pending, 0, $length);
         $this->pending = substr($this->pending, strlen($result));

@@ -62,16 +62,24 @@ final class CancellationAwareModelStream extends Model
     public function stream(array $messages, ?StreamOptions $options = null): iterable
     {
         $sawMessageStop = false;
-        foreach ($this->inner->stream($messages, $options) as $event) {
-            if ($options?->cancellationSignal?->isCancelled()) {
-                $this->streamCancelled = true;
-                return;
+        try {
+            foreach ($this->inner->stream($messages, $options) as $event) {
+                if ($options?->cancellationSignal?->isCancelled()) {
+                    $this->streamCancelled = true;
+                    return;
+                }
+                $sawMessageStop = $sawMessageStop || $event instanceof ModelMessageStopEvent;
+                if ($event instanceof ModelMetadataEvent) {
+                    $this->metadata = $event;
+                }
+                yield $event;
             }
-            $sawMessageStop = $sawMessageStop || $event instanceof ModelMessageStopEvent;
-            if ($event instanceof ModelMetadataEvent) {
-                $this->metadata = $event;
+        } catch (\Throwable $error) {
+            if (!$options?->cancellationSignal?->isCancelled()) {
+                throw $error;
             }
-            yield $event;
+            $this->streamCancelled = true;
+            return;
         }
 
         // A provider may abort in flight without emitting messageStop.

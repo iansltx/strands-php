@@ -8,6 +8,9 @@ use Generator;
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Utils;
+use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\UriInterface;
 use Strands\Exceptions\ContextWindowOverflowError;
 use Strands\Exceptions\MaxTokensException;
@@ -25,6 +28,7 @@ use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Runtime\CancellationScope;
 use Strands\Support\Json;
 
 abstract class Model
@@ -135,8 +139,20 @@ abstract class Model
     protected function createHttpClient(?string $baseUri = null): Client
     {
         $options = $baseUri === null ? [] : ['base_uri' => $baseUri];
-        if ($this->configBool('cooperativeHttp')) {
+        $cooperative = $this->configValue('cooperativeHttp');
+        if ($cooperative === true) {
             $options['handler'] = HandlerStack::create(new CooperativeHttpHandler());
+        } elseif ($cooperative !== false) {
+            $defaultHandler = Utils::chooseHandler();
+            $options['handler'] = HandlerStack::create(static function (RequestInterface $request, array $options) use ($defaultHandler): PromiseInterface {
+                if (CancellationScope::current() === null) {
+                    return $defaultHandler($request, $options);
+                }
+                static $cooperativeHandler = null;
+                $cooperativeHandler ??= new CooperativeHttpHandler();
+
+                return $cooperativeHandler($request, $options);
+            });
         }
 
         return new Client($options);

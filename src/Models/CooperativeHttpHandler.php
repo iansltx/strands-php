@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
+use Amp\Cancellation;
+use Amp\CompositeCancellation;
 use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Amp\Http\Client\DelegateHttpClient;
@@ -19,6 +21,7 @@ use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\Utils;
 use Psr\Http\Message\RequestInterface;
+use Strands\Runtime\CancellationScope;
 
 use function Amp\async;
 use function Amp\delay;
@@ -45,17 +48,22 @@ final class CooperativeHttpHandler
             return Utils::chooseHandler()($request, $options);
         }
         $cancellation = new DeferredCancellation();
+        $parent = CancellationScope::current();
+        $signal = $cancellation->getCancellation();
+        if ($parent !== null) {
+            $signal = new CompositeCancellation($parent, $signal);
+        }
         $settlement = new DeferredFuture();
         $promise = new Promise(static function () use ($settlement): void {
             $settlement->getFuture()->await();
         }, $cancellation->cancel(...));
-        async(function () use ($request, $options, $cancellation, $promise, $settlement): void {
+        async(function () use ($request, $options, $cancellation, $signal, $promise, $settlement): void {
             try {
                 $delay = $options['delay'] ?? 0;
                 if ($delay > 0) {
-                    delay($delay / 1_000, cancellation: $cancellation->getCancellation());
+                    delay($delay / 1_000, cancellation: $signal);
                 }
-                $response = $this->send($request, $options, $cancellation);
+                $response = $this->send($request, $options, $cancellation, $signal);
                 $promise->resolve($response);
             } catch (\Throwable $error) {
                 if ($promise->getState() === PromiseInterface::PENDING) {
@@ -69,7 +77,7 @@ final class CooperativeHttpHandler
     }
 
     /** @param array<string, mixed> $options */
-    private function send(RequestInterface $original, array $options, DeferredCancellation $cancellation): Response
+    private function send(RequestInterface $original, array $options, DeferredCancellation $cancellation, Cancellation $signal): Response
     {
         $method = $original->getMethod();
         if ($method === '') {
@@ -85,10 +93,10 @@ final class CooperativeHttpHandler
             $request->setTlsHandshakeTimeout($options['connect_timeout']);
         }
         try {
-            $response = $this->client->request($request, $cancellation->getCancellation());
+            $response = $this->client->request($request, $signal);
             $body = ($options['stream'] ?? false) === true && $response->getStatus() < 400
-                ? new CooperativeResponseBody($response->getBody(), $cancellation)
-                : $response->getBody()->buffer($cancellation->getCancellation());
+                ? new CooperativeResponseBody($response->getBody(), $cancellation, $signal)
+                : $response->getBody()->buffer($signal);
         } catch (SocketException | TimeoutException $error) {
             throw new ConnectException($error->getMessage(), $original, $error);
         } catch (HttpException $error) {
