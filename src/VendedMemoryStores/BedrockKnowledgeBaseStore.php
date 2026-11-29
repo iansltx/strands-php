@@ -4,17 +4,24 @@ declare(strict_types=1);
 
 namespace Strands\VendedMemoryStores;
 
+use Amp\DeferredFuture;
+use Amp\Future;
+use GuzzleHttp\Exception\RequestException;
 use Strands\Memory\MemoryEntry;
 use Strands\Memory\MemoryStoreConfig;
 use Strands\Memory\MemoryStoreLifecycle;
 use Strands\Memory\SearchOptions;
 use Strands\Memory\WritableMemoryStore;
+use Strands\Runtime\CancellationScope;
+use Strands\Support\Identifier;
 use Strands\Support\Json;
 
 final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStoreLifecycle
 {
     private readonly MemoryStoreConfig $configuration;
     private ?string $type;
+    /** @var Future<null>|null */
+    private ?Future $initialization = null;
 
     /**
      * @param array<string, mixed>|null $filter
@@ -58,16 +65,32 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
         if ($this->type !== null) {
             return;
         }
-        $response = $this->connection->client->json(
-            $this->agentEndpoint(),
-            'GET',
-            '/knowledgebases/' . rawurlencode($this->connection->knowledgeBaseId)
-        );
-        $type = $response['knowledgeBase']['knowledgeBaseConfiguration']['type'] ?? null;
-        if (!is_string($type) || $type === '') {
-            throw new \UnexpectedValueException('Knowledge base response did not contain a type.');
+        if ($this->initialization !== null) {
+            $this->initialization->await(CancellationScope::current());
+            return;
         }
-        $this->type = $type;
+
+        /** @var DeferredFuture<null> $initialization */
+        $initialization = new DeferredFuture();
+        $this->initialization = $initialization->getFuture()->ignore();
+        try {
+            $response = $this->connection->client->json(
+                $this->agentEndpoint(),
+                'GET',
+                '/knowledgebases/' . rawurlencode($this->connection->knowledgeBaseId)
+            );
+            $type = $response['knowledgeBase']['knowledgeBaseConfiguration']['type'] ?? null;
+            if (!is_string($type) || $type === '') {
+                throw new \UnexpectedValueException('Knowledge base response did not contain a type.');
+            }
+            $this->type = $type;
+            $initialization->complete(null);
+        } catch (\Throwable $error) {
+            $initialization->error($error);
+            throw $error;
+        } finally {
+            $this->initialization = null;
+        }
     }
 
     /** @return list<MemoryEntry> */
@@ -77,7 +100,7 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
         $search = ['numberOfResults' => ($options ?? new SearchOptions())->maxSearchResults ??
             $this->configuration->maxSearchResults ?? 3];
         $filter = $this->filter;
-        if ($filter === null && $this->scope !== null && $this->scope !== '') {
+        if (($filter === null || $filter === []) && $this->scope !== null && $this->scope !== '') {
             $filter = ['equals' => ['key' => $this->connection->scopeMetadataKey, 'value' => $this->scope]];
         }
         if ($filter !== null && $filter !== []) {
@@ -140,7 +163,8 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
         if (!$this->configuration->writable || trim($content) === '') {
             throw new \InvalidArgumentException('Knowledge base must be writable and content must not be empty.');
         }
-        $id = bin2hex(random_bytes(16));
+        $token = Identifier::uuid7();
+        $id = $token;
         $attributes = $this->attributes($metadata ?? []);
         if ($this->connection->dataSourceType === 'S3') {
             [$id, $document] = $this->uploadS3($id, $content, $attributes);
@@ -159,15 +183,36 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
                 }
             }
         }
-        $this->connection->client->json(
-            $this->agentEndpoint(),
-            'POST',
-            '/knowledgebases/' . rawurlencode($this->connection->knowledgeBaseId) . '/datasources/' .
-            rawurlencode($this->connection->dataSourceId ?? '') . '/documents',
-            ['documents' => [$document]]
-        );
+        try {
+            $this->connection->client->json(
+                $this->agentEndpoint(),
+                'PUT',
+                '/knowledgebases/' . rawurlencode($this->connection->knowledgeBaseId) . '/datasources/' .
+                rawurlencode($this->connection->dataSourceId ?? '') . '/documents',
+                ['clientToken' => $token, 'documents' => [$document]]
+            );
+        } catch (RequestException $error) {
+            if ($this->missingAccessControlList($error)) {
+                throw new \InvalidArgumentException('Set accessControlList to write to an ACL-enabled data source.', previous: $error);
+            }
+            throw $error;
+        }
 
         return $id;
+    }
+
+    private function missingAccessControlList(RequestException $error): bool
+    {
+        $response = $error->getResponse();
+        if ($this->accessControlList !== [] || $response === null || $response->getStatusCode() !== 400) {
+            return false;
+        }
+        $body = json_decode((string) $response->getBody(), true);
+        $type = $response->getHeaderLine('x-amzn-errortype') ?: ($body['__type'] ?? '');
+        $message = $body['message'] ?? $body['Message'] ?? '';
+
+        return is_string($type) && str_contains($type, 'ValidationException') &&
+            is_string($message) && stripos($message, 'accessControlList') !== false;
     }
 
     /**
@@ -211,13 +256,14 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
         $uri = 's3://' . $bucket . '/' . $key;
         $endpoint = 'https://' . $bucket . '.s3.' . $this->connection->client->region() . '.amazonaws.com';
         $path = '/' . implode('/', array_map(rawurlencode(...), explode('/', $key)));
-        $this->connection->client->request('s3', $endpoint, 'PUT', $path, $content, 'text/plain');
+        $this->connection->client->request('s3', $endpoint, 'PUT', $path, $content, 'text/plain; charset=utf-8');
         $document = ['content' => ['dataSourceType' => 'S3', 's3' => ['s3Location' => ['uri' => $uri]]]];
         if ($attributes !== [] || $this->accessControlList !== []) {
-            $sidecar = ['metadataAttributes' => []];
+            $sidecarAttributes = [];
             foreach ($attributes as $attribute) {
-                $sidecar['metadataAttributes'][$attribute['key']] = ['value' => $attribute['value'], 'includeForEmbedding' => false];
+                $sidecarAttributes[$attribute['key']] = ['value' => $attribute['value'], 'includeForEmbedding' => false];
             }
+            $sidecar = ['metadataAttributes' => (object) $sidecarAttributes];
             if ($this->accessControlList !== []) {
                 $sidecar['accessControlList'] = array_map(static fn(array $entry): array => [
                     'Name' => $entry['name'], 'Type' => $entry['type'], 'Access' => $entry['access'],
@@ -232,11 +278,15 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
 
     private function runtimeEndpoint(): string
     {
-        return 'https://bedrock-agent-runtime.' . $this->connection->client->region() . '.amazonaws.com';
+        return $this->connection->runtimeEndpoint ??
+            (getenv('AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME') ?: getenv('AWS_ENDPOINT_URL')
+                ?: 'https://bedrock-agent-runtime.' . $this->connection->client->region() . '.amazonaws.com');
     }
 
     private function agentEndpoint(): string
     {
-        return 'https://bedrock-agent.' . $this->connection->client->region() . '.amazonaws.com';
+        return $this->connection->agentEndpoint ??
+            (getenv('AWS_ENDPOINT_URL_BEDROCK_AGENT') ?: getenv('AWS_ENDPOINT_URL')
+                ?: 'https://bedrock-agent.' . $this->connection->client->region() . '.amazonaws.com');
     }
 }

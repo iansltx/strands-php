@@ -6,10 +6,12 @@ namespace Strands\Memory;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Psr7\Request;
 use Psr\Http\Message\ResponseInterface;
-use Strands\Support\Json;
+use Strands\Models\CooperativeHttpHandler;
 use Strands\Support\AwsSignatureV4;
+use Strands\Support\Json;
 
 final readonly class AwsHttpClient
 {
@@ -22,11 +24,11 @@ final readonly class AwsHttpClient
     public function __construct(
         ?ClientInterface $client = null,
         ?string $region = null,
-        ?string $accessKeyId = null,
-        ?string $secretAccessKey = null,
-        ?string $sessionToken = null,
+        #[\SensitiveParameter] ?string $accessKeyId = null,
+        #[\SensitiveParameter] ?string $secretAccessKey = null,
+        #[\SensitiveParameter] ?string $sessionToken = null,
     ) {
-        $this->client = $client ?? new Client();
+        $this->client = $client ?? new Client(['handler' => HandlerStack::create(new CooperativeHttpHandler())]);
         $this->region = $region ?? (getenv('AWS_REGION') ?: getenv('AWS_DEFAULT_REGION') ?: 'us-east-1');
         $this->accessKeyId = $accessKeyId ?? (getenv('AWS_ACCESS_KEY_ID') ?: '');
         $this->secretAccessKey = $secretAccessKey ?? (getenv('AWS_SECRET_ACCESS_KEY') ?: '');

@@ -17,6 +17,8 @@ final readonly class BedrockKnowledgeBaseConfig
         public string $scopeMetadataKey = 'namespace',
         public ?string $s3Bucket = null,
         public string $s3Prefix = 'memories/',
+        public ?string $agentEndpoint = null,
+        public ?string $runtimeEndpoint = null,
     ) {
         if (
             $knowledgeBaseId === '' || $scopeMetadataKey === '' ||
