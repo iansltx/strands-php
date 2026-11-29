@@ -119,6 +119,8 @@ final class McpConfigLoaderTest extends TestCase
                             'Bearer ${env:MCP_CONFIG_LOADER_TOKEN}',
                     ],
                     "timeoutSeconds" => 7,
+                    "startup_timeout" => 15,
+                    "auto_reconnect" => true,
                 ],
                 "events" => (object) [
                     "transport" => "sse",
@@ -137,6 +139,8 @@ final class McpConfigLoaderTest extends TestCase
         self::assertInstanceOf(TransportMcpClient::class, $clients["events"]);
         self::assertSame("api", $clients["api"]->config->serverName);
         self::assertSame(7, $clients["api"]->config->requestTimeoutSeconds);
+        self::assertSame(15, $clients["api"]->config->startupTimeoutSeconds);
+        self::assertTrue($clients["api"]->config->autoReconnect);
 
         $http = self::readPrivateProperty($clients["api"], "transport");
         $sse = self::readPrivateProperty($clients["events"], "transport");

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Mcp;
 
+use function Amp\delay;
+
 final class McpSystemTaskRuntime implements McpTaskRuntime
 {
     public function now(): float
@@ -13,6 +15,6 @@ final class McpSystemTaskRuntime implements McpTaskRuntime
 
     public function sleep(int $milliseconds): void
     {
-        usleep($milliseconds * 1_000);
+        delay($milliseconds / 1_000);
     }
 }

@@ -47,6 +47,7 @@ final readonly class McpClientConfig
         public bool $resetTimeoutOnProgress = false,
         public ?int $maxTotalRequestSeconds = null,
         public int $startupTimeoutSeconds = 30,
+        public bool $autoReconnect = false,
     ) {
         if ($serverName === "") {
             throw new \InvalidArgumentException(

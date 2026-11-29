@@ -19,6 +19,7 @@ use function Amp\async;
 final class TransportMcpClient implements McpTaskClient
 {
     use McpV2TaskMethods;
+    use McpConnectionRecovery;
 
     /**
      * The finalized SEP-2663 tasks extension identifier.
@@ -93,13 +94,20 @@ final class TransportMcpClient implements McpTaskClient
         if ($cancellation?->isCancelled()) {
             throw new McpRequestCancelledException('The MCP connection wait was cancelled.');
         }
-        if ($reconnect && ($this->initializeResult !== null || $this->initialization !== null || $this->connectionFailure !== null)) {
+        $hasConnectionAttempt = $this->initializeResult !== null || $this->initialization !== null
+            || $this->connectionFailure !== null || $this->recovery !== null;
+        if ($reconnect && $hasConnectionAttempt) {
             $this->close();
         }
         try {
+            if ($this->recovery !== null) {
+                $this->waitForRecovery($this->recovery, $cancellation);
+            }
             $this->initializeSession(cancellation: $cancellation);
         } catch (McpTaskCancelledException $error) {
             throw new McpRequestCancelledException('The MCP connection wait was cancelled.', previous: $error);
+        } catch (McpRequestCancelledException $error) {
+            throw $error;
         } catch (\Throwable $error) {
             if (!$this->config->continueOnError || $this->connectionFailure === null) {
                 throw $error;
@@ -274,6 +282,12 @@ final class TransportMcpClient implements McpTaskClient
     }
 
     public function close(): void
+    {
+        $this->abortRecovery();
+        $this->resetConnection();
+    }
+
+    private function resetConnection(): void
     {
         if ($this->closed) {
             return;
@@ -569,7 +583,7 @@ final class TransportMcpClient implements McpTaskClient
         }
 
         try {
-            $result = $this->request("tools/call", $params, $options);
+            $result = $this->requestToolRound($params, $options);
             if (($result['resultType'] ?? null) === 'task') {
                 throw new McpProtocolException(-32603, 'MCP task handle returned without a negotiated, enabled task lifecycle.');
             }
@@ -988,13 +1002,16 @@ final class TransportMcpClient implements McpTaskClient
      */
     private function request(string $method, array $params = [], ?McpRequestOptions $options = null): array
     {
+        $negotiating = $method === 'server/discover' || $method === 'initialize';
+        if (!$negotiating && $this->initializeResult === null) {
+            $this->joinRecovery($options?->cancellation);
+        }
         if ($this->closed) {
             throw new \RuntimeException(
                 "MCP client is closed. Call initialize() before issuing requests.",
             );
         }
 
-        $negotiating = $method === 'server/discover' || $method === 'initialize';
         if (
             !$negotiating && $this->initializeResult === null
             && ($this->transport instanceof HttpMcpTransport || $this->transport instanceof StdioMcpTransport

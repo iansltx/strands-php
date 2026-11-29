@@ -143,7 +143,7 @@ final class SseMcpTransport extends HttpMcpTransport
         $startup = EventLoop::delay($timeout, static fn () => $stream->cancel());
         $this->destination = $ready->getFuture();
         async(static function () use ($owner, $client, $url, $headers, $timeout, $ready, $stop, $startup): void {
-            $failure = new McpConnectionException('The MCP SSE connection ended.');
+            $failure = new McpConnectionLostException('The MCP SSE connection ended.');
             $body = null;
             try {
                 $response = self::sendHttp($client, 'GET', $url, [
@@ -169,7 +169,7 @@ final class SseMcpTransport extends HttpMcpTransport
                 }
             } catch (\Throwable $error) {
                 $failure = $error instanceof McpConnectionException ? $error
-                    : new McpConnectionException('The MCP SSE stream failed.', previous: $error);
+                    : new McpConnectionLostException('The MCP SSE stream failed.', previous: $error);
             } finally {
                 EventLoop::cancel($startup);
                 $body?->close();

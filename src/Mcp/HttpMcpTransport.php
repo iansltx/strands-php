@@ -171,8 +171,11 @@ class HttpMcpTransport implements
         $cancellation = new CompositeCancellation($deadline->cancellation(), $stop);
         $body = null;
         $sent = false;
+        $headerValues = [];
         try {
             $headers = $this->rpcHeaders($payload, $options);
+            $session = $this->sessionId;
+            $headerValues = array_change_key_case($headers);
             $cancellation->throwIfRequested();
             $transportTimeout = $options->maxTotalTimeoutMilliseconds
                 ?? ($options->resetTimeoutOnProgress ? 0 : $options->timeoutMilliseconds);
@@ -186,9 +189,11 @@ class HttpMcpTransport implements
             ], $cancellation);
             $body = $response->getBody();
             $status = $response->getStatusCode();
-            if ($status === 404 && $this->sessionId !== null && ($headers['Mcp-Session-Id'] ?? null) === $this->sessionId) {
-                $this->sessionId = $this->protocolVersion = null;
-                throw new McpConnectionException('The MCP HTTP session expired.');
+            if ($status === 404 && $session !== null && ($headerValues['mcp-session-id'] ?? null) === $session) {
+                if ($session === $this->sessionId) {
+                    $this->sessionId = $this->protocolVersion = null;
+                }
+                throw new McpConnectionLostException('The MCP HTTP session expired.');
             }
             if ($status < 200 || $status >= 300) {
                 if (($payload['method'] ?? null) === 'server/discover' && in_array($status, [400, 404, 405, 406, 415, 422], true)) {
@@ -211,7 +216,7 @@ class HttpMcpTransport implements
                 throw new McpConnectionException('The MCP HTTP connection was closed.', previous: $error);
             }
             if ($options->cancellation?->isCancelled()) {
-                if ($sent && $requestId !== null && ($headers['Mcp-Protocol-Version'] ?? null) !== McpClientConfig::MODERN_PROTOCOL_VERSION) {
+                if ($sent && $requestId !== null && ($headerValues['mcp-protocol-version'] ?? null) !== McpClientConfig::MODERN_PROTOCOL_VERSION) {
                     $body?->close();
                     $body = null;
                     $this->cancelRemote($requestId);
@@ -245,6 +250,9 @@ class HttpMcpTransport implements
         $subscription = $cancellation->subscribe($promise->cancel(...));
         try {
             $response = $promise->wait();
+            if ($cancellation->isRequested() && $response instanceof ResponseInterface) {
+                $response->getBody()->close();
+            }
             $cancellation->throwIfRequested();
         } finally {
             $cancellation->unsubscribe($subscription);
@@ -370,7 +378,7 @@ class HttpMcpTransport implements
         if (!$expectsBody) {
             return [];
         }
-        throw new McpConnectionException('MCP SSE response did not contain a matching data event.');
+        throw new McpConnectionLostException('MCP SSE response did not contain a matching data event.');
     }
 
     /** @return \Generator<int, string> */

@@ -374,6 +374,11 @@ final class McpConfigLoader
                 'startupTimeoutSeconds',
                 self::optionalInt($server, 'startup_timeout', $base->startupTimeoutSeconds),
             ),
+            autoReconnect: self::optionalBool(
+                $server,
+                'autoReconnect',
+                self::optionalBool($server, 'auto_reconnect', $base->autoReconnect),
+            ),
             taskExecution: self::taskExecutionConfig(
                 $server,
                 $base->taskExecution,

@@ -168,7 +168,9 @@ trait McpV2TaskMethods
         }
         $timeout = $this->taskRemaining($deadline);
         try {
-            $result = $this->request($method, $params, new McpRequestOptions($timeout, $headers));
+            $result = $this->request($method, $params, new McpRequestOptions($timeout, $headers, cancellation: $options?->cancellation));
+        } catch (McpRequestCancelledException $error) {
+            throw new McpTaskCancelledException(self::CANCELLED_MESSAGE, previous: $error);
         } catch (\Throwable $exception) {
             if ($this->taskRuntime->now() >= $deadline) {
                 throw new McpTaskTimeoutException('MCP task request deadline exceeded.', previous: $exception);
