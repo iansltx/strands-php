@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\ClientException;
+use Psr\Http\Message\UriInterface;
+use Strands\Exceptions\ModelException;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\DocumentBlock;
@@ -25,6 +28,7 @@ class OpenAICompatibleModel extends Model
 {
     protected ClientInterface $client;
     protected ?string $apiKey;
+    private readonly string $baseUri;
 
     /** @param array<string, mixed> $additionalConfig */
     public function __construct(
@@ -44,6 +48,7 @@ class OpenAICompatibleModel extends Model
             $apiKey = (string) getenv($apiKeyEnvironmentVariable);
         }
         $this->apiKey = $apiKey;
+        $this->baseUri = $baseUri;
         $this->client = $client ?? $this->createHttpClient($baseUri);
     }
 
@@ -72,6 +77,10 @@ class OpenAICompatibleModel extends Model
         }
 
         $body = $this->chatCompletionRequest($messages, $options);
+        $toolLimit = $this->chatToolLimit($body);
+        if ($toolLimit === 'reasoningOff' && ($body['reasoning_effort'] ?? null) === null) {
+            $body['reasoning_effort'] = 'none';
+        }
         $requestOptions = [
             "headers" => $headers,
             "json" => $body,
@@ -103,8 +112,41 @@ class OpenAICompatibleModel extends Model
                 $stream->close();
             }
         } catch (\Throwable $exception) {
-            throw $this->mapProviderException($exception, "openai");
+            $mapped = $this->mapProviderException($exception, 'openai');
+            if ($toolLimit === 'unsupported' && self::rejectedReasoningEffort($exception)) {
+                throw new ModelException($mapped->getMessage() . ' Use OpenAIResponsesModel to send tools with this model.', previous: $mapped);
+            }
+            throw $mapped;
         }
+    }
+
+    /** @param array<string, mixed> $request */
+    private function chatToolLimit(array $request): ?string
+    {
+        $tools = $request['tools'] ?? null;
+        $model = $request['model'] ?? null;
+        if (!is_array($tools) || $tools === [] || !is_string($model)) {
+            return null;
+        }
+        $uri = $this->client->getConfig('base_uri');
+        $base = is_string($uri) || $uri instanceof UriInterface ? (string) $uri : $this->baseUri;
+        $host = parse_url($base, PHP_URL_HOST);
+        if (!is_string($host) || preg_match('/\A(?:api\.openai\.com|bedrock-mantle\.[a-z0-9-]+\.api\.aws)\z/i', $host) !== 1) {
+            return null;
+        }
+
+        return ModelMetadata::lookup($model)?->capabilities->chatCompletionsTools;
+    }
+
+    private static function rejectedReasoningEffort(\Throwable $error): bool
+    {
+        $response = $error instanceof ClientException ? $error->getResponse() : null;
+        if ($response === null || $response->getStatusCode() !== 400) {
+            return false;
+        }
+        $payload = json_decode((string) $response->getBody(), true);
+
+        return is_array($payload) && ($payload['error']['param'] ?? null) === 'reasoning_effort';
     }
 
     protected function path(): string
@@ -140,15 +182,20 @@ class OpenAICompatibleModel extends Model
 
         if ($this->streamingEnabled()) {
             $body["stream"] = true;
-            $body["stream_options"] = array_replace(
-                ["include_usage" => true],
-                $this->configArray("streamOptions", "stream_options"),
-            );
         }
 
         $this->applyCommonConfigFields($body);
+        $body = $this->mergeProviderRequestFields($body);
+        if (($body['stream'] ?? false) === true && !array_key_exists('stream_options', $body)) {
+            $configured = $this->configValue('streamOptions', 'stream_options', []);
+            if ($configured !== null) {
+                $body['stream_options'] = array_replace(['include_usage' => true], $this->configArray('streamOptions', 'stream_options'));
+            }
+        } elseif (($body['stream'] ?? false) !== true || $body['stream_options'] === null) {
+            unset($body['stream_options']);
+        }
 
-        return $this->applyOpenAICacheConfig($this->mergeProviderRequestFields($body), $options);
+        return $this->applyOpenAICacheConfig($body, $options);
     }
 
     /** @param array<string, mixed> $body */
