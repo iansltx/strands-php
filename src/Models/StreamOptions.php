@@ -41,4 +41,20 @@ final readonly class StreamOptions
             invocationId: $this->invocationId,
         );
     }
+
+    /** @param list<ToolSpec> $toolSpecs */
+    public function withTools(array $toolSpecs, ?ToolChoice $toolChoice): self
+    {
+        return new self(
+            $this->systemPrompt,
+            $toolSpecs,
+            $toolChoice,
+            $this->modelState,
+            $this->structuredOutput,
+            $this->sessionId,
+            $this->dynamicTrailingBlocks,
+            $this->cancellationSignal,
+            $this->invocationId,
+        );
+    }
 }

@@ -115,6 +115,16 @@ final class AnthropicModel extends Model
         );
     }
 
+    public function supportsStructuredOutput(): bool
+    {
+        return true;
+    }
+
+    public function negotiatesStructuredOutput(): bool
+    {
+        return true;
+    }
+
     /** @param list<Message> $messages */
     public function countTokens(
         array $messages,
@@ -151,31 +161,65 @@ final class AnthropicModel extends Model
         ?StreamOptions $options = null,
     ): iterable {
         $started = hrtime(true);
-        $body = $this->anthropicRequest(
-            $messages,
-            $options,
-            $this->streamingEnabled(),
-        );
-        try {
-            $response = $this->requestMessages($body);
-            $rawBody = $response->getBody()->getContents();
-            if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($rawBody, $response->getHeaderLine('Content-Type'))) {
-                yield from $this->streamAnthropicEvents($this->bedrockEvents($rawBody), $started);
-
-                return;
+        if ($options?->structuredOutput === null) {
+            $body = $this->anthropicRequest($messages, $options, $this->streamingEnabled());
+            try {
+                yield from $this->streamResponse($this->requestMessages($body), $started);
+            } catch (\Throwable $error) {
+                throw $this->mapProviderException($error, 'anthropic');
             }
-            if (ProviderStreamDecoder::isSse($rawBody)) {
-                yield from $this->streamAnthropicEvents(ProviderStreamDecoder::sseEvents($rawBody), $started);
-
-                return;
-            }
-
-            $data = Json::decodeObject($rawBody);
-            $this->throwIfProviderErrorResponse($data, "anthropic");
-            yield from $this->emitAnthropicResponse($data, $started);
-        } catch (\Throwable $exception) {
-            throw $this->mapProviderException($exception, "anthropic");
+            return;
         }
+
+        $negotiator = new StructuredOutputNegotiator(
+            $this->bedrockClient === null ? 'anthropic' : 'anthropic-bedrock',
+            $this,
+            $options->structuredOutput,
+        );
+        foreach ($negotiator->attempts($options->toolChoice, $this->modelInfo()->capabilities) as $mechanism) {
+            $attempt = $negotiator->options($options, $mechanism);
+            $body = $this->anthropicRequest($messages, $attempt, $this->streamingEnabled());
+            $body['tool_choice'] = $this->formatToolChoice($attempt);
+            if ($mechanism === StructuredOutputMechanism::Forced) {
+                unset($body['thinking']);
+            } elseif ($mechanism === StructuredOutputMechanism::Native) {
+                $output = $body['output_config'] ?? null;
+                $body['output_config'] = array_replace(is_array($output) ? $output : [], [
+                    'format' => ['type' => 'json_schema', 'schema' => $negotiator->nativeSchema],
+                ]);
+                $body['tool_choice'] = ['type' => 'none'];
+            }
+            $emitted = false;
+            try {
+                foreach ($this->streamResponse($this->requestMessages($body), $started) as $event) {
+                    $emitted = true;
+                    yield $event;
+                }
+                return;
+            } catch (\Throwable $error) {
+                if ($emitted || !$negotiator->recordRejection($mechanism, $error)) {
+                    throw $this->mapProviderException($error, 'anthropic');
+                }
+            }
+        }
+    }
+
+    /** @return iterable<ModelStreamEvent> */
+    private function streamResponse(ResponseInterface $response, int|float $started): iterable
+    {
+        $rawBody = $response->getBody()->getContents();
+        if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($rawBody, $response->getHeaderLine('Content-Type'))) {
+            yield from $this->streamAnthropicEvents($this->bedrockEvents($rawBody), $started);
+            return;
+        }
+        if (ProviderStreamDecoder::isSse($rawBody)) {
+            yield from $this->streamAnthropicEvents(ProviderStreamDecoder::sseEvents($rawBody), $started);
+            return;
+        }
+
+        $data = Json::decodeObject($rawBody);
+        $this->throwIfProviderErrorResponse($data, 'anthropic');
+        yield from $this->emitAnthropicResponse($data, $started);
     }
 
     /**

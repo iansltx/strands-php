@@ -138,6 +138,16 @@ final class BedrockModel extends Model
         );
     }
 
+    public function supportsStructuredOutput(): bool
+    {
+        return true;
+    }
+
+    public function negotiatesStructuredOutput(): bool
+    {
+        return true;
+    }
+
     private function namesAnthropic(): bool
     {
         return preg_match('/(?:^|\.)anthropic\.claude-|^claude-/i', basename($this->modelId() ?? '')) === 1;
@@ -193,9 +203,10 @@ final class BedrockModel extends Model
             "/model/" .
             rawurlencode((string) $this->modelId()) .
             ($this->streamingEnabled() ? "/converse-stream" : "/converse");
-        $body = $this->formatRequest($messages, $options);
         try {
-            $response = $this->converse($path, $body);
+            $response = $options?->structuredOutput === null
+                ? $this->converse($path, $this->formatConverseRequest($messages, $options))
+                : $this->converseStructured($path, $messages, $options, $options->structuredOutput);
         } catch (RequestException $error) {
             throw $this->mapProviderException($error, "bedrock");
         }
@@ -251,6 +262,23 @@ final class BedrockModel extends Model
      * @return array<string, mixed>
      */
     public function formatRequest(
+        array $messages,
+        ?StreamOptions $options = null,
+    ): array {
+        if ($options?->structuredOutput === null) {
+            return $this->formatConverseRequest($messages, $options);
+        }
+        $negotiator = new StructuredOutputNegotiator('bedrock', $this, $options->structuredOutput);
+        $mechanism = $negotiator->attempts($options->toolChoice, $this->modelInfo()->capabilities)[0];
+
+        return $this->formatStructuredRequest($messages, $options, $negotiator, $mechanism);
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return array<string, mixed>
+     */
+    private function formatConverseRequest(
         array $messages,
         ?StreamOptions $options = null,
     ): array {
@@ -311,6 +339,58 @@ final class BedrockModel extends Model
             if ($fields !== null) {
                 $body["additionalModelRequestFields"] = $fields;
             }
+        }
+
+        return $body;
+    }
+
+    /** @param list<Message> $messages */
+    private function converseStructured(string $path, array $messages, StreamOptions $options, StructuredOutputRequest $request): ResponseInterface
+    {
+        $negotiator = new StructuredOutputNegotiator('bedrock', $this, $request);
+        foreach ($negotiator->attempts($options->toolChoice, $this->modelInfo()->capabilities) as $mechanism) {
+            try {
+                return $this->converse($path, $this->formatStructuredRequest($messages, $options, $negotiator, $mechanism));
+            } catch (RequestException $error) {
+                if (!$negotiator->recordRejection($mechanism, $error)) {
+                    throw $error;
+                }
+            }
+        }
+
+        throw new \LogicException('Structured output requires at least one Converse request.');
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return array<string, mixed>
+     */
+    private function formatStructuredRequest(
+        array $messages,
+        StreamOptions $options,
+        StructuredOutputNegotiator $negotiator,
+        StructuredOutputMechanism $mechanism,
+    ): array {
+        $attempt = $negotiator->options($options, $mechanism);
+        $body = $this->formatConverseRequest($messages, $attempt);
+        $tools = $body['toolConfig'] ?? null;
+        if (is_array($tools)) {
+            $tools['toolChoice'] = $attempt->toolChoice?->toArray();
+            $body['toolConfig'] = $tools;
+        }
+        if ($mechanism === StructuredOutputMechanism::Forced && is_array($body['additionalModelRequestFields'] ?? null)) {
+            unset($body['additionalModelRequestFields']['thinking']);
+        } elseif ($mechanism === StructuredOutputMechanism::Native) {
+            $output = $body['outputConfig'] ?? null;
+            $body['outputConfig'] = array_replace(is_array($output) ? $output : [], [
+                'textFormat' => [
+                    'type' => 'json_schema',
+                    'structure' => ['jsonSchema' => [
+                        'schema' => Json::encode($negotiator->nativeSchema),
+                        'name' => $options->structuredOutput?->name,
+                    ]],
+                ],
+            ]);
         }
 
         return $body;

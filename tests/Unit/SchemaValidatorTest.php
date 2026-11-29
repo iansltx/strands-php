@@ -10,6 +10,30 @@ use Strands\Tools\ToolSpec;
 
 final class SchemaValidatorTest extends TestCase
 {
+    public function testCircularReferencesFailWhileRecursiveValuesCanTerminate(): void
+    {
+        $schema = [
+            'type' => 'object',
+            'properties' => ['child' => ['anyOf' => [['$ref' => '#'], ['const' => null]]]],
+        ];
+        self::assertNull(SchemaValidator::validateValue(['child' => ['child' => null]], $schema));
+        self::assertNotNull(SchemaValidator::validateValue(['child' => false], $schema));
+        self::assertStringContainsString('circular schema reference', SchemaValidator::validateValue([], ['$ref' => '#']) ?? '');
+    }
+
+    public function testNativeFallbackConstraintsValidateListsMapsAndStrings(): void
+    {
+        $tuple = ['type' => 'array', 'prefixItems' => [['const' => 'pair'], ['type' => 'integer']], 'items' => false, 'minItems' => 2];
+        self::assertNull(SchemaValidator::validateValue(['pair', 3], $tuple));
+        self::assertNotNull(SchemaValidator::validateValue(['pair'], $tuple));
+        self::assertNotNull(SchemaValidator::validateValue(['pair', 3, 4], $tuple));
+        $map = ['type' => 'object', 'additionalProperties' => ['type' => 'string', 'minLength' => 2, 'pattern' => '^A']];
+        self::assertNull(SchemaValidator::validateValue(['key' => 'Aü'], $map));
+        self::assertNotNull(SchemaValidator::validateValue(['key' => 'A'], $map));
+        self::assertNotNull(SchemaValidator::validateValue(['key' => 'bb'], $map));
+        self::assertNotNull(SchemaValidator::validateValue(1, ['oneOf' => [['type' => 'integer'], ['type' => 'number']]]));
+    }
+
     public function testValidateSkipsScalarSchemasWithoutCompositionKeywords(): void
     {
         self::assertNull(

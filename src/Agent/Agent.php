@@ -1621,10 +1621,11 @@ final class Agent implements AgentBase, LocalAgent
             $options,
             $structuredOutputRequest,
         );
-        $this->structuredOutputActive = $structuredOutputRequest !== null && !$useNativeStructuredOutput;
+        $negotiateStructuredOutput = $useNativeStructuredOutput && $this->model->negotiatesStructuredOutput();
+        $this->structuredOutputActive = $structuredOutputRequest !== null && (!$useNativeStructuredOutput || $negotiateStructuredOutput);
         $registry = $this->buildInvocationToolRegistry(
             $options,
-            $useNativeStructuredOutput ? null : $structuredOutputRequest,
+            $this->structuredOutputActive ? $structuredOutputRequest : null,
         );
         $stopReason = StopReason::EndTurn;
         $this->applyCheckpointResume();
@@ -1674,11 +1675,13 @@ final class Agent implements AgentBase, LocalAgent
                     sessionId: $this->sessionId(),
                     cancellationSignal: $this->currentCancellationSignal(),
                     toolSpecs: $registry->specs(),
-                    toolChoice: $structuredOutputRetry && !$useNativeStructuredOutput
+                    toolChoice: $structuredOutputRetry && $this->structuredOutputActive
                         ? ToolChoice::tool(StructuredOutputTool::NAME)
                         : $options?->toolChoice,
                     modelState: $this->modelState,
-                    structuredOutput: $useNativeStructuredOutput ? $structuredOutputRequest : null,
+                    structuredOutput: $useNativeStructuredOutput && (!$negotiateStructuredOutput || $structuredOutputRetry)
+                        ? $structuredOutputRequest
+                        : null,
                     invocationId: $this->modelInvocationId,
                 );
                 $hasModelMiddleware = $this->middlewareRegistry->hasHandlers(MiddlewareStages::invokeModel());
@@ -1988,14 +1991,14 @@ final class Agent implements AgentBase, LocalAgent
                     $this->eventLoopMetrics->endCycle($cycleStartTime, $cycleTrace, $cycleAttributes);
                     break;
                 }
-                $parseResult = $this->extractStructuredOutput(
-                    $assistantMessage,
-                    $structuredOutputRequest,
-                );
+                $firstStructuredTurn = $negotiateStructuredOutput && !$structuredOutputRetry;
+                $parseResult = $firstStructuredTurn
+                    ? StructuredOutputValidationResult::invalid('The structured output turn is still required.')
+                    : $this->extractStructuredOutput($assistantMessage, $structuredOutputRequest);
                 if ($parseResult->valid) {
                     $structuredOutput = $parseResult->value;
                 } else {
-                    if ($structuredOutputRetry || $useNativeStructuredOutput) {
+                    if ($structuredOutputRetry || ($useNativeStructuredOutput && !$negotiateStructuredOutput)) {
                         $this->activeInvocationContext?->recordStructuredOutputFailure();
                     }
                     $limitReason = $this->activeInvocationContext?->reachedLimit();
@@ -2010,10 +2013,9 @@ final class Agent implements AgentBase, LocalAgent
                             $parseResult->error ?? 'Structured output did not match the schema.',
                         );
                     }
-                    $retryMessage = $this->structuredOutputRetryMessage(
-                        $structuredOutputRequest,
-                        $parseResult,
-                    );
+                    $retryMessage = $firstStructuredTurn && $structuredOutputRequest !== null
+                        ? Message::user($structuredOutputRequest->prompt)
+                        : $this->structuredOutputRetryMessage($structuredOutputRequest, $parseResult);
                     yield $this->appendMessageEvent($retryMessage, $invocationState);
                     $lastMessage = $retryMessage;
                     $structuredOutputRetry = true;

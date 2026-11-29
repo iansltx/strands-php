@@ -221,6 +221,11 @@ final class ModelRouter extends Model implements Plugin, RuntimePlugin
         return $this->activeModel()->supportsStructuredOutput();
     }
 
+    public function negotiatesStructuredOutput(): bool
+    {
+        return $this->activeModel()->negotiatesStructuredOutput();
+    }
+
     /** @param list<Message> $messages */
     public function countTokens(
         array $messages,

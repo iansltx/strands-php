@@ -49,6 +49,11 @@ abstract class ModelDecorator extends Model
         return $this->inner->supportsStructuredOutput();
     }
 
+    public function negotiatesStructuredOutput(): bool
+    {
+        return $this->inner->negotiatesStructuredOutput();
+    }
+
     public function contextWindowLimit(): ?int
     {
         return $this->inner->contextWindowLimit();

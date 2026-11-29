@@ -302,6 +302,12 @@ abstract class Model
         return false;
     }
 
+    /** Whether a structured retry can negotiate between tool choice and native output. */
+    public function negotiatesStructuredOutput(): bool
+    {
+        return false;
+    }
+
     /**
      * @param list<Message> $messages
      * @return iterable<ModelStreamEvent>
