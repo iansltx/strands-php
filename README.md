@@ -44,6 +44,8 @@ echo $result->text();
 
 `OpenAIModel`, `OpenAIResponsesModel`, and `AnthropicModel` accept a configured Guzzle client via `client:`. The supplied client handles authentication when `apiKey:` is omitted. With the default client, `OPENAI_BASE_URL` sets the OpenAI API base, including `/v1` where required, and `ANTHROPIC_BASE_URL` sets the Anthropic service base. The harness uses the main model for web-fetch summaries through these custom endpoints unless you configure a separate model.
 
+Agent tool batches run concurrently by default. Run them in sequence by passing `new SequentialToolExecutor()` from `Strands\Agent` as `AgentConfig::toolExecutor`. The model receives completed tool results in its original request order.
+
 For Gemini on Vertex AI, set `GOOGLE_GENAI_USE_VERTEXAI=true` and `GOOGLE_CLOUD_PROJECT`, and configure Google Application Default Credentials. Set `GOOGLE_CLOUD_LOCATION` to use a regional endpoint. `GeminiVertexConfig` also accepts an explicit access token or credentials. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` for the Gemini Developer API. [Google Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials)
 
 Amazon Bedrock models use the AWS credential chain when you omit explicit credentials. This includes shared profiles, temporary session credentials, and IAM role credentials. Set `AWS_REGION` or configure a region in your profile. The same credentials and regional endpoint resolution apply to SageMaker, S3, and Bedrock Knowledge Bases. [AWS SDK for PHP credential chain](https://docs.aws.amazon.com/sdk-for-php/v3/developer-guide/guide_credentials_default_chain.html)

@@ -8,6 +8,14 @@ The Python 1.68.0, TypeScript 1.27.0, and both harness 0.6.0 releases share comm
 
 The earlier audits describe gaps at their original baselines. The sync history keeps those release baselines and the first landed units. [Agent audit](agent-core.md), [provider audit](providers.md), [tooling audit](tools-integrations.md), [Bidi audit](bidi-scoping.md), [sync history](../upstream-sync.md)
 
+## Independent parity review
+
+Astra checked the PHP entry points against both upstream SDKs and the two assembled harnesses. The review led to regression tests for ordinary agent turn limits, concurrent tool events and interrupt replay, the stored conversation window, provider request shapes, MCP image results, and harness delegation defaults. [Pinned Python and TypeScript source](https://github.com/strands-agents/harness-sdk/tree/19be7a25cc4e990ada8f309fe0130c0df094c297)
+
+- Foreground tool events stream as each tool progresses. The result message follows request order after approval and snapshot restore, matching TypeScript. The `AfterTools` hook receives completed results on interruption, matching Python. A cleanup exception preserves pending approvals and completed siblings for later resume. [Python tool cycle](https://github.com/strands-agents/harness-sdk/blob/19be7a25cc4e990ada8f309fe0130c0df094c297/strands-py/src/strands/event_loop/event_loop.py), [TypeScript executor](https://github.com/strands-agents/harness-sdk/blob/19be7a25cc4e990ada8f309fe0130c0df094c297/strands-ts/src/tools/executors/concurrent.ts)
+- Ordinary agents run until the model stops or the caller's limit is reached. The internal GoalLoop judge uses a 20-turn bound for repeated invalid verdicts. The sliding window saves history after completed invocations, preserves pins and pending checkpoints, and can restore Python-style per-turn frequency from a snapshot. [Python sliding window](https://github.com/strands-agents/harness-sdk/blob/19be7a25cc4e990ada8f309fe0130c0df094c297/strands-py/src/strands/agent/conversation_manager/sliding_window_conversation_manager.py)
+- Direct OpenAI and Anthropic endpoints honor the provider environment variables. Gemini supports Vertex AI with Application Default Credentials and uses REST fields appropriate to each Gemini backend. Native token counting is opt-in. The harness uses typed Bedrock configuration for AgentCore search on prebuilt model objects, as Python does. The TypeScript harness can also infer Bedrock from a prebuilt client's URL. [Python harness resolver](https://github.com/strands-agents/harness-sdk/blob/19be7a25cc4e990ada8f309fe0130c0df094c297/harness-py/src/strands_harness/models.py), [TypeScript harness resolver](https://github.com/strands-agents/harness-sdk/blob/19be7a25cc4e990ada8f309fe0130c0df094c297/harness-ts/src/models.ts)
+
 ## Implementation map
 
 | Area | Behavior and review points |
@@ -36,6 +44,8 @@ The earlier audits describe gaps at their original baselines. The sync history k
 
 ## Verification
 
-Composer style and static analysis passed on PHP 8.5.12. The PHPUnit run reported 2,793 tests, 18,178 assertions, and one Windows-only skip. Composer validated the manifest and found no advisories in the locked dependencies. Provider and tool tests use scripted models and deterministic responses. Independent loopback probes also check credential resolution, transport cancellation before headers and mid-body, MCP streaming and subscriptions, Bedrock memory and SageMaker framing, and compressed OTLP decoding.
+Composer style and static analysis passed on PHP 8.5.12. PHPUnit reported 2,826 tests, 18,438 assertions, and one Windows-only skip. Composer validated the manifest and found no advisories in the locked dependencies. Astra reran 239 focused tests. Provider and tool tests use scripted models and deterministic responses. Independent loopback probes also check credential resolution, transport cancellation before headers and mid-body, MCP streaming and subscriptions, Bedrock memory and SageMaker framing, and compressed OTLP decoding.
+
+The full local suite uses `XDEBUG_MODE=off`, and GitHub Actions uses PCOV. Xdebug 3.5.1 in develop mode reproduces eight Graph, Swarm, and telemetry stream cleanup test failures on PHP 8.5.12 at the earlier CI-fix revision `61e005f` as well as the current revision.
 
 Real local runtimes were exercised for the terminal, Node Vercel provider bridge, Monty, Cedar, Dogwood, and PortAudio with synthetic input. Authenticated cloud accounts, live Docker and SSH backends, Windows PowerShell, and physical audio devices require deployment verification.
