@@ -7,6 +7,14 @@ namespace Strands\Tools;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentBase;
 use Strands\Agent\InvokeOptions;
+use Strands\Mcp\McpClient;
+use Strands\Mcp\McpToolAdapter;
+use Strands\Mcp\McpToolProvider;
+use Strands\Mcp\TransportMcpClient;
+use Strands\Telemetry\CurrentContext;
+
+use function Amp\async;
+use function Amp\Future\await;
 
 final class ToolRegistry
 {
@@ -22,6 +30,19 @@ final class ToolRegistry
     /** @var array<int, list<string>> */
     private array $providerToolNames = [];
 
+    /**
+     * @var array<int, array{
+     *     provider: McpToolProvider,
+     *     owned: array<string, McpToolAdapter>,
+     *     pending: list<McpToolAdapter>|null,
+     *     ready: bool
+     * }>
+     */
+    private array $mcpProviders = [];
+
+    /** @var array<string, true>|null */
+    private ?array $beforeMcp = null;
+
     /** @var array<string, string> */
     private array $toolFilePaths = [];
 
@@ -35,8 +56,25 @@ final class ToolRegistry
             "",
             uniqid("tool-registry-", true),
         );
+        $mcp = [];
         foreach ($tools as $tool) {
-            $this->add($tool);
+            if ($tool instanceof McpClient || $tool instanceof McpToolProvider) {
+                $mcp[] = $tool;
+            } else {
+                $this->add($tool);
+            }
+        }
+        $this->addMcpProviders($mcp);
+    }
+
+    public function __destruct()
+    {
+        foreach (array_keys($this->mcpProviders) as $id) {
+            try {
+                $this->detachMcpProvider($id, false);
+            } catch (\Throwable) {
+                // Explicit cleanup exposes any disconnect errors.
+            }
         }
     }
 
@@ -137,6 +175,10 @@ final class ToolRegistry
 
     public function addProvider(object $provider): void
     {
+        if ($provider instanceof McpClient || $provider instanceof McpToolProvider) {
+            $this->addMcpProviders([$provider]);
+            return;
+        }
         if (!$this->isToolProvider($provider)) {
             throw new \InvalidArgumentException(
                 "Tool providers must implement ToolProvider or expose a tools() or loadTools() method.",
@@ -173,6 +215,10 @@ final class ToolRegistry
             ),
         );
 
+        if (isset($this->mcpProviders[$providerId])) {
+            $this->detachMcpProvider($providerId, $removeTools);
+            return;
+        }
         if ($removeTools) {
             foreach ($this->providerToolNames[$providerId] ?? [] as $toolName) {
                 $this->remove($toolName);
@@ -188,7 +234,12 @@ final class ToolRegistry
         $exceptions = [];
         foreach ($this->providers as $provider) {
             try {
-                $this->removeProviderConsumer($provider);
+                $id = spl_object_id($provider);
+                if (isset($this->mcpProviders[$id])) {
+                    $this->detachMcpProvider($id, false);
+                } else {
+                    $this->removeProviderConsumer($provider);
+                }
             } catch (\Throwable $exception) {
                 $exceptions[] = $exception;
             }
@@ -403,7 +454,12 @@ final class ToolRegistry
         if ($this->isToolProvider($tool)) {
             $this->addProvider($tool);
 
-            return $this->providerToolNames[spl_object_id($tool)] ?? [];
+            $id = spl_object_id($tool);
+            if (isset($this->mcpProviders[$id])) {
+                return array_map(static fn (McpToolAdapter $adapter): string => $adapter->name(), array_values($this->mcpProviders[$id]['owned']));
+            }
+
+            return $this->providerToolNames[$id] ?? [];
         }
 
         $normalizedTool = $this->normalize($tool);
@@ -458,12 +514,141 @@ final class ToolRegistry
 
     private function isToolProvider(mixed $tool): bool
     {
-        return is_object($tool) &&
+        return $tool instanceof McpClient || is_object($tool) &&
             !$tool instanceof Tool &&
             !$tool instanceof AgentBase &&
             !is_callable($tool) &&
             (is_callable([$tool, "loadTools"]) ||
                 is_callable([$tool, "tools"]));
+    }
+
+    /** @param list<McpClient|McpToolProvider> $sources */
+    private function addMcpProviders(array $sources): void
+    {
+        if ($sources === []) {
+            return;
+        }
+        $this->beforeMcp ??= array_fill_keys(array_keys($this->tools), true);
+        $owner = \WeakReference::create($this);
+        $new = [];
+        foreach ($sources as $source) {
+            $id = spl_object_id($source);
+            if (isset($this->mcpProviders[$id])) {
+                continue;
+            }
+            $provider = $source instanceof McpToolProvider ? $source : new McpToolProvider($source);
+            $this->providers[] = $source;
+            $this->mcpProviders[$id] = ['provider' => $provider, 'owned' => [], 'pending' => null, 'ready' => false];
+            $new[$id] = $source;
+            $client = $provider->client();
+            if ($client instanceof TransportMcpClient) {
+                $client->attachToolConsumer($this->registryId . ':' . $id, static function (array $tools) use ($owner, $id, $provider): void {
+                    $owner->get()?->refreshMcpProvider($id, $provider->adapt($tools, refresh: true));
+                });
+            }
+        }
+
+        try {
+            $context = CurrentContext::current();
+            $listings = [];
+            foreach ($new as $id => $source) {
+                $provider = $this->mcpProviders[$id]['provider'];
+                $listings[$id] = async(static fn (): array => CurrentContext::run($context, $provider->tools(...)))->ignore();
+            }
+            $toolsByProvider = await($listings);
+            foreach ($new as $id => $source) {
+                if (isset($this->mcpProviders[$id])) {
+                    $this->replaceMcpTools($id, $this->mcpProviders[$id]['pending'] ?? $toolsByProvider[$id]);
+                }
+            }
+        } catch (\Throwable $error) {
+            foreach ($new as $source) {
+                try {
+                    $this->removeProvider($source);
+                } catch (\Throwable) {
+                    // Keep the original initialization failure.
+                }
+            }
+            throw $error;
+        }
+    }
+
+    /** @param list<McpToolAdapter> $tools */
+    private function refreshMcpProvider(int $id, array $tools): void
+    {
+        if (!isset($this->mcpProviders[$id])) {
+            return;
+        }
+        if (!$this->mcpProviders[$id]['ready']) {
+            $this->mcpProviders[$id]['pending'] = $tools;
+            return;
+        }
+        $this->replaceMcpTools($id, $tools);
+    }
+
+    /** @param list<McpToolAdapter> $tools */
+    private function replaceMcpTools(int $id, array $tools): void
+    {
+        $source = $this->mcpProviders[$id];
+        $this->removeOwnedTools($source['owned']);
+        $occupied = array_change_key_case($this->tools, CASE_LOWER);
+        $accepted = [];
+        foreach ($tools as $tool) {
+            $name = $tool->name();
+            $lower = strtolower($name);
+            if (isset($occupied[$lower])) {
+                error_log('Skipping MCP tool whose name is already registered: ' . $name);
+                continue;
+            }
+            $accepted[$name] = $occupied[$lower] = $tool;
+        }
+
+        $before = $this->beforeMcp ?? [];
+        foreach ($this->mcpProviders as $providerId => $provider) {
+            if ($id === $providerId) {
+                break;
+            }
+            foreach ($provider['owned'] as $name => $tool) {
+                if (($this->tools[$name] ?? null) === $tool) {
+                    $before[$name] = true;
+                }
+            }
+        }
+        $offset = 0;
+        foreach (array_keys($this->tools) as $name) {
+            if (!isset($before[$name])) {
+                break;
+            }
+            $offset++;
+        }
+        $this->tools = array_slice($this->tools, 0, $offset, true) + $accepted + array_slice($this->tools, $offset, preserve_keys: true);
+        $this->mcpProviders[$id] = [...$source, 'owned' => $accepted, 'ready' => true, 'pending' => null];
+    }
+
+    private function detachMcpProvider(int $id, bool $removeTools): void
+    {
+        $source = $this->mcpProviders[$id];
+        unset($this->mcpProviders[$id]);
+        if ($this->mcpProviders === []) {
+            $this->beforeMcp = null;
+        }
+        if ($removeTools) {
+            $this->removeOwnedTools($source['owned']);
+        }
+        $client = $source['provider']->client();
+        if ($client instanceof TransportMcpClient) {
+            $client->detachToolConsumer($this->registryId . ':' . $id);
+        }
+    }
+
+    /** @param array<string, McpToolAdapter> $owned */
+    private function removeOwnedTools(array $owned): void
+    {
+        foreach ($owned as $name => $tool) {
+            if (($this->tools[$name] ?? null) === $tool) {
+                $this->remove((string) $name);
+            }
+        }
     }
 
     private function agentTool(AgentBase $agent): Tool

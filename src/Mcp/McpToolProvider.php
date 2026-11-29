@@ -8,16 +8,23 @@ use Strands\Tools\ToolRegistry;
 
 final readonly class McpToolProvider
 {
+    private McpClientConfig $config;
+
     public function __construct(
         private McpClient $client,
-        private McpClientConfig $config = new McpClientConfig(),
+        ?McpClientConfig $config = null,
     ) {
+        $this->config = $config ?? ($client instanceof TransportMcpClient ? $client->config : new McpClientConfig());
+    }
+
+    public function client(): McpClient
+    {
+        return $this->client;
     }
 
     /** @return list<McpToolAdapter> */
     public function tools(): array
     {
-        $tools = [];
         try {
             $remoteTools = $this->client->listTools($this->config->toolFilter);
         } catch (\Throwable $exception) {
@@ -28,7 +35,21 @@ final readonly class McpToolProvider
             return [];
         }
 
+        return $this->adapt($remoteTools);
+    }
+
+    /**
+     * @internal
+     * @param list<McpTool> $remoteTools
+     * @return list<McpToolAdapter>
+     */
+    public function adapt(array $remoteTools, bool $refresh = false): array
+    {
+        $tools = [];
         foreach ($remoteTools as $remoteTool) {
+            if ($refresh && $this->config->toolFilter?->allows($remoteTool) === false) {
+                continue;
+            }
             $prefix = $this->config->toolNamePrefix ?? '';
             if ($prefix !== '' && strlen($prefix . $remoteTool->name) > 64) {
                 $message = sprintf(
@@ -37,19 +58,22 @@ final readonly class McpToolProvider
                     $remoteTool->name,
                     $prefix . $remoteTool->name,
                 );
-                if (!$this->config->continueOnError) {
+                if (!$refresh && !$this->config->continueOnError) {
                     throw new \InvalidArgumentException($message);
                 }
 
-                error_log($message . ' Skipping tool (continueOnError).');
+                error_log($message . ' Skipping tool.');
                 continue;
             }
 
-            $tools[] = McpToolAdapter::fromRemoteTool(
-                $this->client,
-                $remoteTool,
-                $this->config,
-            );
+            try {
+                $tools[] = McpToolAdapter::fromRemoteTool($this->client, $remoteTool, $this->config);
+            } catch (\InvalidArgumentException $error) {
+                if (!$refresh) {
+                    throw $error;
+                }
+                error_log('Skipping refreshed MCP tool: ' . $error->getMessage());
+            }
         }
 
         return $tools;

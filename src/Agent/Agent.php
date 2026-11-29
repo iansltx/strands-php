@@ -377,6 +377,12 @@ final class Agent implements AgentBase, LocalAgent
         }
     }
 
+    /** Release the agent's tool providers and their shared connections. */
+    public function cleanup(): void
+    {
+        $this->toolRegistry->cleanup();
+    }
+
     public function backgroundTaskManager(): ?InProcessTaskManager
     {
         return $this->backgroundTasks?->manager;

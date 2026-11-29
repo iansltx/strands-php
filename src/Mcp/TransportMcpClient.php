@@ -60,6 +60,10 @@ final class TransportMcpClient implements McpTaskClient
 
     /** @var list<McpTool>|null */
     private ?array $loadedTools = null;
+    private int $toolListRevision = 0;
+
+    /** @var array<string, \Closure(list<McpTool>): void> */
+    private array $toolListListeners = [];
 
     /** @var array<string, McpProgressHandler> */
     private array $progressHandlers = [];
@@ -191,7 +195,7 @@ final class TransportMcpClient implements McpTaskClient
             }
             if (
                 !$negotiated['legacy'] && $negotiated['result']->protocolVersion === McpClientConfig::MODERN_PROTOCOL_VERSION
-                && $this->config->onToolsChanged !== null && $this->transport instanceof McpRequestOptionsTransport
+                && $this->observesToolList() && $this->transport instanceof McpRequestOptionsTransport
             ) {
                 $startupRemaining = $this->config->startupTimeoutSeconds * 1_000 - (int) ceil((hrtime(true) - $started) / 1e6);
                 if ($startupRemaining <= 0) {
@@ -361,6 +365,7 @@ final class TransportMcpClient implements McpTaskClient
         $this->toolTaskSupport = [];
         $this->toolDefinitions = [];
         $this->loadedTools = null;
+        $this->toolListRevision++;
         $this->progressHandlers = [];
         try {
             StopAll::run([
@@ -411,6 +416,7 @@ final class TransportMcpClient implements McpTaskClient
     /** @return list<McpTool> */
     public function listTools(?McpToolFilter $filter = null): array
     {
+        $revision = $this->toolListRevision;
         $tools = [];
         $paginationToken = null;
         $pageCount = 0;
@@ -424,7 +430,9 @@ final class TransportMcpClient implements McpTaskClient
             $paginationToken = $page->paginationToken();
         } while ($paginationToken !== null);
 
-        $this->loadedTools = $tools;
+        if ($revision === $this->toolListRevision) {
+            $this->loadedTools = $tools;
+        }
 
         return $tools;
     }
@@ -440,6 +448,32 @@ final class TransportMcpClient implements McpTaskClient
     }
 
     /**
+     * @internal
+     * @param \Closure(list<McpTool>): void $listener
+     */
+    public function attachToolConsumer(string $consumerId, \Closure $listener): void
+    {
+        $this->toolListListeners[$consumerId] = $listener;
+    }
+
+    /** @internal */
+    public function detachToolConsumer(string $consumerId): void
+    {
+        if (!isset($this->toolListListeners[$consumerId])) {
+            return;
+        }
+        unset($this->toolListListeners[$consumerId]);
+        if ($this->toolListListeners === []) {
+            $this->close();
+        }
+    }
+
+    private function observesToolList(): bool
+    {
+        return $this->config->onToolsChanged !== null || $this->toolListListeners !== [];
+    }
+
+    /**
      * Re-list every tool page after a list-changed notification and invoke the
      * registered tools-changed handler with the previous and refreshed names.
      *
@@ -447,20 +481,25 @@ final class TransportMcpClient implements McpTaskClient
      */
     public function refreshTools(): array
     {
+        $generation = $this->connectionGeneration;
         $previousNames = array_map(
             static fn(McpTool $tool): string => $tool->name,
             $this->cachedTools(),
         );
         $refreshed = $this->listTools();
+        $this->assertConnectionGeneration($generation);
+        $this->loadedTools = $refreshed;
+        $this->toolListRevision++;
         $this->dispatchEvent(
             "mcp.tools.refreshed",
             result: ["previousNames" => $previousNames, "tools" => $refreshed],
         );
 
-        $handler = $this->config->onToolsChanged;
-        if ($handler !== null) {
-            $handler->handle($previousNames, $refreshed);
+        foreach ($this->toolListListeners as $listener) {
+            $this->assertConnectionGeneration($generation);
+            $listener($refreshed);
         }
+        $this->config->onToolsChanged?->handle($previousNames, $refreshed);
 
         return $refreshed;
     }
@@ -1197,7 +1236,7 @@ final class TransportMcpClient implements McpTaskClient
 
         if (
             $method === "notifications/tools/list_changed" &&
-            $this->config->onToolsChanged !== null
+            $this->observesToolList()
         ) {
             try {
                 $this->refreshTools();
