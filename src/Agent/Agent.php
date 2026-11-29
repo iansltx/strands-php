@@ -2538,7 +2538,7 @@ final class Agent implements AgentBase, LocalAgent
         do {
             $started = $this->eventLoopMetrics->now();
             $trace = new Trace('Tool ' . $use->name, startTime: $started);
-            $before = new BeforeToolCallEvent($this, $use, $selected, $state, $scope->invocationContext);
+            $before = new BeforeToolCallEvent($this, $use, $selected, $state, $scope->invocationContext, $scope->cancellationSignal);
             try {
                 if ($scope->cancellationSignal?->isCancelled()) {
                     throw new ToolException('Tool execution cancelled.');

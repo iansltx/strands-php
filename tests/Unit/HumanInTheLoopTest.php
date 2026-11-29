@@ -253,7 +253,7 @@ final class HumanInTheLoopTest extends TestCase
         $agent->invoke("first");
         $agent->invoke("second");
 
-        self::assertSame(2, $calls);
+        self::assertSame(0, $calls);
         self::assertSame(2, $askCalls);
         self::assertSame([], $plugin->trustedTools($agent));
         self::assertSame(null, $agent->appState->get("hitl:trustedTools"));

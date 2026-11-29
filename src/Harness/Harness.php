@@ -22,6 +22,7 @@ use Strands\Messages\ContentBlockFactory;
 use Strands\Models\Model;
 use Strands\MultiAgent\Spec\AgentSpec;
 use Strands\MultiAgent\Spec\Choice;
+use Strands\Plugins\InterventionPlugin;
 use Strands\Plugins\Plugin;
 use Strands\Sandbox\NotASandboxLocalEnvironment;
 use Strands\Sandbox\Sandbox;
@@ -34,6 +35,7 @@ use Strands\Tools\Tool;
 use Strands\VendedMemoryStores\FileMemoryStore;
 use Strands\VendedPlugins\AgentSkills;
 use Strands\VendedPlugins\HumanInTheLoop;
+use Strands\VendedPlugins\RiskClassifier;
 use Strands\VendedPlugins\Todos;
 use Strands\VendedTools\Edit;
 use Strands\VendedTools\Read;
@@ -46,6 +48,7 @@ final class Harness
     /**
      * @param list<Tool|callable|AgentBase|McpClient> $tools
      * @param list<Plugin> $plugins
+     * @param null|'stdio'|callable(string): mixed $interventionAsk
      */
     public static function create(
         Config|Options|null $config = null,
@@ -56,6 +59,7 @@ final class Harness
         ?string $baseDir = null,
         ?Storage $storage = null,
         ?ProgrammaticRuntime $programmaticRuntime = null,
+        string|callable|null $interventionAsk = null,
     ): Agent {
         $options = $config instanceof Options ? $config : ($config ?? Config::define())->toOptions($baseDir);
         $values = $options->toArray();
@@ -90,6 +94,7 @@ final class Harness
             $storage,
             webFetchModel: $webFetchModel,
             programmaticRuntime: $programmaticRuntime,
+            interventionAsk: $interventionAsk,
         );
     }
 
@@ -98,6 +103,7 @@ final class Harness
      * @param list<Tool|callable|AgentBase|McpClient> $tools
      * @param list<Plugin> $consumerPlugins
      * @param AgentSpec<mixed, mixed, mixed>|null $child
+     * @param null|'stdio'|callable(string): mixed $interventionAsk
      */
     private static function assemble(
         Options $options,
@@ -110,9 +116,10 @@ final class Harness
         ?AgentSpec $child = null,
         ?Model $webFetchModel = null,
         ?ProgrammaticRuntime $programmaticRuntime = null,
+        string|callable|null $interventionAsk = null,
     ): Agent {
         $values = $options->toArray();
-        $plugins = self::plugins($values, $options, $consumerPlugins);
+        $plugins = self::plugins($values, $options, $consumerPlugins, $interventionAsk);
         $builtins = self::builtinTools($selection, $webFetchModel ?? $model, $programmaticRuntime ?? new MontyRuntime());
         $subagent = $selection['subagent'];
         if ($subagent !== false) {
@@ -124,7 +131,7 @@ final class Harness
             ));
             $choices = array_values(array_unique([...$builtinNames, ...$namedConsumerTools]));
             $builtins['subagent'] = Subagent::create(
-                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webFetchModel, $programmaticRuntime): Agent {
+                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox, $webFetchModel, $programmaticRuntime, $interventionAsk): Agent {
                     $childTools = $tools;
                     $childSelection = $selection;
                     if ($spec->tools !== null) {
@@ -147,6 +154,7 @@ final class Harness
                         child: $spec,
                         webFetchModel: $webFetchModel,
                         programmaticRuntime: $programmaticRuntime,
+                        interventionAsk: $interventionAsk,
                     );
                 },
                 tools: new Choice($choices, multiple: true),
@@ -308,9 +316,10 @@ final class Harness
     /**
      * @param array<string, mixed> $values
      * @param list<Plugin> $plugins
+     * @param null|'stdio'|callable(string): mixed $interventionAsk
      * @return list<Plugin>
      */
-    private static function plugins(array $values, Options $options, array $plugins): array
+    private static function plugins(array $values, Options $options, array $plugins, string|callable|null $interventionAsk): array
     {
         $hasSkills = array_any($plugins, static fn(Plugin $plugin): bool => $plugin instanceof AgentSkills);
         $skills = $values['skills'] ?? false;
@@ -333,13 +342,37 @@ final class Harness
                 $plugins[] = $plugin;
             }
         }
-        if (($values['interventions'] ?? null) === 'ask') {
-            $plugins[] = new HumanInTheLoop();
-        } elseif (isset($values['interventions'])) {
-            throw new \InvalidArgumentException('Configure policy and classifier interventions with an SDK plugin.');
+        $interventions = $values['interventions'] ?? [];
+        foreach (is_array($interventions) ? $interventions : [$interventions] as $value) {
+            $plugin = self::intervention($value, $interventionAsk);
+            if ($plugin !== null) {
+                $plugins[] = $plugin;
+            }
         }
 
         return $plugins;
+    }
+
+    /** @param null|'stdio'|callable(string): mixed $ask */
+    private static function intervention(mixed $value, string|callable|null $ask): ?InterventionPlugin
+    {
+        if ($value instanceof InterventionPlugin) {
+            return $value;
+        }
+        if (!is_string($value) || trim($value) === '') {
+            throw new \InvalidArgumentException('An intervention must be a preset, policy, or InterventionPlugin.');
+        }
+        $preset = trim($value);
+        if (str_ends_with($preset, '.cedar')) {
+            throw new \InvalidArgumentException('Configure Cedar policies with an SDK intervention plugin.');
+        }
+
+        return match ($preset) {
+            'off' => null,
+            'ask' => new HumanInTheLoop(ask: $ask),
+            'smart' => HumanInTheLoop::auto(ask: $ask),
+            default => new HumanInTheLoop(ask: $ask, classifier: RiskClassifier::llm(systemPrompt: $value)),
+        };
     }
 
     /** @return array{?SessionManager, ?Storage} */

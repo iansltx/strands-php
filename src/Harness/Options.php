@@ -12,6 +12,7 @@ namespace Strands\Harness;
 use Strands\BackgroundTasks\BackgroundTasksConfig;
 use Strands\Harness\Internal\Paths;
 use Strands\Memory\MemoryManager;
+use Strands\Plugins\InterventionPlugin;
 use Strands\Session\SessionManager;
 
 /**
@@ -90,12 +91,14 @@ final readonly class Options
      * retains the factory's sugar fallback, whereas an explicit null systemPrompt disables the prompt.
      *
      * @param string|list<mixed>|null|UnsetValue $systemPrompt Raw SDK content blocks may be supplied.
+     * @param string|InterventionPlugin|list<string|InterventionPlugin>|null|UnsetValue $interventions
      */
     public function withOverrides(
         string|array|null|UnsetValue $systemPrompt = UnsetValue::Value,
         SessionManager|null|UnsetValue $sessionManager = UnsetValue::Value,
         MemoryManager|null|UnsetValue $memoryManager = UnsetValue::Value,
         BackgroundTasksConfig|bool|UnsetValue $backgroundTasks = UnsetValue::Value,
+        string|InterventionPlugin|array|null|UnsetValue $interventions = UnsetValue::Value,
     ): self {
         if (is_array($systemPrompt) && !array_is_list($systemPrompt)) {
             throw new \InvalidArgumentException('systemPrompt must be a string, a list of content blocks, or null.');
@@ -106,6 +109,7 @@ final readonly class Options
             'sessionManager' => $sessionManager,
             'memoryManager' => $memoryManager,
             'backgroundTasks' => $backgroundTasks,
+            'interventions' => $interventions,
         ];
         foreach ($overrides as $key => $value) {
             if ($value !== UnsetValue::Value) {

@@ -6,6 +6,7 @@ namespace Strands\VendedPlugins;
 
 use Closure;
 use Strands\Agent\Agent;
+use Strands\Decisions\DecisionModel;
 use Strands\Hooks\BeforeToolCallEvent;
 use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
@@ -28,20 +29,25 @@ final class HumanInTheLoop implements InterventionPlugin
 
     private ?Closure $ask;
 
+    /** @var (Closure(BeforeToolCallEvent): mixed)|null */
+    private readonly ?Closure $classifier;
+
     /**
      * @param list<string> $allowedTools Tool names or wildcard patterns that bypass approval. Prefix with "!" to require approval.
      * @param null|callable(mixed): bool $evaluate Returns true when a human response approves execution.
      * @param null|callable(mixed): bool $evaluateTrust Returns true when a human response approves and trusts the tool.
-     * @param null|callable(string): mixed $ask Optional inline prompt callback. Omit to use interrupt/resume.
+     * @param null|'stdio'|callable(string): mixed $ask Inline approval source. Omit to use interrupt/resume.
+     * @param bool|DecisionModel|callable(BeforeToolCallEvent): RiskDecision $classifier Risk classification for tools without an explicit rule.
      */
     public function __construct(
         array $allowedTools = [],
         private readonly bool $enableTrust = false,
         ?callable $evaluate = null,
         ?callable $evaluateTrust = null,
-        ?callable $ask = null,
+        string|callable|null $ask = null,
         private readonly string $pluginName = self::DEFAULT_PLUGIN_NAME,
         private readonly string $trustStateKey = self::DEFAULT_TRUST_STATE_KEY,
+        bool|DecisionModel|callable $classifier = false,
     ) {
         if ($this->pluginName === "") {
             throw new \InvalidArgumentException("Plugin name cannot be empty.");
@@ -60,7 +66,22 @@ final class HumanInTheLoop implements InterventionPlugin
             $evaluateTrust === null
                 ? null
                 : Closure::fromCallable($evaluateTrust);
-        $this->ask = $ask === null ? null : Closure::fromCallable($ask);
+        $this->ask = self::resolveAsk($ask, $enableTrust);
+        $this->classifier = match (true) {
+            $classifier instanceof DecisionModel => RiskClassifier::decisionModel($classifier),
+            $classifier === true => RiskClassifier::llm(),
+            $classifier === false => null,
+            default => Closure::fromCallable($classifier),
+        };
+    }
+
+    /**
+     * @param list<string> $allowedTools
+     * @param null|'stdio'|callable(string): mixed $ask
+     */
+    public static function auto(array $allowedTools = [], string|callable|null $ask = null): self
+    {
+        return new self($allowedTools, ask: $ask, classifier: true);
     }
 
     public function name(): string
@@ -86,7 +107,7 @@ final class HumanInTheLoop implements InterventionPlugin
 
     public function handle(BeforeToolCallEvent $event): void
     {
-        if ($event->selectedTool === null) {
+        if ($event->selectedTool === null || $event->cancel !== false || $event->cancelTool !== false) {
             return;
         }
 
@@ -97,10 +118,37 @@ final class HumanInTheLoop implements InterventionPlugin
             return;
         }
 
+        $response = $this->responseFor($agent, $this->interruptIdFor($toolUse));
+        $reason = null;
+        if (!$response['found'] && !$this->matchesAnyNegatedPattern($toolUse->name) && $this->classifier !== null) {
+            $decision = null;
+            try {
+                $decision = ($this->classifier)($event);
+            } catch (\Throwable) {
+                // An unavailable classifier can only escalate to a human.
+            }
+            if ($event->cancellationSignal?->isCancelled()) {
+                $event->cancel = 'Tool execution cancelled.';
+                return;
+            }
+            if ($decision instanceof RiskDecision) {
+                if (!$decision->requiresApproval) {
+                    return;
+                }
+                $reason = $decision->reason;
+            }
+        }
         $prompt = $this->promptForTool($toolUse);
+        if ($reason !== null && trim($reason) !== '') {
+            $prompt .= ' Risk assessment: ' . $reason;
+        }
 
         if ($this->ask instanceof Closure) {
             $response = ($this->ask)($prompt);
+            if ($response === null) {
+                $event->cancel = $this->deniedMessage($toolUse->name);
+                return;
+            }
             $approved = $this->evaluateAndMaybeTrust(
                 $agent,
                 $toolUse->name,
@@ -116,7 +164,6 @@ final class HumanInTheLoop implements InterventionPlugin
         }
 
         $interrupt = $this->interruptForTool($toolUse, $prompt);
-        $response = $this->responseFor($agent, $interrupt->id);
         if (!$response["found"]) {
             throw new InterruptException($interrupt);
         }
@@ -168,7 +215,7 @@ final class HumanInTheLoop implements InterventionPlugin
             return true;
         }
 
-        if ($this->isTrusted($agent, $toolName)) {
+        if ($this->enableTrust && $this->isTrusted($agent, $toolName)) {
             return false;
         }
 
@@ -262,11 +309,8 @@ final class HumanInTheLoop implements InterventionPlugin
         string $toolName,
         mixed $response,
     ): bool {
-        if ($this->trusts($response)) {
-            if (!$this->matchesAnyNegatedPattern($toolName)) {
-                $this->trustTool($agent, $toolName);
-            }
-
+        if (!$this->matchesAnyNegatedPattern($toolName) && $this->trusts($response)) {
+            $this->trustTool($agent, $toolName);
             return true;
         }
 
@@ -276,6 +320,24 @@ final class HumanInTheLoop implements InterventionPlugin
     private function isTrusted(Agent $agent, string $toolName): bool
     {
         return in_array($toolName, $this->trustedTools($agent), true);
+    }
+
+    /** @return (Closure(string): mixed)|null */
+    private static function resolveAsk(string|callable|null $ask, bool $enableTrust): ?Closure
+    {
+        if ($ask === 'stdio') {
+            return static function (string $prompt) use ($enableTrust): ?string {
+                fwrite(STDOUT, $prompt . ($enableTrust ? ' [y/N/t] ' : ' [y/N] '));
+                $response = fgets(STDIN);
+
+                return $response === false ? null : trim($response);
+            };
+        }
+        if ($ask !== null && !is_callable($ask)) {
+            throw new \InvalidArgumentException('An inline approval source must be callable or stdio.');
+        }
+
+        return $ask === null ? null : Closure::fromCallable($ask);
     }
 
     private function trustTool(Agent $agent, string $toolName): void
