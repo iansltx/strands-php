@@ -59,6 +59,7 @@ final class AgentConfigLoader
         array $tools = [],
         array $overrides = [],
     ): AgentConfig {
+        $maxIterations = $this->override($overrides, 'maxIterations', null);
         return new AgentConfig(
             model: $model,
             tools: $tools,
@@ -82,11 +83,7 @@ final class AgentConfigLoader
                 $overrides,
                 "description",
             ),
-            maxIterations: (int) $this->override(
-                $overrides,
-                "maxIterations",
-                20,
-            ),
+            maxIterations: $maxIterations === null ? null : (int) $maxIterations,
         );
     }
 

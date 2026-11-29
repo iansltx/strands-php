@@ -172,6 +172,7 @@ final class GoalJudge
         $judge = new Agent(new AgentConfig(
             model: $model ?? $hostAgent->auxModel(),
             systemPrompt: $systemPrompt,
+            maxIterations: 20,
         ));
 
         $result = $judge->invoke(

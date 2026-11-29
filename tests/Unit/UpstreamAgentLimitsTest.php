@@ -11,6 +11,9 @@ use Strands\Agent\InvocationContext;
 use Strands\Agent\InvokeOptions;
 use Strands\Agent\Limits;
 use Strands\Exceptions\ModelException;
+use Strands\Exceptions\StructuredOutputError;
+use Strands\Harness\Config;
+use Strands\Harness\Harness;
 use Strands\Hooks\AfterModelCallEvent;
 use Strands\Hooks\BeforeInvocationEvent;
 use Strands\Hooks\BeforeToolCallEvent;
@@ -36,6 +39,48 @@ use Strands\Tools\ToolContext;
 
 final class UpstreamAgentLimitsTest extends TestCase
 {
+    public function testDefaultAgentAndHarnessContinueUntilTheModelStops(): void
+    {
+        $script = [];
+        for ($index = 1; $index <= 21; $index++) {
+            $script[] = Events::toolUse('step', 'step-' . $index, '{}');
+        }
+        $script[] = Events::text('finished');
+        $tool = new FunctionTool('step', 'Finish one step.', [], static fn (): string => 'step finished');
+        $model = new ScriptedModel($script);
+        $agent = new Agent(new AgentConfig($model, tools: [$tool]));
+
+        self::assertSame('finished', $agent->invoke('complete the work')->text());
+        self::assertSame(22, $model->calls);
+
+        $harnessModel = new ScriptedModel($script);
+        $harness = Harness::create(Config::define([
+            'builtinTools' => [], 'builtinPlugins' => [], 'session' => false, 'memory' => false, 'skills' => false,
+            'contextManager' => false, 'agentConfig' => ['backgroundTasks' => false],
+        ]), $harnessModel, tools: [$tool]);
+        self::assertSame('finished', $harness->invoke('complete the work')->text());
+        self::assertSame(22, $harnessModel->calls);
+
+        $boundedModel = new ScriptedModel($script);
+        $bounded = new Agent(new AgentConfig($boundedModel, tools: [$tool], maxIterations: 2));
+        self::assertSame(StopReason::ToolUse, $bounded->invoke('complete at most two steps')->stopReason);
+        self::assertSame(2, $boundedModel->calls);
+    }
+
+    public function testStructuredOutputStopsAfterAnInvalidForcedRetryWithoutAnAttemptBudget(): void
+    {
+        $model = new ScriptedModel([Events::text('draft'), Events::text('invalid final answer'), Events::text('{"ok":true}')]);
+        $agent = new Agent(new AgentConfig($model));
+        try {
+            $agent->invoke('format the answer', new InvokeOptions(structuredOutputSchema: [
+                'type' => 'object', 'properties' => ['ok' => ['type' => 'boolean']], 'required' => ['ok'],
+            ]));
+            self::fail('Expected the forced retry to fail validation.');
+        } catch (StructuredOutputError) {
+            self::assertSame(2, $model->calls);
+        }
+    }
+
     public function testTurnBudgetFinishesToolResultsAndDoesNotInvokeNextModel(): void
     {
         $model = new ScriptedModel([Events::toolUse('unknown', 'one', '{}')]);

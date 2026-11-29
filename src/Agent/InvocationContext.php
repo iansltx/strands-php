@@ -98,6 +98,13 @@ final class InvocationContext
     }
 
     /** @internal */
+    public function hasStructuredOutputAttemptLimit(): bool
+    {
+        return $this->limits?->structuredOutputAttempts !== null
+            || $this->limitingParent()?->hasStructuredOutputAttemptLimit() === true;
+    }
+
+    /** @internal */
     public function reachedLimit(): ?StopReason
     {
         return $this->limits?->reachedByUsage($this->turnsTaken, $this->usage, $this->structuredOutputFailures)

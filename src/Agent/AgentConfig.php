@@ -59,7 +59,7 @@ final readonly class AgentConfig
         public string $name = "Strands Agent",
         public string $id = "agent",
         public ?string $description = null,
-        public int $maxIterations = 20,
+        public ?int $maxIterations = null,
         public ?SessionManager $sessionManager = null,
         public array $plugins = [],
         public bool $autoLoadSession = true,

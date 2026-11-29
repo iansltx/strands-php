@@ -1833,7 +1833,8 @@ final class Agent implements AgentBase, LocalAgent
         $stopReason = StopReason::EndTurn;
         $this->applyCheckpointResume();
 
-        for ($iteration = $startIteration; $iteration <= $this->config->maxIterations; $iteration++) {
+        $maxIterations = $this->config->maxIterations;
+        for ($iteration = $startIteration; $maxIterations === null || $iteration <= $maxIterations; $iteration++) {
             if ($this->isCancelled()) {
                 $lastMessage = Message::assistant($this->cancelMessage ?? 'Cancelled by user');
                 yield $this->appendMessageEvent($lastMessage, $invocationState);
@@ -2221,7 +2222,7 @@ final class Agent implements AgentBase, LocalAgent
                         $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage);
                         break;
                     }
-                    if (!$this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration)) {
+                    if (!$this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration, $structuredOutputRetry)) {
                         $error = new StructuredOutputError(
                             $parseResult->error ?? 'Structured output did not match the schema.',
                         );
@@ -2309,13 +2310,14 @@ final class Agent implements AgentBase, LocalAgent
                 );
                 if ($parseResult->valid) {
                     $structuredOutput = $parseResult->value;
-                } elseif ($this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration)) {
+                } elseif ($this->shouldRetryStructuredOutput($structuredOutputRequest, $parseResult, $iteration, $structuredOutputRetry)) {
                     $retryMessage = $this->structuredOutputRetryMessage(
                         $structuredOutputRequest,
                         $parseResult,
                     );
                     yield $this->appendMessageEvent($retryMessage, $invocationState);
                     $lastMessage = $retryMessage;
+                    $structuredOutputRetry = true;
                     $this->endModelCycle($cycleTrace, $cycleAttributes, $assistantMessage, $toolResultMessage);
                     continue;
                 }
@@ -3306,8 +3308,13 @@ final class Agent implements AgentBase, LocalAgent
         ?StructuredOutputRequest $request,
         StructuredOutputValidationResult $result,
         int $iteration,
+        bool $retryAttempted,
     ): bool {
-        return $request !== null && !$result->valid && $iteration < $this->config->maxIterations;
+        $maxIterations = $this->config->maxIterations;
+
+        return $request !== null && !$result->valid
+            && ($maxIterations === null || $iteration < $maxIterations)
+            && (!$retryAttempted || $this->activeInvocationContext?->hasStructuredOutputAttemptLimit() === true);
     }
 
     private function structuredOutputRetryMessage(

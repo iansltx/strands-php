@@ -213,7 +213,7 @@ final class Harness
         [$session, $sessionStorage] = self::session($child === null ? $options->session() : false, $storage);
         $description = $values['description'] ?? null;
         $id = $values['id'] ?? 'agent';
-        $maxIterations = $values['maxIterations'] ?? 20;
+        $maxIterations = $values['maxIterations'] ?? null;
         $context = $values['contextManager'] ?? null;
         if ($child !== null && $context instanceof ContextManager) {
             $context = Defaults::DEFAULT_CONTEXT_MANAGER;
@@ -231,7 +231,7 @@ final class Harness
             'name' => $child->name ?? (string) $values['name'],
             'id' => $child->name ?? (is_string($id) ? $id : 'agent'),
             'description' => $child === null && is_string($description) ? $description : null,
-            'maxIterations' => is_int($maxIterations) ? $maxIterations : 20,
+            'maxIterations' => is_int($maxIterations) ? $maxIterations : null,
             'sessionManager' => $session,
             'plugins' => $plugins,
             'autoLoadSession' => ($values['autoLoadSession'] ?? true) === true,
