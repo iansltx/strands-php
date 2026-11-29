@@ -43,9 +43,8 @@ final class TransportMcpClient implements McpTaskClient
     /** @var list<McpTool>|null */
     private ?array $loadedTools = null;
 
-    private ?McpProgressHandler $activeProgressHandler = null;
-
-    private ?string $activeProgressToken = null;
+    /** @var array<string, McpProgressHandler> */
+    private array $progressHandlers = [];
 
     private bool $refreshingTools = false;
 
@@ -174,8 +173,7 @@ final class TransportMcpClient implements McpTaskClient
         $this->toolTaskSupport = [];
         $this->toolDefinitions = [];
         $this->loadedTools = null;
-        $this->activeProgressHandler = null;
-        $this->activeProgressToken = null;
+        $this->progressHandlers = [];
         $this->closed = true;
         $this->dispatchEvent("mcp.client.closed");
     }
@@ -354,12 +352,21 @@ final class TransportMcpClient implements McpTaskClient
 
         $meta = $this->effectiveToolMeta($meta);
         $effectiveProgress = $progress ?? $this->config->progressHandler;
-        $previousHandler = $this->activeProgressHandler;
-        $previousToken = $this->activeProgressToken;
-        if ($effectiveProgress !== null) {
-            $this->activeProgressHandler = $effectiveProgress;
-            $this->activeProgressToken = $this->nextProgressToken();
+        $token = $effectiveProgress !== null || $this->config->resetTimeoutOnProgress ? $this->nextProgressToken() : null;
+        if ($effectiveProgress !== null && $token !== null) {
+            $this->progressHandlers[$token] = $effectiveProgress;
         }
+        $maxTotal = $this->config->maxTotalRequestSeconds;
+        $options = new McpRequestOptions(
+            $this->config->requestTimeoutSeconds * 1_000,
+            resetTimeoutOnProgress: $this->config->resetTimeoutOnProgress,
+            maxTotalTimeoutMilliseconds: $maxTotal === null ? null : $maxTotal * 1_000,
+            cancellation: $cancellation,
+            onProgress: $effectiveProgress === null ? null : function (array $params) use ($effectiveProgress): void {
+                $this->dispatchEvent('mcp.server.notification', 'notifications/progress', $params);
+                $this->deliverProgress($effectiveProgress, McpProgress::fromArray($params));
+            },
+        );
 
         try {
             $result = McpToolResult::fromArray(
@@ -370,6 +377,8 @@ final class TransportMcpClient implements McpTaskClient
                         $meta,
                         $responses,
                         $requestState,
+                        $token,
+                        $options,
                     ),
                 ),
             );
@@ -383,9 +392,12 @@ final class TransportMcpClient implements McpTaskClient
             }
 
             return $result;
+        } catch (McpRequestCancelledException) {
+            return $this->cancelledResult();
         } finally {
-            $this->activeProgressHandler = $previousHandler;
-            $this->activeProgressToken = $previousToken;
+            if ($token !== null) {
+                unset($this->progressHandlers[$token]);
+            }
         }
     }
 
@@ -403,12 +415,14 @@ final class TransportMcpClient implements McpTaskClient
         ?array $meta,
         ?array $inputResponses,
         ?string $requestState,
+        ?string $progressToken,
+        McpRequestOptions $options,
     ): array {
         $params = $this->toolCallParams($name, $arguments, $meta);
-        if ($this->activeProgressToken !== null) {
+        if ($progressToken !== null) {
             $params["_meta"] = array_replace(
                 $params["_meta"] ?? [],
-                ["progressToken" => $this->activeProgressToken],
+                ["progressToken" => $progressToken],
             );
         }
 
@@ -421,7 +435,7 @@ final class TransportMcpClient implements McpTaskClient
         }
 
         try {
-            $result = $this->request("tools/call", $params);
+            $result = $this->request("tools/call", $params, $options);
             if (($result['resultType'] ?? null) === 'task') {
                 throw new McpProtocolException(-32603, 'MCP task handle returned without a negotiated, enabled task lifecycle.');
             }
@@ -958,19 +972,15 @@ final class TransportMcpClient implements McpTaskClient
     /** @param array<string, mixed> $params */
     private function handleProgress(array $params): void
     {
-        $handler = $this->activeProgressHandler;
-        if ($handler === null) {
-            return;
-        }
-
         $progress = McpProgress::fromArray($params);
-        if (
-            $this->activeProgressToken !== null &&
-            $progress->progressToken !== $this->activeProgressToken
-        ) {
-            return;
+        $handler = $this->progressHandlers[$progress->progressToken] ?? null;
+        if ($handler !== null) {
+            $this->deliverProgress($handler, $progress);
         }
+    }
 
+    private function deliverProgress(McpProgressHandler $handler, McpProgress $progress): void
+    {
         try {
             $handler->handle($progress);
         } catch (\Throwable $exception) {

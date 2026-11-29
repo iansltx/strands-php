@@ -15,7 +15,7 @@ use Strands\Agent\CancellationSignal;
  * cancellation is best-effort and bounded; the shared MCP session remains
  * reusable. Call {@see self::reset()} before reusing a token for another call.
  */
-final class McpCancellationToken
+final class McpCancellationToken implements CancellationSignal
 {
     private bool $cancelled = false;
 

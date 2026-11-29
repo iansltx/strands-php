@@ -42,6 +42,8 @@ final readonly class McpClientConfig
         public ?array $meta = null,
         public int $listMaxPages = 64,
         public ?McpTaskInputHandler $taskInputHandler = null,
+        public bool $resetTimeoutOnProgress = false,
+        public ?int $maxTotalRequestSeconds = null,
     ) {
         if ($serverName === "") {
             throw new \InvalidArgumentException(
@@ -53,6 +55,9 @@ final readonly class McpClientConfig
             throw new \InvalidArgumentException(
                 "MCP request timeout must be at least one second.",
             );
+        }
+        if ($maxTotalRequestSeconds !== null && $maxTotalRequestSeconds < 1) {
+            throw new \InvalidArgumentException('MCP total request timeout must be at least one second.');
         }
 
         if ($protocolVersion === "") {

@@ -366,6 +366,9 @@ final class McpConfigLoader
             meta: array_key_exists('meta', $server) ? self::optionalArray($server, 'meta', []) : $base->meta,
             listMaxPages: self::optionalInt($server, 'listMaxPages', $base->listMaxPages),
             taskInputHandler: $base->taskInputHandler,
+            resetTimeoutOnProgress: self::optionalBool($server, 'resetTimeoutOnProgress', $base->resetTimeoutOnProgress),
+            maxTotalRequestSeconds: isset($server['maxTotalRequestSeconds'])
+                ? self::optionalInt($server, 'maxTotalRequestSeconds', 0) : $base->maxTotalRequestSeconds,
             taskExecution: self::taskExecutionConfig(
                 $server,
                 $base->taskExecution,

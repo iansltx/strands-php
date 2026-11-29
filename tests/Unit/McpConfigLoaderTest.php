@@ -27,6 +27,8 @@ final class McpConfigLoaderTest extends TestCase
                 "env" => ["MCP_TOKEN" => '${MCP_CONFIG_LOADER_TOKEN}'],
                 "cwd" => '/tmp/${env:MCP_CONFIG_LOADER_WORKDIR}',
                 "requestTimeoutSeconds" => 5,
+                "resetTimeoutOnProgress" => true,
+                "maxTotalRequestSeconds" => 12,
                 "toolNamePrefix" => "fs_",
                 "tasksConfig" => [
                     "ttlMilliseconds" => 1_000,
@@ -50,6 +52,8 @@ final class McpConfigLoaderTest extends TestCase
         self::assertSame("filesystem", $config->clientConfig->serverName);
         self::assertSame("fs_", $config->clientConfig->toolNamePrefix);
         self::assertSame(5, $config->clientConfig->requestTimeoutSeconds);
+        self::assertTrue($config->clientConfig->resetTimeoutOnProgress);
+        self::assertSame(12, $config->clientConfig->maxTotalRequestSeconds);
         self::assertNotNull($config->clientConfig->taskExecution);
         self::assertSame(
             1_000,
