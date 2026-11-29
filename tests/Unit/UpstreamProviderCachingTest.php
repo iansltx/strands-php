@@ -134,10 +134,10 @@ final class UpstreamProviderCachingTest extends TestCase
         self::assertCount(2, $body['messages'][0]['content']);
     }
 
-    public function testBedrockUnsupportedAutomaticStrategyDisablesLegacyToolsAndMessageCaching(): void
+    public function testBedrockImplicitCachingDoesNotAddExplicitCachePoints(): void
     {
         $history = [];
-        $model = $this->bedrock($history, ['cacheConfig' => new CacheConfig(toolsTtl: true), 'cacheTools' => 'default'], 'amazon.nova-pro-v1:0');
+        $model = $this->bedrock($history, ['cacheConfig' => new CacheConfig(toolsTtl: true), 'cacheTools' => 'default'], 'openai.gpt-5.5');
         $body = $this->request($model, [Message::user('hi')], new StreamOptions(
             systemPrompt: 'system',
             toolSpecs: [new ToolSpec('lookup', 'Look up.')]
@@ -156,7 +156,7 @@ final class UpstreamProviderCachingTest extends TestCase
             Message::user([new TextBlock('prefix'), new CachePointBlock(ttl: '5m'), new TextBlock('tail'), new CachePointBlock()]),
         ], null, $history);
         self::assertSame([['text' => 'old']], $body['messages'][0]['content']);
-        self::assertSame([['text' => 'prefix'], ['cachePoint' => ['type' => 'default', 'ttl' => '5m']],
+        self::assertSame([['text' => 'prefix'], ['cachePoint' => ['type' => 'default', 'ttl' => '1h']],
             ['text' => 'tail']], $body['messages'][1]['content']);
     }
 
@@ -187,6 +187,20 @@ final class UpstreamProviderCachingTest extends TestCase
         $model = $this->bedrock($history, ['cacheConfig' => new CacheConfig()]);
         $body = $this->request($model, [Message::user(new DocumentBlock('note', 'txt', ['bytes' => 'text']))], null, $history);
         self::assertCount(1, $body['messages'][0]['content']);
+    }
+
+    public function testBedrockCachesALeadingNonPdfDocumentWhenTextFollowsIt(): void
+    {
+        $history = [];
+        $model = $this->bedrock($history, ['cacheConfig' => new CacheConfig()]);
+        $body = $this->request($model, [Message::user([
+            new DocumentBlock('note', 'txt', ['bytes' => 'text']),
+            new TextBlock('read these notes'),
+        ])], null, $history);
+
+        self::assertArrayHasKey('document', $body['messages'][0]['content'][0]);
+        self::assertSame(['text' => 'read these notes'], $body['messages'][0]['content'][1]);
+        self::assertSame(['cachePoint' => ['type' => 'default']], $body['messages'][0]['content'][2]);
     }
 
     public function testBedrockSystemContentPreservesHandPlacedCachePointAndTtl(): void
