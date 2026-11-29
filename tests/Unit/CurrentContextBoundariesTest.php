@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
+use Strands\ContextManager\Archive;
 use Strands\ContextManager\ContextState;
 use Strands\ContextManager\Offload;
 use Strands\ContextManager\OffloadTarget;
@@ -22,6 +23,7 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\ImageBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\Role;
 use Strands\Messages\TextBlock;
@@ -117,6 +119,125 @@ final class CurrentContextBoundariesTest extends TestCase
         self::assertSame('before-id', $messages[1]->trackingId);
         self::assertSame(['before', 'marker'], self::blockTexts($messages[1]->content));
         self::assertSame($after, $messages[2]);
+    }
+
+    public function testMarkerGoesBeforeTrailingToolCalls(): void
+    {
+        [$use, $result] = self::toolTurn('t1');
+        $messages = [Message::user('task'), $use, $result];
+
+        BaseOffloadStrategy::insertMarker($messages, 1, 'marker');
+
+        self::assertSame('marker', $messages[1]->text());
+        self::assertSame($use->content[0], $messages[1]->content[1]);
+        self::assertSame($result, $messages[2]);
+    }
+
+    public function testAlternationRepairKeepsMetadataAndPinsFromBothMessages(): void
+    {
+        $before = new Message(Role::User, [new TextBlock('first')], [
+            'earlier' => 'earlier value',
+            'custom' => ['pinned' => true, 'first' => 1],
+        ], 'first-id');
+        $after = new Message(Role::User, [new TextBlock('second')], [
+            'later' => 'later value',
+            'custom' => ['pinned' => false, 'second' => 2],
+        ], 'second-id');
+        $messages = [$before, $after];
+
+        BaseOffloadStrategy::repairAlternation($messages);
+
+        self::assertCount(1, $messages);
+        self::assertSame('first-id', $messages[0]->trackingId);
+        self::assertSame([$before->content[0], $after->content[0]], $messages[0]->content);
+        self::assertSame([
+            'earlier' => 'earlier value',
+            'custom' => ['pinned' => true, 'first' => 1, 'second' => 2],
+            'later' => 'later value',
+        ], $messages[0]->metadata);
+    }
+
+    #[DataProvider('rangeStrategies')]
+    public function testPinnedMessageSeparatesArchivedRanges(string $method): void
+    {
+        $head = Message::user('task');
+        $before = new Message(Role::Assistant, [new TextBlock('first range')], trackingId: 'first');
+        $pin = new Message(Role::User, [new TextBlock('pinned')], ['custom' => ['pinned' => true]], 'pin');
+        $after = new Message(Role::Assistant, [new TextBlock('second range')], trackingId: 'second');
+        $latest = Message::user('latest');
+        $model = new TokenCountingModel(null, [Events::text('newer summary'), Events::text('older summary')]);
+        $archive = new Archive(new InMemoryStorage(), 'test-session', 'test-agent');
+        $context = new ContextState(
+            [$head, $before, $pin, $after, $latest],
+            new Agent(new AgentConfig($model)),
+            0.9,
+            archive: $archive,
+        );
+
+        self::assertTrue(self::strategy($method, 0)->apply($context));
+
+        self::assertSame($head, $context->messages[0]);
+        self::assertSame($pin, $context->messages[2]);
+        self::assertSame($latest, $context->messages[4]);
+        $first = $context->messages[1]->content[0];
+        $second = $context->messages[3]->content[0];
+        self::assertInstanceOf(OffloadedBlock::class, $first);
+        self::assertInstanceOf(OffloadedBlock::class, $second);
+        self::assertSame($method, $first->method);
+        self::assertSame($method, $second->method);
+        self::assertSame(1, $first->tokens);
+        self::assertSame(1, $second->tokens);
+        self::assertNotSame($first->ref, $second->ref);
+        self::assertSame([$before->toArray()], $archive->retrieve($first->ref . '_0'));
+        self::assertSame([$after->toArray()], $archive->retrieve($second->ref . '_0'));
+        self::assertSame($method === 'summarize' ? 2 : 0, $model->calls);
+        if ($method === 'summarize') {
+            self::assertStringContainsString('older summary', $first->text);
+            self::assertStringContainsString('newer summary', $second->text);
+        }
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function rangeStrategies(): iterable
+    {
+        foreach (['drop', 'truncate', 'summarize'] as $method) {
+            yield $method => [$method];
+        }
+    }
+
+    public function testReplacingARangeRechecksItsIdentityAfterArchiving(): void
+    {
+        $head = Message::user('task');
+        $removed = Message::assistant('candidate');
+        $replacement = Message::assistant('updated while archiving');
+        $tail = Message::user('latest');
+        $archive = new class (new InMemoryStorage(), 'test-session', 'test-agent', $replacement) extends Archive {
+            public ContextState $context;
+
+            public function __construct(InMemoryStorage $storage, string $session, string $agent, private readonly Message $replacement)
+            {
+                parent::__construct($storage, $session, $agent);
+            }
+
+            public function storeRemoved(array $messages): string
+            {
+                $updated = $this->context->messages;
+                array_splice($updated, 1, 1, [$this->replacement]);
+                $this->context->messages = $updated;
+
+                return parent::storeRemoved($messages);
+            }
+        };
+        $context = new ContextState(
+            [$head, $removed, $tail],
+            new Agent(new AgentConfig(new TokenCountingModel())),
+            0.9,
+            archive: $archive,
+        );
+        $archive->context = $context;
+
+        self::assertFalse(self::strategy('drop', 0)->apply($context));
+        self::assertSame([$head, $replacement, $tail], $context->messages);
     }
 
     public function testPairCollectionAndSplicingProtectBothBoundariesAndTheirPartners(): void

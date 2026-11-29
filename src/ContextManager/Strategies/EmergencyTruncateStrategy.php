@@ -53,9 +53,10 @@ class EmergencyTruncateStrategy extends TruncateStrategy
         }
 
         if (!$context->overflow) {
-            $tokens = $context->agent->model()->countTokens($context->messages);
-            $utilization = $context->agent->model()->estimateUtilization($tokens);
-            if ($utilization < 1.0) {
+            $messages = $context->messages;
+            $model = $context->agent->model();
+            $tokens = $model->countTokens($messages);
+            if ($context->messages !== $messages || $model->estimateUtilization($tokens) < 1.0) {
                 return false;
             }
         }
@@ -75,33 +76,13 @@ class EmergencyTruncateStrategy extends TruncateStrategy
             return false;
         }
 
-        $removable = [];
-        foreach ($messages as $index => $message) {
-            if ($index > 0) {
-                $removable[] = $message;
-            }
-        }
+        $removable = array_slice($messages, 1);
 
         $removeCount = max(1, (int) (count($removable) * self::REMOVAL_RATIO));
         // Cut before an assistant so the surviving boundary cannot merge into message 0.
         if ($removable[$removeCount]->role !== Role::Assistant) {
             $removeCount++;
         }
-        [$removed, $lowestIndex] = self::spliceWithPairs(
-            $messages,
-            array_slice($removable, 0, $removeCount),
-        );
-        if ($removed === 0) {
-            return false;
-        }
-
-        $marker = $this->makeRemovalMarker($removed);
-        if ($marker !== null && $marker !== '') {
-            self::insertMarker($messages, $lowestIndex, $marker);
-        }
-        self::repairAlternation($messages);
-        $context->messages = $messages;
-
-        return true;
+        return $this->replaceSelectedMessages($context, array_slice($removable, 0, $removeCount));
     }
 }

@@ -14,17 +14,20 @@ use Strands\ContextManager\OffloadTarget;
 use Strands\ContextManager\OffloadToolFilter;
 use Strands\ContextManager\RetrievalTool;
 use Strands\ContextManager\Stash;
+use Strands\ContextManager\StashRefs;
 use Strands\Conversation\MessagePinning;
 use Strands\Hooks\MessageAddedEvent;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
+use Strands\Messages\OffloadedBlock;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\Role;
 use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Models\Model;
 use Strands\Models\ToolReferences;
 
 /**
@@ -237,33 +240,137 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
         return $acted;
     }
 
-    /** Message-level execution: remove all eligible messages with pair safety. */
+    /** Message-level execution: archive and replace each contiguous eligible range. */
     protected function applyPerMessage(ContextState $context): bool
     {
         $messages = $context->messages;
-        if (count($messages) <= 1) {
+        $selected = $this->getEligibleMessages($context);
+        if ($context->messages !== $messages) {
             return false;
         }
 
-        $eligible = $this->getEligibleMessages($context);
-        if ($eligible === []) {
-            return false;
+        return $this->replaceSelectedMessages($context, $selected);
+    }
+
+    /** @param list<Message> $selected */
+    protected function replaceSelectedMessages(ContextState $context, array $selected): bool
+    {
+        $model = $context->agent->model();
+
+        return $this->replaceRuns(
+            $context,
+            $selected,
+            $this instanceof DropStrategy ? 'drop' : 'truncate',
+            fn (array $run): array => [
+                'text' => $this->makeRemovalMarker(count($run)),
+                'tokens' => self::removedTokens($model, $run),
+            ],
+        );
+    }
+
+    /**
+     * @param list<Message> $selected
+     * @param 'drop'|'truncate'|'summarize' $method
+     * @param callable(list<Message>): ?array{text: ?string, tokens: int} $render
+     */
+    protected function replaceRuns(ContextState $context, array $selected, string $method, callable $render): bool
+    {
+        $runs = [];
+        $run = [];
+        $removable = self::removableIndices($context->messages, $selected);
+        foreach ($context->messages as $index => $message) {
+            if (isset($removable[$index])) {
+                $run[] = $message;
+            } elseif ($run !== []) {
+                $runs[] = $run;
+                $run = [];
+            }
+        }
+        if ($run !== []) {
+            $runs[] = $run;
         }
 
-        [$removed, $lowestIndex] = self::spliceWithPairs($messages, $eligible);
-        if ($removed === 0) {
-            return false;
+        $acted = false;
+        $agent = $context->agent;
+        $agentHistory = $agent->messages();
+        $signal = $agent->currentCancellationSignal();
+        foreach (array_reverse($runs) as $run) {
+            if ($signal?->isCancelled() || $agent->messages() !== $agentHistory) {
+                break;
+            }
+            $beforeRender = $context->messages;
+            if (self::runStart($beforeRender, $run) === null) {
+                continue;
+            }
+            $marker = $render($run);
+            $beforeArchive = $context->messages;
+            if (
+                $marker === null || $signal?->isCancelled() || $agent->messages() !== $agentHistory
+                || self::runStart($beforeArchive, $run) === null
+            ) {
+                continue;
+            }
+            try {
+                $reference = $context->archive?->storeRemoved($run);
+            } catch (\Throwable) {
+                $reference = null;
+            }
+            $start = self::runStart($context->messages, $run);
+            if ($start === null || $signal?->isCancelled() || $agent->messages() !== $agentHistory) {
+                continue;
+            }
+            array_splice($context->messages, $start, count($run));
+            if ($marker['text'] !== null && $marker['text'] !== '') {
+                self::insertMarker($context->messages, $start, new OffloadedBlock(
+                    $marker['text'] . StashRefs::formatStashRefs($reference === null ? [] : [$reference]),
+                    $method,
+                    ref: $reference,
+                    tokens: $marker['tokens'] > 0 ? $marker['tokens'] : null,
+                ));
+            }
+            $acted = true;
         }
 
-        $marker = $this->makeRemovalMarker($removed);
-        if ($marker !== null && $marker !== '') {
-            self::insertMarker($messages, $lowestIndex, $marker);
+        if ($acted) {
+            self::repairAlternation($context->messages);
         }
 
-        self::repairAlternation($messages);
-        $context->messages = $messages;
+        return $acted;
+    }
 
-        return true;
+    /**
+     * @param list<Message> $messages
+     * @param non-empty-list<Message> $run
+     */
+    private static function runStart(array $messages, array $run): ?int
+    {
+        $start = array_search($run[0], $messages, true);
+        if ($start === false || $start === 0 || $start + count($run) >= count($messages)) {
+            return null;
+        }
+
+        return array_slice($messages, $start, count($run)) === $run ? $start : null;
+    }
+
+    /** @param list<Message> $messages */
+    protected static function removedTokens(Model $model, array $messages): int
+    {
+        try {
+            $tokens = $model->countTokens($messages);
+        } catch (\Throwable) {
+            $tokens = 0;
+        }
+        foreach ($messages as $message) {
+            foreach ($message->content as $block) {
+                foreach ($block instanceof ToolResultBlock ? $block->content : [$block] as $item) {
+                    if ($item instanceof OffloadedBlock) {
+                        $tokens += $item->tokens ?? 0;
+                    }
+                }
+            }
+        }
+
+        return $tokens;
     }
 
     /** Override to insert a marker when messages are removed. Return null for no marker. */
@@ -396,6 +503,18 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
                 ) {
                     $candidates[] = $message;
                 }
+            }
+        }
+
+        $allowed = array_fill_keys(array_map(spl_object_id(...), $candidates), true);
+        $candidates = [];
+        foreach ($messages as $index => $message) {
+            if (!isset($allowed[spl_object_id($message)])) {
+                continue;
+            }
+            $pair = self::collectRemovableWithPair($messages, $index);
+            if ($pair !== [] && array_all($pair, static fn (Message $partner): bool => isset($allowed[spl_object_id($partner)]))) {
+                $candidates[] = $message;
             }
         }
 
@@ -642,6 +761,30 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
      */
     public static function spliceWithPairs(array &$messages, array $toRemove): array
     {
+        $toSplice = self::removableIndices($messages, $toRemove);
+        if ($toSplice === []) {
+            return [0, count($messages)];
+        }
+
+        $lowestIndex = min(array_keys($toSplice));
+        $kept = [];
+        foreach ($messages as $index => $message) {
+            if (!isset($toSplice[$index])) {
+                $kept[] = $message;
+            }
+        }
+        $messages = $kept;
+
+        return [count($toSplice), $lowestIndex];
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @param list<Message> $toRemove
+     * @return array<int, true>
+     */
+    protected static function removableIndices(array $messages, array $toRemove): array
+    {
         $identityMap = [];
         foreach ($messages as $index => $message) {
             $identityMap[spl_object_id($message)] = $index;
@@ -661,21 +804,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             }
         }
 
-        if ($toSplice === []) {
-            return [0, count($messages)];
-        }
-
-        $spliceIndexes = array_keys($toSplice);
-        $kept = [];
-        foreach ($messages as $index => $message) {
-            if (in_array($index, $spliceIndexes, true)) {
-                continue;
-            }
-            $kept[] = $message;
-        }
-        $messages = $kept;
-
-        return [count($spliceIndexes), min($spliceIndexes)];
+        return $toSplice;
     }
 
     /**
@@ -683,16 +812,22 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
      *
      * @param list<Message> $messages
      */
-    public static function insertMarker(array &$messages, int $index, string $text): void
+    public static function insertMarker(array &$messages, int $index, string|TextBlock $marker): void
     {
         $index = max(1, min($index, count($messages)));
-        $block = new TextBlock($text);
+        $block = is_string($marker) ? new TextBlock($marker) : $marker;
         foreach ([$index - 1, $index] as $neighbor) {
             if ($neighbor > 0 && isset($messages[$neighbor]) && $messages[$neighbor]->role === Role::Assistant) {
                 $carrier = $messages[$neighbor];
+                $content = $carrier->content;
+                $offset = count($content);
+                while ($offset > 0 && $content[$offset - 1] instanceof ToolUseBlock) {
+                    $offset--;
+                }
+                array_splice($content, $offset, 0, [$block]);
                 $messages[$neighbor] = new Message(
                     $carrier->role,
-                    [...$carrier->content, $block],
+                    $content,
                     $carrier->metadata,
                     $carrier->trackingId,
                 );
@@ -701,7 +836,7 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
             }
         }
 
-        array_splice($messages, $index, 0, [Message::assistant($text)]);
+        array_splice($messages, $index, 0, [Message::assistant($block)]);
     }
 
     /**
@@ -715,11 +850,23 @@ abstract class BaseOffloadStrategy implements ContextStrategy, AgentAwareStrateg
         foreach ($messages as $current) {
             $previous = $result !== [] ? $result[count($result) - 1] : null;
             if ($previous !== null && $previous->role === $current->role) {
-                $pinned = MessagePinning::hasPinnedFlag($previous) || MessagePinning::hasPinnedFlag($current);
+                $metadata = [...($previous->metadata ?? []), ...($current->metadata ?? [])];
+                $previousCustom = $previous->metadata['custom'] ?? null;
+                $currentCustom = $current->metadata['custom'] ?? null;
+                $custom = [
+                    ...(is_array($previousCustom) ? $previousCustom : []),
+                    ...(is_array($currentCustom) ? $currentCustom : []),
+                ];
+                if (MessagePinning::hasPinnedFlag($previous) || MessagePinning::hasPinnedFlag($current)) {
+                    $custom['pinned'] = true;
+                }
+                if ($custom !== []) {
+                    $metadata['custom'] = $custom;
+                }
                 $result[count($result) - 1] = new Message(
                     $previous->role,
                     [...$previous->content, ...$current->content],
-                    $pinned ? ['custom' => ['pinned' => true]] : null,
+                    $metadata === [] ? null : $metadata,
                     $previous->trackingId,
                 );
                 continue;

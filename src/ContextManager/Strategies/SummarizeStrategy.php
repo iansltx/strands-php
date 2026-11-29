@@ -62,7 +62,7 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         return $this->config;
     }
 
-    /** Summarize oldest eligible messages into a single summary message. */
+    /** Summarize each contiguous range of eligible messages. */
     protected function applyPerMessage(ContextState $context): bool
     {
         $model = $this->resolveModel($context->agent);
@@ -72,67 +72,35 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         }
 
         $eligible = $this->getEligibleMessages($context);
-        if ($eligible === []) {
+        if ($eligible === [] || $context->messages !== $messages) {
             return false;
         }
 
-        $identityMap = [];
-        foreach ($messages as $index => $message) {
-            $identityMap[spl_object_id($message)] = $index;
-        }
-
-        $safeIds = [];
-        foreach ($eligible as $message) {
-            $index = $identityMap[spl_object_id($message)] ?? null;
-            if ($index === null) {
-                continue;
-            }
-            foreach (self::collectRemovableWithPair($messages, $index) as $removable) {
-                $safeIds[spl_object_id($removable)] = true;
-            }
-        }
-
-        $safe = [];
-        $end = 0;
-        foreach ($messages as $index => $message) {
-            if (isset($safeIds[spl_object_id($message)])) {
-                $safe[] = $message;
-                $end = $index + 1;
-            }
-        }
-        if ($safe === []) {
+        $indices = self::removableIndices($messages, $eligible);
+        if ($indices === []) {
             return false;
         }
+        $end = max(array_keys($indices)) + 1;
         if ($this->canSummarizeOpening($context, $model, $end)) {
             return $this->summarizeOpening($context, $model, array_slice($messages, 0, $end));
         }
 
-        $summary = SummarizeMethod::summarizeContent(
-            SummarizeMethod::flattenMessagesToContent($safe),
-            $model,
-            $this->config,
-        );
-        if ($summary === null) {
-            return false;
-        }
+        return $this->replaceRuns($context, $eligible, 'summarize', function (array $run) use ($model): ?array {
+            $summary = SummarizeMethod::summarizeContent(
+                SummarizeMethod::flattenMessagesToContent($run),
+                $model,
+                $this->config,
+            );
+            if ($summary === null) {
+                return null;
+            }
+            $tokens = self::removedTokens($model, $run);
 
-        $totalTokens = $model->countTokens($safe);
-
-        [$removed, $lowestIndex] = self::spliceWithPairs($messages, $safe);
-        if ($removed === 0) {
-            return false;
-        }
-
-        self::insertMarker(
-            $messages,
-            $lowestIndex,
-            SummarizeMethod::formatSummarized("{$removed} messages", $totalTokens, $summary),
-        );
-
-        self::repairAlternation($messages);
-        $context->messages = $messages;
-
-        return true;
+            return [
+                'text' => SummarizeMethod::formatSummarized(count($run) . ' messages', $tokens, $summary),
+                'tokens' => $tokens,
+            ];
+        });
     }
 
     private function canSummarizeOpening(ContextState $context, Model $model, int $end): bool
