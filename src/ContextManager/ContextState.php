@@ -6,6 +6,7 @@ namespace Strands\ContextManager;
 
 use Strands\Agent\Agent;
 use Strands\Messages\Message;
+use Strands\Tools\ToolSpec;
 
 /**
  * Mutable state shared by every strategy during a single pipeline run.
@@ -19,6 +20,7 @@ final class ContextState
 {
     /**
      * @param list<Message> $messages
+     * @param list<ToolSpec>|null $toolSpecs
      */
     public function __construct(
         public array $messages,
@@ -26,6 +28,7 @@ final class ContextState
         public float $utilization,
         public bool $overflow = false,
         public ?Stash $stash = null,
+        public readonly ?array $toolSpecs = null,
     ) {
     }
 }

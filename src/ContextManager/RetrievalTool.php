@@ -196,7 +196,7 @@ final class RetrievalTool
             return ContentBlockFactory::fromArray($value);
         }
 
-        $fullText = Json::encode($value);
+        $fullText = Json::encode(SessionCodec::encode($value));
         if (strlen($fullText) > $maxChars) {
             $fullText = substr($fullText, 0, $maxChars) . "\n\n[truncated]";
         }

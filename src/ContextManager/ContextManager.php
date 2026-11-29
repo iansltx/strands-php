@@ -22,6 +22,7 @@ use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
 use Strands\Storage\Storage;
 use Strands\Tools\Tool;
+use Strands\Tools\ToolSpec;
 
 /**
  * Manages context reduction for an agent's conversation.
@@ -274,7 +275,7 @@ final class ContextManager implements Plugin, RuntimePlugin
             if (!$event instanceof BeforeModelCallEvent) {
                 return;
             }
-            $acted = $this->runStrategies($event->agent, $event->projectedInputTokens);
+            $acted = $this->runStrategies($event->agent, $event->projectedInputTokens, toolSpecs: $event->toolSpecs);
             if ($acted) {
                 // Write back so the current model call uses the reduced list.
                 $event->messages = $event->agent->messages();
@@ -341,12 +342,14 @@ final class ContextManager implements Plugin, RuntimePlugin
      * When any strategy has already acted, the emergency truncation's overflow flag is
      * cleared first so it only fires on genuinely stuck windows (recomputed utilization).
      *
+     * @param list<ToolSpec>|null $toolSpecs
      * @return bool Whether any strategy made changes that were written back to the agent.
      */
     private function runStrategies(
         Agent $agent,
         ?int $precomputedInputTokens = null,
         bool $overflow = false,
+        ?array $toolSpecs = null,
     ): bool {
         $this->backfillStash($agent);
         $messages = $agent->messages();
@@ -366,6 +369,7 @@ final class ContextManager implements Plugin, RuntimePlugin
             $agent->model()->estimateUtilization($inputTokens),
             $overflow,
             $this->stash,
+            $agent->lastModelCallToolSpecs() ?? $toolSpecs,
         );
 
         $anyActed = false;
@@ -392,6 +396,9 @@ final class ContextManager implements Plugin, RuntimePlugin
             }
         }
 
+        if ($agent->messages() !== $messages) {
+            return false;
+        }
         if ($anyActed) {
             // PHP's write-back for upstream's in-place list mutation: setMessages assigns
             // tracking IDs to any inserted marker messages and syncs non-lifecycle session

@@ -137,6 +137,22 @@ final class Stash
         }
     }
 
+    /** @param list<Message> $messages */
+    public function storeMessageRange(array $messages): string
+    {
+        $data = $this->encode([
+            'messages' => array_map(static fn(Message $message): array => $message->toArray(), $messages),
+            'text' => implode("\n\n", array_map(
+                static fn(Message $message): string => '[' . $message->role->value . "]\n" . $message->text(),
+                $messages,
+            )),
+        ]);
+        $key = 'messages-' . substr(hash('sha256', $data), 0, 32);
+        $this->storage->write($key, $data);
+
+        return $key;
+    }
+
     /** Store each sub-block of a tool result individually. */
     private function storeToolResult(ToolResultBlock $block, bool $keepExisting): void
     {

@@ -88,6 +88,7 @@ use Strands\Tools\Tool;
 use Strands\Tools\ToolChoice;
 use Strands\Tools\ToolContext;
 use Strands\Tools\ToolRegistry;
+use Strands\Tools\ToolSpec;
 use Strands\Tools\ToolStreamEvent;
 
 final class Agent implements AgentBase, LocalAgent
@@ -108,6 +109,9 @@ final class Agent implements AgentBase, LocalAgent
     private PluginRegistry $pluginRegistry;
 
     private Model $model;
+    private ?Model $lastModelCall = null;
+    /** @var list<ToolSpec>|null */
+    private ?array $lastModelCallToolSpecs = null;
 
     private ?Model $auxModel = null;
 
@@ -277,6 +281,15 @@ final class Agent implements AgentBase, LocalAgent
     public function model(): Model
     {
         return $this->model;
+    }
+
+    /**
+     * @internal
+     * @return list<ToolSpec>|null
+     */
+    public function lastModelCallToolSpecs(): ?array
+    {
+        return $this->lastModelCall === $this->model ? $this->lastModelCallToolSpecs : null;
     }
 
     public function setModel(Model|string $model): void
@@ -860,6 +873,8 @@ final class Agent implements AgentBase, LocalAgent
      */
     private function streamModelCall(Model $model, array $messages, StreamOptions $options): Generator
     {
+        $this->lastModelCall = $model;
+        $this->lastModelCallToolSpecs = $options->toolSpecs;
         $dynamicTrailingBlocks = $options->dynamicTrailingBlocks;
         $messages = ModelRequest::prepare($model, $messages, $dynamicTrailingBlocks);
         if ($dynamicTrailingBlocks > $options->dynamicTrailingBlocks) {
@@ -1736,6 +1751,7 @@ final class Agent implements AgentBase, LocalAgent
                         $messagesForModel,
                         $streamOptions,
                     ),
+                    toolSpecs: $streamOptions->toolSpecs,
                 );
                 try {
                     $interrupts = $this->hooks->dispatch($beforeModelCall);

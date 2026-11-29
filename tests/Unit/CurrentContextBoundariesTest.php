@@ -322,7 +322,8 @@ final class CurrentContextBoundariesTest extends TestCase
     {
         $main = new TokenCountingModel(null, [Events::text('main summary')]);
         $explicit = new TokenCountingModel(null, [Events::text('explicit summary')]);
-        $agent = new Agent(new AgentConfig($main));
+        $auxiliary = new TokenCountingModel(null, [Events::text('auxiliary summary')]);
+        $agent = new Agent(new AgentConfig($main, auxModel: $auxiliary));
         $messages = [Message::user('task'), Message::assistant('old'), Message::user('latest')];
         $context = new ContextState($messages, $agent, 0.9);
         $configured = Offload::summarize(OffloadTarget::Any, new SummarizeConfig(model: $explicit))->when(utilization: 0.7);
@@ -335,6 +336,7 @@ final class CurrentContextBoundariesTest extends TestCase
         self::assertTrue(Offload::summarize(OffloadTarget::Any)->when(utilization: 0.7)->apply($fallback));
         self::assertStringContainsString('main summary', $fallback->messages[1]->text());
         self::assertSame(1, $main->calls);
+        self::assertSame(0, $auxiliary->calls);
     }
 
     /** @param list<ContentBlock> $content */

@@ -12,11 +12,15 @@ use Strands\ContextManager\OffloadToolFilter;
 use Strands\ContextManager\StashRefs;
 use Strands\ContextManager\SummarizeConfig;
 use Strands\ContextManager\SummarizeMethod;
+use Strands\Conversation\MessagePinning;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\Message;
+use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\Messages\ToolUseBlock;
 use Strands\Models\Model;
+use Strands\Models\SummarizeOptions;
 
 /** Summarize strategy — replaces oversized content with LLM-generated summaries. */
 final class SummarizeStrategy extends BaseOffloadStrategy
@@ -56,26 +60,12 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         return $this->config;
     }
 
-    /** Apply summarization. Returns false when no model is available. */
-    public function apply(ContextState $context): bool
-    {
-        if ($this->resolveModel($context->agent) === null) {
-            return false;
-        }
-
-        return parent::apply($context);
-    }
-
     /** Summarize oldest eligible messages into a single summary message. */
     protected function applyPerMessage(ContextState $context): bool
     {
         $model = $this->resolveModel($context->agent);
-        if ($model === null) {
-            return false;
-        }
-
         $messages = $context->messages;
-        if (count($messages) <= 1) {
+        if (count($messages) <= 1 || $context->agent->currentCancellationSignal()?->isCancelled()) {
             return false;
         }
 
@@ -101,13 +91,18 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         }
 
         $safe = [];
-        foreach ($messages as $message) {
+        $end = 0;
+        foreach ($messages as $index => $message) {
             if (isset($safeIds[spl_object_id($message)])) {
                 $safe[] = $message;
+                $end = $index + 1;
             }
         }
         if ($safe === []) {
             return false;
+        }
+        if ($this->canSummarizeOpening($context, $model, $end)) {
+            return $this->summarizeOpening($context, $model, array_slice($messages, 0, $end));
         }
 
         $summary = SummarizeMethod::summarizeContent(
@@ -138,6 +133,106 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         return true;
     }
 
+    private function canSummarizeOpening(ContextState $context, Model $model, int $end): bool
+    {
+        $agentModel = $context->agent->model();
+        if (
+            $this->threshold !== null || $end <= 1 || $model::class !== $agentModel::class
+            || $model->modelId() !== $agentModel->modelId()
+            || $model->modelInfo()->capabilities->serverSideSummary !== true
+            || $agentModel->modelInfo()->capabilities->serverSideSummary !== true
+        ) {
+            return false;
+        }
+
+        foreach ($context->messages[0]->content as $block) {
+            if ($block instanceof ToolUseBlock) {
+                return false;
+            }
+        }
+        for ($index = 0; $index < $end; $index++) {
+            if (MessagePinning::isPinned($context->messages, $index)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** @param list<Message> $covered */
+    private function summarizeOpening(ContextState $context, Model $model, array $covered): bool
+    {
+        $agent = $context->agent;
+        $agentHistory = $agent->messages();
+        $signal = $agent->currentCancellationSignal();
+        try {
+            $result = $model->summarize($covered, new SummarizeOptions(
+                systemPrompt: $agent->systemPrompt(),
+                toolSpecs: $context->toolSpecs ?? $agent->lastModelCallToolSpecs() ?? $agent->toolRegistry()->specs(),
+                instructions: $this->config->systemPrompt,
+                cancellationSignal: $signal,
+            ));
+        } catch (\Throwable) {
+            return false;
+        }
+        if ($result->usage !== null) {
+            $agent->currentInvocationContext()?->recordUsage($result->usage, $model->providerName(), $model->modelId());
+        }
+        $summary = $result->content[0] ?? null;
+        if ($summary === null || ($summary->provider === null && trim($summary->text) === '')) {
+            return false;
+        }
+
+        $end = count($covered);
+        if (
+            $signal?->isCancelled() || array_slice($context->messages, 0, $end) !== $covered
+            || $agent->messages() !== $agentHistory
+        ) {
+            return false;
+        }
+        $replacement = $this->openingSummaryMessage($summary, $model, $covered, $context);
+        if (
+            $signal?->isCancelled() || array_slice($context->messages, 0, $end) !== $covered
+            || $agent->messages() !== $agentHistory
+        ) {
+            return false;
+        }
+        array_splice($context->messages, 1, $end - 1, [$replacement]);
+
+        return true;
+    }
+
+    /** @param list<Message> $covered */
+    private function openingSummaryMessage(
+        SummaryBlock $summary,
+        Model $model,
+        array $covered,
+        ContextState $context,
+    ): Message {
+        $signed = $summary->provider !== null;
+        $replaced = $signed ? $covered : array_slice($covered, 1);
+        try {
+            $reference = $context->stash?->storeMessageRange($replaced);
+        } catch (\Throwable) {
+            $reference = null;
+        }
+        if ($signed && $reference === null) {
+            return Message::assistant($summary);
+        }
+
+        try {
+            $tokens = $model->countTokens($replaced);
+        } catch (\Throwable) {
+            $tokens = 0;
+        }
+        $marker = new TextBlock(
+            SummarizeMethod::formatSummarized(count($replaced) . ' messages', $tokens, $signed ? null : $summary->text)
+            . StashRefs::formatStashRefs($reference === null ? [] : [$reference]),
+        );
+
+        return Message::assistant($signed ? [$summary, $marker] : [$marker]);
+    }
+
     protected function replaceBlock(
         ContentBlock $block,
         int $tokens,
@@ -146,9 +241,6 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         array $stashRefs,
     ): ?ContentBlock {
         $model = $this->resolveModel($agent);
-        if ($model === null) {
-            return null;
-        }
 
         $refs = StashRefs::formatStashRefs($stashRefs);
 
@@ -184,13 +276,8 @@ final class SummarizeStrategy extends BaseOffloadStrategy
         return new TextBlock(SummarizeMethod::formatSummarized('text block', $tokens, $summary) . $refs);
     }
 
-    /**
-     * The nullable signature mirrors the upstream ``Model | None`` hook even
-     * though PHP agents always expose a model, so the null branch stays as
-     * ported defensive behavior. @phpstan-ignore return.unusedType
-     */
-    private function resolveModel(Agent $agent): ?Model
+    private function resolveModel(Agent $agent): Model
     {
-        return $this->config->model ?? $agent->auxModel();
+        return $this->config->model ?? $agent->model();
     }
 }

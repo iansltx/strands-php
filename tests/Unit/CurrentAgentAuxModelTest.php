@@ -197,7 +197,7 @@ final class CurrentAgentAuxModelTest extends TestCase
     }
 
     #[DataProvider('summarizationCases')]
-    public function testSummarizationUsesExplicitThenAuxiliaryThenMainModel(
+    public function testSummarizationUsesExplicitThenMainModel(
         bool $configureAux,
         bool $configureExplicit,
         string $chosen,
@@ -217,20 +217,21 @@ final class CurrentAgentAuxModelTest extends TestCase
 
         self::assertStringContainsString($chosen . ' summary', $context->messages[1]->text());
         self::assertSame($chosen === 'main' ? 1 : 0, $main->calls);
-        self::assertSame($chosen === 'aux' ? 1 : 0, $aux->calls);
+        self::assertSame(0, $aux->calls);
         self::assertSame($chosen === 'explicit' ? 1 : 0, $explicit->calls);
     }
 
     /** @return iterable<string, array{bool, bool, string, bool}> */
     public static function summarizationCases(): iterable
     {
-        foreach (self::precedenceCases() as $name => $case) {
-            yield $name . ' blocks' => [...$case, false];
-            yield $name . ' messages' => [...$case, true];
+        foreach (self::precedenceCases() as $name => [$auxiliary, $explicit]) {
+            $chosen = $explicit ? 'explicit' : 'main';
+            yield $name . ' blocks' => [$auxiliary, $explicit, $chosen, false];
+            yield $name . ' messages' => [$auxiliary, $explicit, $chosen, true];
         }
     }
 
-    public function testSummarizationResolvesRuntimeAuxiliaryAndMainModelChangesAtCallTime(): void
+    public function testSummarizationFollowsMainModelChangesAtCallTime(): void
     {
         $main = new TokenCountingModel(null, [Events::text('main')]);
         $aux = new TokenCountingModel(null, [Events::text('aux')]);
@@ -238,12 +239,14 @@ final class CurrentAgentAuxModelTest extends TestCase
         $replacementMain = new TokenCountingModel(null, [Events::text('replacement main')]);
         $agent = new Agent(new AgentConfig($main, auxModel: $aux));
         $strategy = Offload::summarize(OffloadTarget::AssistantText)->when(utilization: 0.7);
-        foreach ([[$aux, 'aux'], [$replacementAux, 'replacement aux'], [null, 'main']] as [$model, $expected]) {
+        foreach ([$aux, $replacementAux, null] as $model) {
             $agent->setAuxModel($model);
             $context = self::summaryContext($agent);
             self::assertTrue($strategy->apply($context));
-            self::assertStringEndsWith("\n\n" . $expected, $context->messages[1]->text());
+            self::assertStringEndsWith("\n\nmain", $context->messages[1]->text());
         }
+        self::assertSame(0, $aux->calls);
+        self::assertSame(0, $replacementAux->calls);
         $agent->setModel($replacementMain);
         $context = self::summaryContext($agent);
         self::assertTrue($strategy->apply($context));
