@@ -93,6 +93,10 @@ final class CurrentGeminiToolsTest extends TestCase
             ['functionCallingConfig' => ['mode' => 'NONE'], 'includeServerSideToolInvocations' => false],
             ['functionCallingConfig' => ['mode' => 'NONE'], 'includeServerSideToolInvocations' => false],
         ];
+        yield 'explicit false in Python spelling' => [
+            ['function_calling_config' => ['mode' => 'NONE'], 'include_server_side_tool_invocations' => false],
+            ['functionCallingConfig' => ['mode' => 'NONE'], 'includeServerSideToolInvocations' => false],
+        ];
         yield 'explicit true' => [
             ['includeServerSideToolInvocations' => true],
             ['includeServerSideToolInvocations' => true],
@@ -109,14 +113,22 @@ final class CurrentGeminiToolsTest extends TestCase
         foreach ([false, true] as $streaming) {
             foreach (['params', 'additionalRequestFields'] as $source) {
                 $requests = [];
-                $config = ['geminiTools' => [['googleSearch' => new \stdClass()]], $source => ['toolConfig' => $configured]];
+                $config = [
+                    'geminiTools' => [['googleSearch' => new \stdClass()]],
+                    'params' => ['temperature' => 0.5],
+                ];
+                $config[$source] = array_replace($config[$source] ?? [], ['toolConfig' => $configured]);
                 $model = $this->model($requests, $streaming, $config);
                 $original = $model->getConfig();
                 iterator_to_array($model->stream([Message::user('Hello')], new StreamOptions(
                     toolSpecs: [new ToolSpec('lookup', 'Look up.')],
                     toolChoice: ToolChoice::tool('lookup'),
                 )));
-                self::assertSame($expected, Json::decodeObject((string) $requests[0]->getBody())['toolConfig']);
+                $body = Json::decodeObject((string) $requests[0]->getBody());
+                self::assertSame($expected, $body['toolConfig']);
+                self::assertSame(['temperature' => 0.5], $body['generationConfig']);
+                self::assertArrayNotHasKey('temperature', $body);
+                self::assertSame(['type' => 'object'], $body['tools'][1]['functionDeclarations'][0]['parametersJsonSchema']);
                 self::assertSame($original, $model->getConfig());
             }
         }

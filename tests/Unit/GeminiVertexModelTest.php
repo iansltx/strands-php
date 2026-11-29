@@ -33,7 +33,11 @@ final class GeminiVertexModelTest extends TestCase
         ]);
         $model = new GeminiModel(modelId: 'gemini-test', client: $client, additionalConfig: [
             'geminiTools' => [['googleSearch' => new \stdClass()]],
-            'additionalRequestFields' => ['toolConfig' => ['includeServerSideToolInvocations' => true]],
+            'params' => [
+                'temperature' => 0.5,
+                'tool_config' => ['include_server_side_tool_invocations' => true],
+                'cached_content' => 'project-cache',
+            ],
             'useNativeTokenCount' => true,
         ], vertex: new GeminiVertexConfig(project: 'test-project', location: 'us-central1', accessToken: 'test-access-token'));
 
@@ -53,7 +57,11 @@ final class GeminiVertexModelTest extends TestCase
         }
         $body = Json::decodeObject((string) $history[1]['request']->getBody());
         self::assertSame(['functionCallingConfig' => ['mode' => 'ANY', 'allowedFunctionNames' => ['run']]], $body['toolConfig']);
+        self::assertSame(['temperature' => 0.5], $body['generationConfig']);
+        self::assertSame('project-cache', $body['cachedContent']);
+        self::assertArrayNotHasKey('temperature', $body);
         self::assertCount(2, $body['tools']);
+        self::assertSame(['type' => 'object'], $body['tools'][1]['functionDeclarations'][0]['parametersJsonSchema']);
     }
 
     #[RunInSeparateProcess]

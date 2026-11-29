@@ -26,6 +26,11 @@ use Strands\Support\Media;
 
 final class GeminiModel extends Model
 {
+    private const array REQUEST_CONFIG_FIELDS = [
+        'systemInstruction', 'tools', 'toolConfig', 'safetySettings', 'cachedContent', 'labels', 'modelArmorConfig',
+        'generationConfig',
+    ];
+
     private ClientInterface $client;
     private ?string $apiKey;
     private ?GeminiVertexEndpoint $vertexEndpoint = null;
@@ -191,6 +196,8 @@ final class GeminiModel extends Model
         array $messages,
         ?StreamOptions $options,
     ): array {
+        $params = self::camelCaseConfig($this->params());
+        $requestFields = array_intersect_key($params, array_flip(self::REQUEST_CONFIG_FIELDS));
         $toolChoice = $this->formatToolConfig($options);
         $body = Json::omitNull([
             "contents" => $this->formatContents($messages, logSkipped: true),
@@ -204,12 +211,24 @@ final class GeminiModel extends Model
             ];
         }
 
-        $generationConfig = $this->generationConfig($options);
+        $generationConfig = $this->generationConfig($options, array_diff_key($params, $requestFields));
         if ($generationConfig !== []) {
             $body["generationConfig"] = $generationConfig;
         }
 
-        $body = $this->mergeProviderRequestFields($body);
+        if (is_string($requestFields['systemInstruction'] ?? null)) {
+            $requestFields['systemInstruction'] = ['parts' => [['text' => $requestFields['systemInstruction']]]];
+        }
+        $body = array_replace($body, $requestFields, $this->additionalRequestFields());
+        if (is_array($body['toolConfig'] ?? null)) {
+            $toolConfig = self::camelCaseConfig($body['toolConfig']);
+            foreach (['functionCallingConfig', 'retrievalConfig'] as $section) {
+                if (is_array($toolConfig[$section] ?? null)) {
+                    $toolConfig[$section] = self::camelCaseConfig($toolConfig[$section]);
+                }
+            }
+            $body['toolConfig'] = $toolConfig;
+        }
         if (
             $this->vertexEndpoint !== null && is_array($body['toolConfig'] ?? null)
             && array_key_exists('includeServerSideToolInvocations', $body['toolConfig'])
@@ -234,10 +253,30 @@ final class GeminiModel extends Model
         return $body;
     }
 
-    /** @return array<string, mixed> */
-    private function generationConfig(?StreamOptions $options): array
+    /**
+     * @param array<array-key, mixed> $config
+     * @return array<string, mixed>
+     */
+    private static function camelCaseConfig(array $config): array
     {
-        $config = array_replace($this->configArray('generationConfig', 'generation_config'), $this->params());
+        $normalized = [];
+        foreach ($config as $name => $value) {
+            if (is_string($name)) {
+                $key = preg_replace_callback('/_([a-z])/', static fn (array $match): string => strtoupper($match[1]), $name);
+                $normalized[$key ?? $name] = $value;
+            }
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    private function generationConfig(?StreamOptions $options, array $params): array
+    {
+        $config = array_replace($this->configArray('generationConfig', 'generation_config'), $params);
         if ($options?->structuredOutput instanceof StructuredOutputRequest) {
             $config = array_replace(
                 $config,
@@ -572,12 +611,14 @@ final class GeminiModel extends Model
         if ($toolSpecs !== []) {
             $tools[] = [
                 "functionDeclarations" => array_map(function ($spec): array {
+                    $schema = $spec->inputSchema === [] ? ['type' => 'object'] : $spec->inputSchema;
+
                     return [
                         "name" => $spec->name,
                         "description" => $spec->description,
-                        "parameters" => $this->strictToolsEnabled()
-                            ? $this->strictJsonSchema($spec->inputSchema)
-                            : $spec->inputSchema,
+                        "parametersJsonSchema" => $this->strictToolsEnabled()
+                            ? $this->strictJsonSchema($schema)
+                            : $schema,
                     ];
                 }, $toolSpecs),
             ];
