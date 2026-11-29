@@ -29,6 +29,7 @@ use Strands\Support\Json;
 use Strands\Support\Media;
 use Strands\Tools\ToolSpec;
 use Strands\Support\AwsCredentialProvider;
+use Strands\Support\AwsServiceEndpoint;
 
 final class BedrockModel extends Model
 {
@@ -72,6 +73,7 @@ final class BedrockModel extends Model
 
     private ClientInterface $client;
     private string $region;
+    private readonly string $signingHost;
     private AwsCredentialProvider $credentials;
     private ?string $apiKey;
     private ?GuardrailConfig $guardrail;
@@ -106,9 +108,9 @@ final class BedrockModel extends Model
         }
         $this->apiKey = $apiKey === "" ? null : $apiKey;
         $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
-        $this->client =
-            $client ??
-            $this->createHttpClient("https://bedrock-runtime." . $this->region . ".amazonaws.com");
+        $endpoint = AwsServiceEndpoint::forRegion('bedrock-runtime', $this->region);
+        $this->client = $client ?? $this->createHttpClient($endpoint);
+        $this->signingHost = AwsServiceEndpoint::signingHost($endpoint, $client);
     }
 
     /** @param array<string, mixed> $config */
@@ -1817,7 +1819,7 @@ final class BedrockModel extends Model
         string $path,
         string $payload,
     ): array {
-        $host = "bedrock-runtime." . $this->region . ".amazonaws.com";
+        $host = $this->signingHost;
         if ($this->apiKey !== null) {
             return [
                 "content-type" => "application/json",

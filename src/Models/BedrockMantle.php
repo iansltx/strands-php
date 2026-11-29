@@ -6,6 +6,7 @@ namespace Strands\Models;
 
 use Strands\Exceptions\ConfigurationException;
 use Strands\Support\AwsCredentialProvider;
+use Strands\Support\AwsServiceEndpoint;
 
 final class BedrockMantle
 {
@@ -39,7 +40,7 @@ final class BedrockMantle
         self::assertEndpoint($endpoint);
         $region = self::validateRegion($region);
         if ($endpoint === "bedrock-runtime") {
-            return "https://bedrock-runtime." . $region . ".amazonaws.com";
+            return AwsServiceEndpoint::forRegion('bedrock-runtime', $region);
         }
 
         return "https://bedrock-mantle." . $region . ".api.aws";

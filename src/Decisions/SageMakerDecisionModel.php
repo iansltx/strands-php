@@ -6,6 +6,7 @@ namespace Strands\Decisions;
 
 use GuzzleHttp\ClientInterface;
 use Strands\Support\AwsCredentialProvider;
+use Strands\Support\AwsServiceEndpoint;
 use Strands\Telemetry\Telemetry;
 
 final class SageMakerDecisionModel extends HttpDecisionModel
@@ -26,8 +27,7 @@ final class SageMakerDecisionModel extends HttpDecisionModel
             throw new \InvalidArgumentException('A valid SageMaker endpoint name is required.');
         }
         $region = AwsCredentialProvider::region($region, 'us-east-1');
-        $suffix = str_starts_with($region, 'cn-') ? 'amazonaws.com.cn' : 'amazonaws.com';
-        $endpoint ??= sprintf('https://runtime.sagemaker.%s.%s', $region, $suffix);
+        $endpoint ??= AwsServiceEndpoint::forRegion('runtime.sagemaker', $region);
         parent::__construct(
             rtrim($endpoint, '/') . '/endpoints/' . $name . '/invocations',
             auth: self::sigV4Auth('sagemaker', $region, $accessKeyId, $secretAccessKey, $sessionToken),

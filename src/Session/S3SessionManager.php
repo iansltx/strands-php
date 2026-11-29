@@ -10,6 +10,7 @@ use GuzzleHttp\ClientInterface;
 use Psr\Http\Message\ResponseInterface;
 use Strands\Agent\Snapshot;
 use Strands\Support\AwsCredentialProvider;
+use Strands\Support\AwsServiceEndpoint;
 use Strands\Support\Json;
 
 final readonly class S3SessionManager implements
@@ -41,7 +42,7 @@ final readonly class S3SessionManager implements
         $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
 
         $this->endpoint = rtrim(
-            $endpoint ?? "https://s3." . $this->region . ".amazonaws.com",
+            $endpoint ?? AwsServiceEndpoint::forRegion('s3', $this->region),
             "/",
         );
         $this->client = $client ?? new Client(["base_uri" => $this->endpoint]);

@@ -24,6 +24,7 @@ use Strands\Mcp\McpClientConfig;
 use Strands\Mcp\TransportMcpClient;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Memory\AwsHttpClient;
+use Strands\Support\AwsServiceEndpoint;
 use Strands\Messages\TextBlock;
 use Strands\Models\CooperativeHttpHandler;
 use Strands\Support\Json;
@@ -61,7 +62,7 @@ final class WebSearch
         $aws = $this->aws ??= self::agentCoreClient();
         $region = $aws->region();
         $target = $this->endpoint ?? (getenv('AWS_ENDPOINT_URL_BEDROCK_AGENTCORE') ?: getenv('AWS_ENDPOINT_URL')
-            ?: 'https://bedrock-agentcore.' . $region . '.amazonaws.com');
+            ?: AwsServiceEndpoint::forRegion('bedrock-agentcore', $region));
         try {
             $response = $aws->request(
                 'bedrock-agentcore',

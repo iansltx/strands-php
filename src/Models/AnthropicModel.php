@@ -11,6 +11,7 @@ use Psr\Http\Message\ResponseInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Exceptions\ModelException;
 use Strands\Memory\AwsHttpClient;
+use Strands\Support\AwsServiceEndpoint;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\CitationsBlock;
 use Strands\Messages\ContentBlock;
@@ -95,7 +96,7 @@ final class AnthropicModel extends Model
             );
             $this->bedrockEndpoint = $bedrock->endpoint
                 ?? (getenv('ANTHROPIC_BEDROCK_BASE_URL') ?: getenv('AWS_ENDPOINT_URL_BEDROCK_RUNTIME') ?: getenv('AWS_ENDPOINT_URL')
-                    ?: sprintf('https://bedrock-runtime.%s.amazonaws.com', $this->bedrockClient->region()));
+                    ?: AwsServiceEndpoint::forRegion('bedrock-runtime', $this->bedrockClient->region()));
             $this->bedrockBearerToken = $bedrock->bearerToken;
             if ($this->bedrockBearerToken === null && $bedrock->accessKeyId === null && $bedrock->secretAccessKey === null) {
                 $this->bedrockBearerToken = getenv('AWS_BEARER_TOKEN_BEDROCK') ?: null;

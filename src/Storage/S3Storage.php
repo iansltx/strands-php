@@ -14,6 +14,7 @@ use Strands\Storage\Search\KeywordSearchStrategy;
 use Strands\Storage\Search\RemovableSearchStrategy;
 use Strands\Storage\Search\SearchStrategy;
 use Strands\Support\AwsCredentialProvider;
+use Strands\Support\AwsServiceEndpoint;
 
 final class S3Storage extends AbstractStorage implements ScopedStorage
 {
@@ -44,7 +45,7 @@ final class S3Storage extends AbstractStorage implements ScopedStorage
             throw new StorageError('S3 requires a bucket and a valid AWS region.');
         }
         $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
-        $this->endpoint = rtrim($endpoint ?? 'https://s3.' . $this->region . '.amazonaws.com', '/');
+        $this->endpoint = rtrim($endpoint ?? AwsServiceEndpoint::forRegion('s3', $this->region), '/');
         if (!is_string(parse_url($this->endpoint, PHP_URL_HOST))) {
             throw new StorageError('Invalid S3 endpoint.');
         }

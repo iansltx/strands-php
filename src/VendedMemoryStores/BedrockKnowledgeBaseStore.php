@@ -7,12 +7,14 @@ namespace Strands\VendedMemoryStores;
 use Amp\DeferredFuture;
 use Amp\Future;
 use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Psr7\Uri;
 use Strands\Memory\MemoryEntry;
 use Strands\Memory\MemoryStoreConfig;
 use Strands\Memory\MemoryStoreLifecycle;
 use Strands\Memory\SearchOptions;
 use Strands\Memory\WritableMemoryStore;
 use Strands\Runtime\CancellationScope;
+use Strands\Support\AwsServiceEndpoint;
 use Strands\Support\Identifier;
 use Strands\Support\Json;
 
@@ -254,8 +256,14 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
         $bucket = $this->connection->s3Bucket ?? '';
         $key = rtrim($this->connection->s3Prefix, '/') . '/' . $id . '.txt';
         $uri = 's3://' . $bucket . '/' . $key;
-        $endpoint = 'https://' . $bucket . '.s3.' . $this->connection->client->region() . '.amazonaws.com';
+        $origin = new Uri(AwsServiceEndpoint::forRegion('s3', $this->connection->client->region()));
         $path = '/' . implode('/', array_map(rawurlencode(...), explode('/', $key)));
+        if (str_contains($bucket, '.')) {
+            $path = '/' . rawurlencode($bucket) . $path;
+        } else {
+            $origin = $origin->withHost($bucket . '.' . $origin->getHost());
+        }
+        $endpoint = (string) $origin;
         $this->connection->client->request('s3', $endpoint, 'PUT', $path, $content, 'text/plain; charset=utf-8');
         $document = ['content' => ['dataSourceType' => 'S3', 's3' => ['s3Location' => ['uri' => $uri]]]];
         if ($attributes !== [] || $this->accessControlList !== []) {
@@ -280,13 +288,13 @@ final class BedrockKnowledgeBaseStore implements WritableMemoryStore, MemoryStor
     {
         return $this->connection->runtimeEndpoint ??
             (getenv('AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME') ?: getenv('AWS_ENDPOINT_URL')
-                ?: 'https://bedrock-agent-runtime.' . $this->connection->client->region() . '.amazonaws.com');
+                ?: AwsServiceEndpoint::forRegion('bedrock-agent-runtime', $this->connection->client->region()));
     }
 
     private function agentEndpoint(): string
     {
         return $this->connection->agentEndpoint ??
             (getenv('AWS_ENDPOINT_URL_BEDROCK_AGENT') ?: getenv('AWS_ENDPOINT_URL')
-                ?: 'https://bedrock-agent.' . $this->connection->client->region() . '.amazonaws.com');
+                ?: AwsServiceEndpoint::forRegion('bedrock-agent', $this->connection->client->region()));
     }
 }

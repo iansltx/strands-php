@@ -23,6 +23,8 @@ use Strands\Models\BedrockModel;
 use Strands\Models\SageMakerModel;
 use Strands\Session\S3SessionManager;
 use Strands\Storage\S3Storage;
+use Strands\VendedMemoryStores\BedrockKnowledgeBaseConfig;
+use Strands\VendedMemoryStores\BedrockKnowledgeBaseStore;
 use Strands\VendedPlugins\S3OffloadedContentStore;
 
 #[RunTestsInSeparateProcesses]
@@ -43,6 +45,8 @@ final class CurrentAwsCredentialChainTest extends TestCase
             'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK',
             'AWS_REGION', 'AWS_DEFAULT_REGION', 'AWS_ROLE_ARN', 'AWS_WEB_IDENTITY_TOKEN_FILE',
             'AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'AWS_CONTAINER_CREDENTIALS_FULL_URI',
+            'AWS_ENDPOINT_URL', 'AWS_ENDPOINT_URL_BEDROCK_RUNTIME', 'AWS_ENDPOINT_URL_BEDROCK_AGENT',
+            'AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME',
         ];
         foreach ($variables as $variable) {
             putenv($variable);
@@ -70,9 +74,10 @@ final class CurrentAwsCredentialChainTest extends TestCase
             new Response(200, [], '{"results":[]}'),
         ]));
         $stack->push(Middleware::history($history));
-        $client = new Client(['handler' => $stack, 'base_uri' => 'https://aws.example.test']);
+        $endpoint = 'https://aws.example.test:9443';
+        $client = new Client(['handler' => $stack, 'base_uri' => $endpoint]);
         $converse = new BedrockModel(client: $client, additionalConfig: ['streaming' => false]);
-        $claude = new AnthropicModel(client: $client, bedrock: new BedrockInvokeModelConfig(endpoint: 'https://aws.example.test'));
+        $claude = new AnthropicModel(client: $client, bedrock: new BedrockInvokeModelConfig(endpoint: $endpoint));
         $sagemaker = new SageMakerModel('test-endpoint', client: $client, additionalConfig: ['streaming' => false]);
         foreach ([[$converse, 'converse'], [$claude, 'invoke'], [$sagemaker, 'sagemaker']] as [$model, $text]) {
             $stream = $model->streamAggregated([Message::user('hello')]);
@@ -81,11 +86,12 @@ final class CurrentAwsCredentialChainTest extends TestCase
         }
         $memory = new AwsHttpClient($client);
         self::assertSame('eu-west-2', $memory->region());
-        self::assertSame(['results' => []], $memory->json('https://aws.example.test', 'GET', '/knowledgebases'));
+        self::assertSame(['results' => []], $memory->json($endpoint, 'GET', '/knowledgebases'));
 
         foreach (['bedrock', 'bedrock', 'sagemaker', 'bedrock'] as $index => $service) {
             $request = $history[$index]['request'];
             self::assertInstanceOf(RequestInterface::class, $request);
+            self::assertSame('aws.example.test:9443', $request->getHeaderLine('host'));
             self::assertStringContainsString('Credential=profile-key/', $request->getHeaderLine('authorization'));
             self::assertStringContainsString('/eu-west-2/' . $service . '/aws4_request', $request->getHeaderLine('authorization'));
             self::assertSame('profile-session', $request->getHeaderLine('x-amz-security-token'));
@@ -96,6 +102,65 @@ final class CurrentAwsCredentialChainTest extends TestCase
             BedrockMantle::mint('profile-key', 'test-secret', 'eu-west-2', 'profile-session', now: $now),
             BedrockMantle::bearerToken(new BedrockMantleConfig(), $now),
         );
+    }
+
+    public function testRegionalAwsRoutesFollowThePartitionForModelsAndStorage(): void
+    {
+        $history = [];
+        $handler = HandlerStack::create(new MockHandler([
+            new Response(200, [], '{}'),
+            new Response(200, [], '{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}'),
+            new Response(200, [], '{"generated_text":"ok"}'),
+            new Response(200),
+        ]));
+        $handler->push(Middleware::history($history));
+        $client = new Client(['handler' => $handler]);
+        $region = 'cn-northwest-1';
+        $models = [
+            new BedrockModel(region: $region, client: $client, additionalConfig: ['streaming' => false]),
+            new AnthropicModel(client: $client, bedrock: new BedrockInvokeModelConfig(region: $region)),
+            new SageMakerModel('test-endpoint', region: $region, client: $client, additionalConfig: ['streaming' => false]),
+        ];
+        foreach ($models as $model) {
+            iterator_to_array($model->stream([Message::user('hello')]), false);
+        }
+        (new S3Storage('storage', region: $region, client: $client))->write('entry', 'content');
+
+        foreach (['bedrock-runtime', 'bedrock-runtime', 'runtime.sagemaker', 's3'] as $index => $service) {
+            $request = $history[$index]['request'];
+            self::assertInstanceOf(RequestInterface::class, $request);
+            self::assertSame($service . '.' . $region . '.amazonaws.com.cn', $request->getHeaderLine('host'));
+            self::assertStringContainsString('/' . $region . '/', $request->getHeaderLine('authorization'));
+        }
+    }
+
+    public function testBedrockMemoryUsesPartitionEndpointsAndPathStyleForADottedBucket(): void
+    {
+        $history = [];
+        $handler = HandlerStack::create(new MockHandler([
+            new Response(200, [], '{"retrievalResults":[]}'), new Response(200), new Response(200, [], '{}'),
+        ]));
+        $handler->push(Middleware::history($history));
+        $client = new AwsHttpClient(new Client(['handler' => $handler]), region: 'cn-northwest-1');
+        $config = new BedrockKnowledgeBaseConfig(
+            'knowledge',
+            $client,
+            knowledgeBaseType: 'VECTOR',
+            dataSourceType: 'S3',
+            dataSourceId: 'data',
+            s3Bucket: 'dotted.bucket',
+        );
+        $store = new BedrockKnowledgeBaseStore('memory', $config, writable: true);
+
+        self::assertSame([], $store->search('hello'));
+        $store->add('new memory');
+
+        self::assertIsArray($history);
+        self::assertCount(3, $history);
+        self::assertSame('bedrock-agent-runtime.cn-northwest-1.amazonaws.com.cn', $history[0]['request']->getUri()->getHost());
+        self::assertSame('s3.cn-northwest-1.amazonaws.com.cn', $history[1]['request']->getUri()->getHost());
+        self::assertStringStartsWith('/dotted.bucket/memories/', $history[1]['request']->getUri()->getPath());
+        self::assertSame('bedrock-agent.cn-northwest-1.amazonaws.com.cn', $history[2]['request']->getUri()->getHost());
     }
 
     public function testExplicitAwsCredentialsWinOverEnvironmentAndProfile(): void

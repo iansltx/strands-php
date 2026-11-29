@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Strands\Storage\Search;
 
 use Strands\Memory\AwsHttpClient;
+use Strands\Support\AwsServiceEndpoint;
 use Strands\Storage\Embeddings\BedrockEmbedder;
 use Strands\Storage\Embeddings\Embedder;
 use Strands\Storage\S3Storage;
@@ -121,9 +122,7 @@ final readonly class S3VectorSearchStrategy implements RemovableSearchStrategy
     private function request(S3Storage $storage, string $operation, array $fields): array
     {
         $client = $this->client ?? $storage->awsClient();
-        $region = $client->region();
-        $suffix = str_starts_with($region, 'cn-') ? 'amazonaws.com.cn' : 'amazonaws.com';
-        $endpoint = $this->endpoint ?? sprintf('https://s3vectors.%s.%s', $region, $suffix);
+        $endpoint = $this->endpoint ?? AwsServiceEndpoint::forRegion('s3vectors', $client->region());
         try {
             $response = $client->request('s3vectors', $endpoint, 'POST', '/' . $operation, Json::encode($this->target + $fields), 'application/json');
             $status = $response->getStatusCode();

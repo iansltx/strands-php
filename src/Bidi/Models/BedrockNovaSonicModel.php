@@ -27,6 +27,7 @@ use Strands\Messages\ToolUseBlock;
 use Strands\Support\Json;
 use Strands\Tools\ToolSpec;
 use Strands\Support\AwsCredentialProvider;
+use Strands\Support\AwsServiceEndpoint;
 
 /** Nova Sonic with continuous PCM input, transcripts, and native tool events. */
 final class BedrockNovaSonicModel implements RestartableBidiModel, AudioCapable
@@ -69,8 +70,7 @@ final class BedrockNovaSonicModel implements RestartableBidiModel, AudioCapable
         if (!in_array($inputSampleRate, $rates, true) || !in_array($outputSampleRate, $rates, true)) {
             throw new \InvalidArgumentException('Nova Sonic sample rates must be 8000, 16000, or 24000 Hz.');
         }
-        $suffix = str_starts_with($region, 'cn-') ? 'amazonaws.com.cn' : 'amazonaws.com';
-        $this->endpoint = $endpoint ?? sprintf('https://bedrock-runtime.%s.%s', $region, $suffix);
+        $this->endpoint = $endpoint ?? AwsServiceEndpoint::forRegion('bedrock-runtime', $region);
         $this->transport = $transport ?? new NovaSonicHttpTransport($region, $accessKeyId, $secretAccessKey, $sessionToken);
         $this->sendLock = new LocalMutex();
     }

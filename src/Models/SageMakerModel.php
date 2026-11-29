@@ -19,12 +19,14 @@ use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Support\AwsCredentialProvider;
+use Strands\Support\AwsServiceEndpoint;
 use Strands\Support\Json;
 
 final class SageMakerModel extends Model
 {
     private ClientInterface $client;
     private string $region;
+    private readonly string $signingHost;
     private AwsCredentialProvider $credentials;
 
     /** @param array<string, mixed> $additionalConfig */
@@ -40,7 +42,9 @@ final class SageMakerModel extends Model
         parent::__construct(["modelId" => $endpointName] + $additionalConfig);
         $this->region = AwsCredentialProvider::region($region, 'us-east-1');
         $this->credentials = new AwsCredentialProvider($accessKeyId, $secretAccessKey, $sessionToken, $this->region);
-        $this->client = $client ?? $this->createHttpClient('https://runtime.sagemaker.' . $this->region . '.amazonaws.com');
+        $endpoint = AwsServiceEndpoint::forRegion('runtime.sagemaker', $this->region);
+        $this->client = $client ?? $this->createHttpClient($endpoint);
+        $this->signingHost = AwsServiceEndpoint::signingHost($endpoint, $client);
     }
 
     /**
@@ -625,7 +629,7 @@ final class SageMakerModel extends Model
         string $payload,
         array $extraHeaders = [],
     ): array {
-        $host = "runtime.sagemaker." . $this->region . ".amazonaws.com";
+        $host = $this->signingHost;
         $credentials = $this->credentials->credentials();
         $sessionToken = $credentials->getSecurityToken();
         $now = gmdate("Ymd\THis\Z");
