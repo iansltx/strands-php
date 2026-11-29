@@ -30,6 +30,10 @@ abstract class InterventionHandler implements InterventionPlugin
         (new InterventionRegistry([$this]))->register($agent);
     }
 
+    public function observeAgent(Agent $agent): void
+    {
+    }
+
     public function beforeInvocation(BeforeInvocationEvent $event): Proceed|Deny|Guide|Transform
     {
         return new Proceed();

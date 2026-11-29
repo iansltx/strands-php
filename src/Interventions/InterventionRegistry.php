@@ -26,6 +26,9 @@ final readonly class InterventionRegistry
 
     public function register(Agent $agent): void
     {
+        foreach ($this->handlers as $handler) {
+            $handler->observeAgent($agent);
+        }
         foreach ([BeforeInvocationEvent::class, BeforeModelCallEvent::class, BeforeToolCallEvent::class] as $class) {
             $agent->addHook($class, $this->dispatch(...), HookOrder::INTERVENTION_INPUT);
         }
@@ -107,14 +110,24 @@ final readonly class InterventionRegistry
 
     private function confirm(BeforeToolCallEvent $event, string $name, Confirm $confirm): bool
     {
-        $id = sprintf('v1:before_tool_call:%s:%s', $event->toolUse->toolUseId, Uuid5::of($name));
-        $stored = array_find($event->agent->interrupts(), static fn (Interrupt $interrupt): bool => $interrupt->id === $id);
+        $stored = self::confirmationFor($event, $name);
         $response = $stored === null ? $confirm->response : $stored->response;
         if ($response === null) {
-            throw new InterruptException(new Interrupt($id, $name, $confirm->prompt));
+            throw new InterruptException(new Interrupt(self::confirmationId($event, $name), $name, $confirm->prompt));
         }
 
         return ($confirm->evaluate ?? Confirm::defaultEvaluate(...))($response);
+    }
+
+    public static function confirmationFor(BeforeToolCallEvent $event, string $name): ?Interrupt
+    {
+        $id = self::confirmationId($event, $name);
+        return array_find($event->agent->interrupts(), static fn (Interrupt $interrupt): bool => $interrupt->id === $id);
+    }
+
+    private static function confirmationId(BeforeToolCallEvent $event, string $name): string
+    {
+        return sprintf('v1:before_tool_call:%s:%s', $event->toolUse->toolUseId, Uuid5::of($name));
     }
 
     private function guide(BeforeInvocationEvent|BeforeModelCallEvent|BeforeToolCallEvent|AfterModelCallEvent|AfterToolCallEvent $event, string $feedback): void

@@ -17,8 +17,13 @@ final class SteeringLedgerProvider implements SteeringContextProvider
     private string $sessionStart;
 
     /** @param null|callable(): string $clock */
-    public function __construct(?callable $clock = null)
-    {
+    public function __construct(
+        ?callable $clock = null,
+        private readonly ?int $maxEntries = null,
+    ) {
+        if ($this->maxEntries !== null && $this->maxEntries < 1) {
+            throw new \InvalidArgumentException('The steering ledger limit must be positive.');
+        }
         $this->clock = $clock === null
             ? static fn(): string => (new DateTimeImmutable())->format(DATE_ATOM)
             : Closure::fromCallable($clock);
@@ -68,6 +73,9 @@ final class SteeringLedgerProvider implements SteeringContextProvider
             'tool_args' => $input,
             'status' => 'pending',
         ];
+        if ($this->maxEntries !== null && count($ledger['tool_calls']) > $this->maxEntries) {
+            $ledger['tool_calls'] = array_slice($ledger['tool_calls'], -$this->maxEntries);
+        }
 
         $context->set('ledger', $ledger);
     }
