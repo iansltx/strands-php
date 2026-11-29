@@ -32,6 +32,7 @@ final class ModelResolver
         bool $caching = true,
         bool $cachingExplicit = false,
         ?ClientInterface $client = null,
+        bool $cooperativeHttp = false,
     ): Model {
         if (!in_array($effort, Defaults::EFFORT_LEVELS, true)) {
             throw new \InvalidArgumentException('Unknown reasoning effort: ' . $effort);
@@ -50,7 +51,8 @@ final class ModelResolver
         $level = self::effort($provider, $id, $family, $effort);
         $nativeSearch = $webSearch && self::supportsNativeSearch($model ?? Defaults::DEFAULT_MODEL);
         $cache = $caching ? new CacheConfig(toolsTtl: true) : null;
-        $common = $cache === null ? [] : ['cacheConfig' => $cache];
+        $http = $cooperativeHttp ? ['cooperativeHttp' => true] : [];
+        $common = $cache === null ? $http : $http + ['cacheConfig' => $cache];
 
         return match ($provider) {
             'bedrock' => str_starts_with($family, 'anthropic.claude-')
@@ -67,12 +69,12 @@ final class ModelResolver
                 additionalConfig: $common + ['params' => self::responsesParams($provider, $level, $nativeSearch)],
                 bedrockMantle: $provider === 'bedrock-mantle' ? new BedrockMantleConfig() : null,
             ),
-            'google' => new GeminiModel(modelId: $id, client: $client, additionalConfig: array_filter([
+            'google' => new GeminiModel(modelId: $id, client: $client, additionalConfig: $http + array_filter([
                 'generationConfig' => $level === null ? null : ['thinkingConfig' => ['thinkingLevel' => strtoupper($level)]],
                 'geminiTools' => $nativeSearch ? [['googleSearch' => new \stdClass()]] : null,
             ])),
-            'ollama' => new OllamaModel($id, baseUri: getenv('OLLAMA_HOST') ?: 'http://127.0.0.1:11434', client: $client),
-            'litellm' => new LiteLLMModel($id, baseUri: getenv('LITELLM_BASE_URL') ?: 'http://localhost:4000', client: $client),
+            'ollama' => new OllamaModel($id, baseUri: getenv('OLLAMA_HOST') ?: 'http://127.0.0.1:11434', client: $client, additionalConfig: $http),
+            'litellm' => new LiteLLMModel($id, baseUri: getenv('LITELLM_BASE_URL') ?: 'http://localhost:4000', client: $client, additionalConfig: $http),
         };
     }
 

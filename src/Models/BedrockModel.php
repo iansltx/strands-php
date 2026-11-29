@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\RequestException;
 use Psr\Http\Message\ResponseInterface;
@@ -124,12 +123,7 @@ final class BedrockModel extends Model
         }
         $this->client =
             $client ??
-            new Client([
-                "base_uri" =>
-                    "https://bedrock-runtime." .
-                    $this->region .
-                    ".amazonaws.com",
-            ]);
+            $this->createHttpClient("https://bedrock-runtime." . $this->region . ".amazonaws.com");
     }
 
     protected function providerCapabilities(ModelInfo $known): ModelCapabilities
@@ -205,7 +199,7 @@ final class BedrockModel extends Model
         } catch (RequestException $error) {
             throw $this->mapProviderException($error, "bedrock");
         }
-        $rawBody = (string) $response->getBody();
+        $rawBody = $response->getBody()->getContents();
         if (ProviderStreamDecoder::isSse($rawBody)) {
             yield from $this->streamBedrockEvents(
                 array_map(

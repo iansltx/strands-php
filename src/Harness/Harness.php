@@ -62,6 +62,7 @@ final class Harness
             effort: (string) $values['effort'],
             webSearch: $selection['web_search'] !== false,
             caching: ($values['caching'] ?? true) !== false,
+            cooperativeHttp: ($values['backgroundTasks'] ?? true) !== false,
         );
         $servers = $values['mcpServers'] ?? null;
         $mcp = is_string($servers) || $servers instanceof \stdClass ? McpServers::load($servers) : [];

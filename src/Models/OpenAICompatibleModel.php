@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
@@ -45,7 +44,7 @@ class OpenAICompatibleModel extends Model
             $apiKey = (string) getenv($apiKeyEnvironmentVariable);
         }
         $this->apiKey = $apiKey;
-        $this->client = $client ?? new Client(["base_uri" => $baseUri]);
+        $this->client = $client ?? $this->createHttpClient($baseUri);
     }
 
     public function supportsStructuredOutput(): bool

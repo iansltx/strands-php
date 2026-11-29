@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use Generator;
+use GuzzleHttp\Client;
+use GuzzleHttp\HandlerStack;
 use Strands\Exceptions\ContextWindowOverflowError;
 use Strands\Exceptions\MaxTokensException;
 use Strands\Exceptions\ModelException;
@@ -125,6 +127,16 @@ abstract class Model
     protected function streamingEnabled(bool $default = true): bool
     {
         return $this->configBool("streaming", "stream", $default);
+    }
+
+    protected function createHttpClient(?string $baseUri = null): Client
+    {
+        $options = $baseUri === null ? [] : ['base_uri' => $baseUri];
+        if ($this->configBool('cooperativeHttp')) {
+            $options['handler'] = HandlerStack::create(new CooperativeHttpHandler());
+        }
+
+        return new Client($options);
     }
 
     /** @return array<string, mixed> */

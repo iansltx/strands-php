@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Messages\Message;
 use Strands\Messages\Role;
@@ -26,7 +25,7 @@ final class OllamaModel extends Model
         array $additionalConfig = [],
     ) {
         parent::__construct(["modelId" => $modelId] + $additionalConfig);
-        $this->client = $client ?? new Client(["base_uri" => $baseUri]);
+        $this->client = $client ?? $this->createHttpClient($baseUri);
     }
 
     /**
@@ -43,7 +42,7 @@ final class OllamaModel extends Model
             "json" => $payload,
             "stream" => ($payload["stream"] ?? false) === true,
         ]);
-        $rawBody = (string) $response->getBody();
+        $rawBody = $response->getBody()->getContents();
         if (!ProviderStreamDecoder::isSingleJsonDocument($rawBody)) {
             yield from $this->streamOllamaJsonLines($rawBody, $started);
 

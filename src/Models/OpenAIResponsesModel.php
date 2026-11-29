@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ClientException;
 use Psr\Http\Message\ResponseInterface;
@@ -59,12 +58,7 @@ final class OpenAIResponsesModel extends Model
                 "/responses";
             $this->client =
                 $client ??
-                new Client([
-                    "base_uri" => BedrockMantle::origin(
-                        BedrockMantle::region($bedrockMantle),
-                        $bedrockMantle->endpoint,
-                    ),
-                ]);
+                $this->createHttpClient(BedrockMantle::origin(BedrockMantle::region($bedrockMantle), $bedrockMantle->endpoint));
 
             return;
         }
@@ -80,7 +74,7 @@ final class OpenAIResponsesModel extends Model
         }
         $this->apiKey = $apiKey;
         $this->client =
-            $client ?? new Client(["base_uri" => "https://api.openai.com"]);
+            $client ?? $this->createHttpClient("https://api.openai.com");
     }
 
     private function bearerToken(): string
@@ -136,7 +130,7 @@ final class OpenAIResponsesModel extends Model
         $body = $this->responsesRequest($messages, $options);
         try {
             $response = $this->requestWithReasoningFallback($body);
-            $rawBody = (string) $response->getBody();
+            $rawBody = $response->getBody()->getContents();
             if (ProviderStreamDecoder::isSse($rawBody)) {
                 yield from $this->streamResponsesSse($rawBody, $started, $options);
 

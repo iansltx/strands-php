@@ -169,4 +169,17 @@ final class CurrentHarnessAssemblyTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         ModelResolver::resolve('bedrock/amazon.nova-2-lite-v1:0', effort: 'max');
     }
+
+    public function testHarnessResolvesTransportForOverlappingModelAndToolWork(): void
+    {
+        $agent = Harness::create(Config::define([
+            'model' => 'ollama/test',
+            'session' => false,
+            'memory' => false,
+            'skills' => false,
+            'builtinTools' => [],
+        ]));
+
+        self::assertTrue($agent->model()->getConfig()['cooperativeHttp']);
+    }
 }

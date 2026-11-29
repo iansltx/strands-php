@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use Strands\Exceptions\ConfigurationException;
 use Strands\Messages\CachePointBlock;
@@ -55,9 +54,7 @@ final class GeminiModel extends Model
         $this->apiKey = $apiKey;
         $this->client =
             $client ??
-            new Client([
-                "base_uri" => "https://generativelanguage.googleapis.com",
-            ]);
+            $this->createHttpClient("https://generativelanguage.googleapis.com");
     }
 
     public function supportsStructuredOutput(): bool
@@ -126,7 +123,7 @@ final class GeminiModel extends Model
                 $this->endpoint($action, $this->streamingEnabled()),
                 ["json" => $body, "stream" => $this->streamingEnabled()],
             );
-            $rawBody = (string) $response->getBody();
+            $rawBody = $response->getBody()->getContents();
             if (ProviderStreamDecoder::isSse($rawBody)) {
                 yield from $this->streamGeminiSse($rawBody, $started);
 

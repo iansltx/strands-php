@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
-use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\RequestException;
 use Psr\Http\Message\ResponseInterface;
@@ -75,7 +74,7 @@ final class AnthropicModel extends Model
                 throw new ConfigurationException('Bedrock InvokeModel cannot use an Anthropic API key.');
             }
             $this->apiKey = '';
-            $this->client = $client ?? new Client();
+            $this->client = $client ?? $this->createHttpClient();
             $this->bedrockClient = new AwsHttpClient(
                 $this->client,
                 $bedrock->region,
@@ -104,7 +103,7 @@ final class AnthropicModel extends Model
         }
         $this->apiKey = $apiKey;
         $this->client =
-            $client ?? new Client(["base_uri" => "https://api.anthropic.com"]);
+            $client ?? $this->createHttpClient("https://api.anthropic.com");
     }
 
     protected function providerCapabilities(ModelInfo $known): ModelCapabilities
@@ -159,7 +158,7 @@ final class AnthropicModel extends Model
         );
         try {
             $response = $this->requestMessages($body);
-            $rawBody = (string) $response->getBody();
+            $rawBody = $response->getBody()->getContents();
             if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($rawBody, $response->getHeaderLine('Content-Type'))) {
                 yield from $this->streamAnthropicEvents($this->bedrockEvents($rawBody), $started);
 
