@@ -12,6 +12,8 @@ namespace Strands\Harness;
 use Amp\Future;
 use Strands\Agent\Agent;
 use Strands\BackgroundTasks\BackgroundTasksConfig;
+use Strands\ContextManager\ContextManager;
+use Strands\ContextManager\ContextManagerConfig;
 use Strands\Harness\Internal\Paths;
 use Strands\Memory\MemoryManager;
 use Strands\Plugins\InterventionPlugin;
@@ -185,6 +187,7 @@ final readonly class Options
         MemoryManager|null|UnsetValue $memoryManager = UnsetValue::Value,
         BackgroundTasksConfig|bool|UnsetValue $backgroundTasks = UnsetValue::Value,
         string|InterventionPlugin|array|null|UnsetValue $interventions = UnsetValue::Value,
+        ContextManager|ContextManagerConfig|string|false|null|UnsetValue $contextManager = UnsetValue::Value,
     ): self {
         if (is_array($systemPrompt) && !array_is_list($systemPrompt)) {
             throw new \InvalidArgumentException('systemPrompt must be a string, a list of content blocks, or null.');
@@ -196,6 +199,7 @@ final readonly class Options
             'memoryManager' => $memoryManager,
             'backgroundTasks' => $backgroundTasks,
             'interventions' => $interventions,
+            'contextManager' => $contextManager,
         ];
         foreach ($overrides as $key => $value) {
             if ($value !== UnsetValue::Value) {

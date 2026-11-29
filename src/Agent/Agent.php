@@ -608,11 +608,11 @@ final class Agent implements AgentBase, LocalAgent
     /**
      * Generate structured data from the current history and an optional temporary prompt.
      *
-     * @deprecated Use InvokeOptions::structuredOutput for an agent turn.
+     * @deprecated Use InvokeOptions::structuredOutputSchema for an agent turn.
      * @param string|array<string, mixed>|StructuredOutputRequest $schema
      * @param string|ContentBlock|Message|array<mixed>|null $prompt
      */
-    #[\Deprecated(message: 'Use InvokeOptions::structuredOutput for an agent turn.')]
+    #[\Deprecated(message: 'Use InvokeOptions::structuredOutputSchema for an agent turn.')]
     public function structuredOutput(array|string|StructuredOutputRequest $schema, string|ContentBlock|Message|array|null $prompt = null): mixed
     {
         if ($this->interruptState->isActivated()) {
@@ -676,7 +676,7 @@ final class Agent implements AgentBase, LocalAgent
         if ($dropped !== []) {
             $types = array_keys($dropped);
             sort($types);
-            trigger_error('Agent::structuredOutput drops system prompt blocks ' . implode(', ', $types) . '. Use InvokeOptions::structuredOutput to retain them.', E_USER_WARNING);
+            trigger_error('Agent::structuredOutput drops system prompt blocks ' . implode(', ', $types) . '. Use InvokeOptions::structuredOutputSchema to retain them.', E_USER_WARNING);
         }
 
         return $text === [] ? null : implode("\n\n", $text);

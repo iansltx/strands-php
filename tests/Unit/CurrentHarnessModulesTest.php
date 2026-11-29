@@ -28,6 +28,7 @@ final class CurrentHarnessModulesTest extends TestCase
         use Strands\Agent\AgentConfig;
         use Strands\Hooks\BeforeInvocationEvent;
         use Strands\Sandbox\NotASandboxLocalEnvironment;
+        use Strands\Storage\InMemoryStorage;
         use Strands\Tests\Fixtures\Events;
         use Strands\Tests\Fixtures\ScriptedModel;
         use Strands\Tools\FunctionTool;
@@ -46,6 +47,7 @@ final class CurrentHarnessModulesTest extends TestCase
             ))),
             'plugin' => new Todos(),
             'sandbox' => new NotASandboxLocalEnvironment(),
+            'storage' => new InMemoryStorage(),
             'stores' => [$store],
             'hooks' => [BeforeInvocationEvent::class => static function (BeforeInvocationEvent $event): void {
                 $event->agent->appState->set('module_hook_ran', true);
@@ -67,6 +69,7 @@ final class CurrentHarnessModulesTest extends TestCase
                 'memoryStores' => [$path + ['export' => 'stores']],
                 'agentConfigModules' => [
                     'auxModel' => $path + ['export' => 'primary'],
+                    'storage' => $path + ['export' => 'storage'],
                     'hooks' => $path + ['export' => 'hooks'],
                     'structuredOutputSchema' => $path + ['export' => 'schema'],
                 ],
@@ -76,6 +79,7 @@ final class CurrentHarnessModulesTest extends TestCase
 
             self::assertSame('Module host', $agent->name());
             self::assertSame($options->toArray()['model'], $agent->auxModel());
+            self::assertSame($options->toArray()['storage'], $agent->storage());
             self::assertInstanceOf(NotASandboxLocalEnvironment::class, $agent->sandbox());
             self::assertContains('todo_write', $agent->toolNames());
             self::assertContains('search_memory', $agent->toolNames());

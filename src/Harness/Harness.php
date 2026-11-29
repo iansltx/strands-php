@@ -9,7 +9,10 @@ use ReflectionClass;
 use Strands\Agent\Agent;
 use Strands\Agent\AgentBase;
 use Strands\Agent\AgentConfig;
+use Strands\Agent\ConcurrentInvocationMode;
+use Strands\Agent\Continuation;
 use Strands\BackgroundTasks\BackgroundTasksConfig;
+use Strands\ContextManager\ContextManager;
 use Strands\ContextManager\ContextManagerConfig;
 use Strands\ContextManager\ArchiveConfig;
 use Strands\Harness\Internal\McpServers;
@@ -28,6 +31,7 @@ use Strands\Memory\MemoryManager;
 use Strands\Memory\MemoryStore;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\ContentBlockFactory;
+use Strands\Messages\Message;
 use Strands\Models\Model;
 use Strands\MultiAgent\Spec\AgentSpec;
 use Strands\MultiAgent\Spec\Choice;
@@ -40,6 +44,7 @@ use Strands\Session\SessionManager;
 use Strands\Session\SnapshotSessionManager;
 use Strands\Storage\LocalFileStorage;
 use Strands\Storage\Storage;
+use Strands\Support\Json;
 use Strands\Telemetry\TelemetryPlugin;
 use Strands\Tools\Tool;
 use Strands\Tools\ToolProvider;
@@ -106,6 +111,10 @@ final class Harness
         $configuredSandbox = $values['sandbox'] ?? null;
         if ($configuredSandbox !== null && !$configuredSandbox instanceof Sandbox) {
             throw new ConfigValidationException(['A sandbox module must export a Sandbox.']);
+        }
+        $storage ??= $values['storage'] ?? null;
+        if ($storage !== null && !$storage instanceof Storage) {
+            throw new ConfigValidationException(['agentConfig.storage must be a Storage instance.']);
         }
 
         return self::assemble(
@@ -203,6 +212,10 @@ final class Harness
         $description = $values['description'] ?? null;
         $id = $values['id'] ?? 'agent';
         $maxIterations = $values['maxIterations'] ?? 20;
+        $context = $values['contextManager'] ?? null;
+        if ($child !== null && $context instanceof ContextManager) {
+            $context = Defaults::DEFAULT_CONTEXT_MANAGER;
+        }
         $configuration = [
             'model' => $model,
             'tools' => [...array_values($builtins), ...$tools],
@@ -211,7 +224,7 @@ final class Harness
             ),
             'appState' => $child === null ? self::state($values['appState'] ?? null) : [],
             'modelState' => $child === null ? self::state($values['modelState'] ?? null) : [],
-            'contextManager' => self::context($values['contextManager'] ?? null),
+            'contextManager' => self::context($context),
             'displayOutput' => $child === null && ($values['displayOutput'] ?? false) === true,
             'name' => $child->name ?? (string) $values['name'],
             'id' => $child->name ?? (is_string($id) ? $id : 'agent'),
@@ -285,11 +298,50 @@ final class Harness
      */
     private static function agentConfig(array $configuration, array $overrides): AgentConfig
     {
+        if (array_key_exists('messages', $overrides)) {
+            $overrides['messages'] = self::initialMessages($overrides['messages']);
+        }
+        if (($overrides['structuredOutputSchema'] ?? null) instanceof \stdClass) {
+            $overrides['structuredOutputSchema'] = self::jsonObject($overrides['structuredOutputSchema']);
+        }
+        $mode = $overrides['concurrentInvocationMode'] ?? null;
+        if (is_string($mode)) {
+            $overrides['concurrentInvocationMode'] = ConcurrentInvocationMode::tryFrom($mode)
+                ?? throw new ConfigValidationException(['Unknown agentConfig.concurrentInvocationMode: ' . $mode]);
+        }
         $type = new ReflectionClass(AgentConfig::class);
         $fields = $type->getConstructor()?->getParameters() ?? [];
         $allowed = array_fill_keys(array_map(static fn (\ReflectionParameter $field): string => $field->getName(), $fields), true);
 
         return $type->newInstanceArgs($configuration + array_intersect_key($overrides, $allowed));
+    }
+
+    /** @return list<Message> */
+    private static function initialMessages(mixed $value): array
+    {
+        if (!is_array($value) || !array_is_list($value)) {
+            throw new ConfigValidationException(['agentConfig.messages must be a list of messages.']);
+        }
+        $messages = [];
+        foreach ($value as $item) {
+            if ($item instanceof Message) {
+                $messages[] = $item;
+                continue;
+            }
+            $item = $item instanceof \stdClass ? self::jsonObject($item) : $item;
+            if (!is_array($item) || !isset($item['role'], $item['content'])) {
+                throw new ConfigValidationException(['agentConfig.messages entries must have a role and content.']);
+            }
+            array_push($messages, ...Continuation::normalize($item));
+        }
+
+        return $messages;
+    }
+
+    /** @return array<string, mixed> */
+    private static function jsonObject(\stdClass $value): array
+    {
+        return Json::decodeObject(Json::encode($value));
     }
 
     /** @return array<string, mixed> */
@@ -598,27 +650,35 @@ final class Harness
         )]);
     }
 
-    private static function context(mixed $value): ContextManagerConfig|string|false
+    private static function context(mixed $value): ContextManager|ContextManagerConfig|string|false
     {
-        if ($value === false || is_string($value)) {
+        if ($value === null || $value === false) {
+            return false;
+        }
+        if (is_string($value) || $value instanceof ContextManagerConfig || $value instanceof ContextManager) {
             return $value;
         }
-        if (!$value instanceof \stdClass) {
-            return 'auto';
+        if (!$value instanceof \stdClass || array_diff_key(get_object_vars($value), ['strategies' => true, 'archive' => true, 'stash' => true]) !== []) {
+            throw new ConfigValidationException(['contextManager must use the strategies and archive settings or a preset.']);
         }
         $strategies = $value->strategies ?? null;
-        if (is_array($strategies) && !array_all($strategies, static fn (mixed $entry): bool => is_string($entry))) {
-            throw new \InvalidArgumentException('Portable context strategies must be preset names.');
+        if ($strategies !== null && (!is_array($strategies) || !array_is_list($strategies) || !array_all($strategies, static fn (mixed $entry): bool => is_string($entry)))) {
+            throw new ConfigValidationException(['Portable context strategies must be a list of preset names.']);
         }
         $archive = $value->archive ?? $value->stash ?? null;
         if ($archive instanceof \stdClass) {
-            $archive = new ArchiveConfig(retrievalTool: ($archive->retrievalTool ?? true) === true);
+            $allowed = ['retrievalTool' => true, 'retrieval_tool' => true];
+            $retrieve = $archive->retrievalTool ?? $archive->retrieval_tool ?? true;
+            if (!is_bool($retrieve) || array_diff_key(get_object_vars($archive), $allowed) !== []) {
+                throw new ConfigValidationException(['Portable archive settings accept retrievalTool. Use a ContextManagerConfig for custom storage.']);
+            }
+            $archive = new ArchiveConfig(retrievalTool: $retrieve);
+        }
+        if ($archive !== null && !is_bool($archive) && !$archive instanceof ArchiveConfig) {
+            throw new ConfigValidationException(['contextManager.archive must be a boolean or an archive settings object.']);
         }
 
-        return new ContextManagerConfig(
-            strategies: is_array($strategies) ? array_values(array_filter($strategies, is_string(...))) : null,
-            archive: is_bool($archive) || $archive instanceof ArchiveConfig ? $archive : null,
-        );
+        return new ContextManagerConfig(strategies: $strategies, archive: $archive);
     }
 
     /** @return string|list<ContentBlock>|null */
@@ -630,7 +690,7 @@ final class Harness
         }
         $blocks = [];
         foreach ($prompt as $item) {
-            $item = $item instanceof \stdClass ? get_object_vars($item) : $item;
+            $item = $item instanceof \stdClass ? self::jsonObject($item) : $item;
             if (is_array($item)) {
                 $item = ContentBlockFactory::fromArray(array_filter($item, is_string(...), ARRAY_FILTER_USE_KEY));
             }

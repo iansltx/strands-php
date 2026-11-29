@@ -7,7 +7,10 @@ namespace Strands\Tests\Unit;
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;
 use PHPUnit\Framework\TestCase;
+use Strands\Agent\ConcurrentInvocationMode;
+use Strands\ContextManager\ContextManager;
 use Strands\Harness\Config;
+use Strands\Harness\ConfigValidationException;
 use Strands\Harness\Harness;
 use Strands\Harness\ModelResolver;
 use Strands\Hooks\BeforeInvocationEvent;
@@ -15,6 +18,7 @@ use Strands\Memory\MemoryManager;
 use Strands\Memory\MemoryStore;
 use Strands\Memory\MemoryStoreConfig;
 use Strands\Memory\SearchOptions;
+use Strands\Messages\CachePointBlock;
 use Strands\Messages\StopReason;
 use Strands\Models\AnthropicModel;
 use Strands\Models\CacheConfig;
@@ -233,6 +237,77 @@ final class CurrentHarnessAssemblyTest extends TestCase
 
         self::assertSame('custom', $agent->contextManager()?->preset());
         self::assertSame('done', $agent->invoke('go')->text());
+    }
+
+    public function testPortableSdkMessagesSchemaPromptAndArchiveReachTheAgent(): void
+    {
+        $model = new AgenticScriptedModel([Events::text('{"value":7}')]);
+        $config = Config::fromJson(<<<'JSON'
+        {
+            "builtinTools": [], "builtinPlugins": [], "skills": false, "memory": false, "session": false,
+            "contextManager": {"strategies": ["large_tool_offloading"], "archive": {"retrieval_tool": false}},
+            "agentConfig": {
+                "messages": [
+                    {"role": "user", "content": [{"text": "First question"}]},
+                    {"role": "assistant", "content": [{"text": "First answer"}]}
+                ],
+                "systemPrompt": [{"text": "Answer directly"}, {"cachePoint": {"type": "default"}}],
+                "structuredOutputSchema": {
+                    "type": "object", "required": ["value"], "properties": {"value": {"type": "integer"}}
+                },
+                "concurrentInvocationMode": "unsafe_reentrant"
+            }
+        }
+        JSON);
+        $agent = Harness::create($config, $model);
+        self::assertSame(ConcurrentInvocationMode::UnsafeReentrant, $agent->concurrentInvocationMode());
+        self::assertNotNull($agent->contextManager()?->archive());
+        self::assertNotContains('retrieve_context', $agent->toolNames());
+        self::assertInstanceOf(CachePointBlock::class, $agent->systemPromptContent()[1] ?? null);
+        self::assertSame(['value' => 7], $agent->invoke('Second question')->structuredOutput);
+        self::assertSame('First question', $model->inputs[0][0]->text());
+        self::assertSame('First answer', $model->inputs[0][1]->text());
+    }
+
+    public function testHarnessRejectsAnInvalidPortableContextPipeline(): void
+    {
+        $config = Config::define([
+            'contextManager' => ['strategies' => 'large_tool_offloading'],
+            'builtinTools' => [], 'builtinPlugins' => [], 'skills' => false, 'memory' => false, 'session' => false,
+        ]);
+        $this->expectException(ConfigValidationException::class);
+        $this->expectExceptionMessage('list of preset names');
+        Harness::create($config, new ScriptedModel([]));
+    }
+
+    public function testDelegateCreatesItsOwnManagerWhenTheRootUsesAnInstance(): void
+    {
+        $rootManager = new ContextManager(strategies: [], archive: false);
+        $seen = [];
+        $hooks = [BeforeInvocationEvent::class => static function (BeforeInvocationEvent $event) use (&$seen): void {
+            $seen[] = $event->agent->contextManager();
+        }];
+        $options = Config::define([
+            'builtinTools' => ['subagent'], 'builtinPlugins' => [], 'skills' => false, 'memory' => false, 'session' => false,
+            'agentConfig' => ['backgroundTasks' => false],
+            'agentConfigModules' => ['hooks' => ['module' => './hooks.php']],
+        ])->toRuntimeOptions(moduleResolver: static fn () => $hooks)->withOverrides(contextManager: $rootManager);
+        $model = new AgenticScriptedModel([
+            Events::toolUse('subagent', 'child', '{"task":"check"}'),
+            Events::text('child answer'),
+            Events::text('parent answer'),
+        ]);
+        $agent = Harness::create($options, $model);
+        self::assertSame($rootManager, $agent->contextManager());
+        self::assertSame('parent answer', $agent->invoke('Delegate a check.')->text());
+        self::assertCount(2, $seen);
+        self::assertSame($rootManager, $seen[0]);
+        self::assertInstanceOf(ContextManager::class, $seen[1]);
+        self::assertNotSame($rootManager, $seen[1]);
+        self::assertSame('auto', $seen[1]->preset());
+
+        $disabled = Harness::create($options->withOverrides(contextManager: null), new ScriptedModel([]));
+        self::assertNull($disabled->contextManager());
     }
 
     public function testHarnessReportsToolAndPluginCollisionsBeforeRegisteringEitherTool(): void
