@@ -198,6 +198,10 @@ final class BedrockModel extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable {
+        $signal = $options?->cancellationSignal;
+        if ($signal?->isCancelled()) {
+            return;
+        }
         $started = hrtime(true);
         $path =
             "/model/" .
@@ -210,49 +214,27 @@ final class BedrockModel extends Model
         } catch (RequestException $error) {
             throw $this->mapProviderException($error, "bedrock");
         }
-        $rawBody = $response->getBody()->getContents();
-        if (ProviderStreamDecoder::isSse($rawBody)) {
-            yield from $this->streamBedrockEvents(
-                array_map(
-                    static fn(array $event): string => $event["data"],
-                    ProviderStreamDecoder::sseEvents($rawBody),
-                ),
-                $started,
-            );
-
-            return;
+        $stream = new ProviderResponseStream($response, $signal);
+        try {
+            if ($stream->isAwsEventStream()) {
+                yield from $this->streamBedrockEvents($stream->awsEvents(), $started);
+            } elseif ($stream->isSse()) {
+                yield from $this->streamBedrockEvents($stream->ssePayloads(), $started);
+            } elseif ($stream->isJsonLines()) {
+                yield from $this->streamBedrockEvents($stream->jsonLines(), $started);
+            } else {
+                $rawBody = $stream->contents();
+                if (!$signal?->isCancelled()) {
+                    if (ProviderStreamDecoder::isSingleJsonDocument($rawBody)) {
+                        yield from $this->emitBedrockResponse(Json::decodeObject($rawBody), $started);
+                    } else {
+                        yield from $this->streamBedrockEvents(ProviderStreamDecoder::jsonLines($rawBody), $started);
+                    }
+                }
+            }
+        } finally {
+            $stream->close();
         }
-
-        if (
-            AwsEventStreamDecoder::shouldDecode(
-                $rawBody,
-                $response->getHeaderLine("content-type"),
-            )
-        ) {
-            yield from $this->streamBedrockEvents(
-                AwsEventStreamDecoder::bedrockEvents($rawBody),
-                $started,
-            );
-
-            return;
-        }
-
-        if (!ProviderStreamDecoder::isSingleJsonDocument($rawBody)) {
-            yield from $this->streamBedrockEvents(
-                array_map(
-                    static fn(array $event): string => Json::encode($event),
-                    ProviderStreamDecoder::jsonLines($rawBody),
-                ),
-                $started,
-            );
-
-            return;
-        }
-
-        yield from $this->emitBedrockResponse(
-            Json::decodeObject($rawBody),
-            $started,
-        );
     }
 
     /**
@@ -1351,11 +1333,11 @@ final class BedrockModel extends Model
     }
 
     /**
-     * @param list<string> $encodedEvents
+     * @param iterable<string|array<string, mixed>> $encodedEvents
      * @return iterable<ModelStreamEvent>
      */
     private function streamBedrockEvents(
-        array $encodedEvents,
+        iterable $encodedEvents,
         int|float $started,
     ): iterable {
         $messageStarted = false;
@@ -1371,7 +1353,7 @@ final class BedrockModel extends Model
             if ($encodedEvent === "[DONE]") {
                 break;
             }
-            $event = Json::decodeObject($encodedEvent);
+            $event = is_array($encodedEvent) ? $encodedEvent : Json::decodeObject($encodedEvent);
 
             if (is_array($event["messageStart"] ?? null)) {
                 $messageStarted = true;

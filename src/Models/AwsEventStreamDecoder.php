@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
+use Strands\Agent\CancellationSignal;
 use Strands\Exceptions\ContextWindowOverflowException;
 use Strands\Exceptions\ModelException;
 use Strands\Exceptions\ModelThrottledError;
@@ -63,6 +64,30 @@ final class AwsEventStreamDecoder
         }
     }
 
+    /**
+     * @param iterable<string> $chunks
+     * @return \Generator<int, string>
+     */
+    public static function streamChunks(iterable $chunks, ?CancellationSignal $signal = null): \Generator
+    {
+        $buffer = '';
+        foreach ($chunks as $chunk) {
+            $buffer .= $chunk;
+            while (($frame = self::takeFrame($buffer)) !== null) {
+                if ($signal?->isCancelled()) {
+                    return;
+                }
+                $encoded = self::decodeEvent($frame);
+                if ($encoded !== null) {
+                    yield $encoded;
+                }
+            }
+        }
+        if ($buffer !== '' && !$signal?->isCancelled()) {
+            throw new ModelException(strlen($buffer) < 12 ? 'Truncated AWS event stream prelude.' : 'Truncated AWS event stream frame.');
+        }
+    }
+
     /** Consume one complete frame while retaining a partially received frame for the next read. */
     public static function takeFrame(string &$buffer): ?AwsEventStreamFrame
     {
@@ -77,13 +102,19 @@ final class AwsEventStreamDecoder
 
     private static function looksLike(string $body): bool
     {
-        if (strlen($body) < 16) {
+        return self::hasPrelude($body) && self::uint32($body, 0) <= strlen($body);
+    }
+
+    /** A valid binary prelude is enough to identify the stream before the first payload arrives. */
+    public static function hasPrelude(string $body): bool
+    {
+        if (strlen($body) < 12) {
             return false;
         }
 
         $total = self::uint32($body, 0);
         $headersLength = self::uint32($body, 4);
-        if ($total < 16 || $total > strlen($body) || $headersLength > $total - 16) {
+        if ($total < 16 || $headersLength > $total - 16) {
             return false;
         }
 

@@ -36,23 +36,31 @@ final class OllamaModel extends Model
         array $messages,
         ?StreamOptions $options = null,
     ): iterable {
+        $signal = $options?->cancellationSignal;
+        if ($signal?->isCancelled()) {
+            return;
+        }
         $started = hrtime(true);
         $payload = $this->ollamaRequest($messages, $options);
         $response = $this->client->request("POST", "/api/chat", [
             "json" => $payload,
             "stream" => ($payload["stream"] ?? false) === true,
         ]);
-        $rawBody = $response->getBody()->getContents();
-        if (!ProviderStreamDecoder::isSingleJsonDocument($rawBody)) {
-            yield from $this->streamOllamaJsonLines($rawBody, $started);
-
-            return;
+        $stream = new ProviderResponseStream($response, $signal);
+        try {
+            if ($stream->isJsonLines(detect: ($payload['stream'] ?? false) === true)) {
+                yield from $this->emitOllamaEvents($stream->jsonLines(), $started);
+                return;
+            }
+            $rawBody = $stream->contents();
+            if (!$signal?->isCancelled()) {
+                $events = ProviderStreamDecoder::isSingleJsonDocument($rawBody)
+                    ? [Json::decodeObject($rawBody)] : ProviderStreamDecoder::jsonLines($rawBody);
+                yield from $this->emitOllamaEvents($events, $started);
+            }
+        } finally {
+            $stream->close();
         }
-
-        yield from $this->emitOllamaResponse(
-            Json::decodeObject($rawBody),
-            $started,
-        );
     }
 
     /**
@@ -70,6 +78,7 @@ final class OllamaModel extends Model
             "tools" => $this->formatTools($options),
             "tool_choice" => $this->formatToolChoice($options),
             "keep_alive" => $this->configValue("keepAlive", "keep_alive"),
+            "think" => $this->configValue("think"),
         ]);
 
         $requestOptions = $this->ollamaOptions();
@@ -222,85 +231,67 @@ final class OllamaModel extends Model
     }
 
     /**
-     * @param array<string, mixed> $data
+     * @param iterable<array<string, mixed>> $events
      * @return iterable<ModelStreamEvent>
      */
-    private function emitOllamaResponse(
-        array $data,
-        int|float $started,
-    ): iterable {
-        $message = is_array($data["message"] ?? null) ? $data["message"] : [];
-        $content = (string) ($message["content"] ?? ($data["response"] ?? ""));
-
-        yield new ModelMessageStartEvent(Role::Assistant);
-        if ($content !== "") {
-            yield new ModelContentBlockStartEvent();
-            yield new ModelContentBlockDeltaEvent([
-                "type" => "textDelta",
-                "text" => $content,
-            ]);
-            yield new ModelContentBlockStopEvent();
-        }
-
-        $toolUse = false;
-        foreach ($this->toolCallsFromMessage($message) as $index => $toolCall) {
-            $toolUse = true;
-            yield from $this->emitToolCall($toolCall, (string) $index);
-        }
-
-        yield new ModelMessageStopEvent(
-            $toolUse ? StopReason::ToolUse : StopReason::EndTurn,
-            $this->extractAdditionalResponseFields($data),
-        );
-
-        yield from $this->emitOllamaMetadata($data, $started);
-    }
-
-    /** @return iterable<ModelStreamEvent> */
-    private function streamOllamaJsonLines(
-        string $body,
+    private function emitOllamaEvents(
+        iterable $events,
         int|float $started,
     ): iterable {
         yield new ModelMessageStartEvent(Role::Assistant);
-        $textOpen = false;
+        $openType = null;
         $toolUse = false;
         $lastEvent = [];
 
-        foreach (ProviderStreamDecoder::jsonLines($body) as $event) {
+        foreach ($events as $event) {
+            $this->throwIfProviderErrorResponse($event, 'ollama');
             $lastEvent = $event;
             $message = is_array($event["message"] ?? null)
                 ? $event["message"]
                 : [];
-            $content =
-                (string) ($message["content"] ?? ($event["response"] ?? ""));
-            if ($content !== "") {
-                if (!$textOpen) {
-                    yield new ModelContentBlockStartEvent();
-                    $textOpen = true;
+            $deltas = [
+                'reasoningContentDelta' => $message['thinking'] ?? null,
+                'textDelta' => $message['content'] ?? $event['response'] ?? null,
+            ];
+            foreach ($deltas as $type => $text) {
+                if (!is_string($text) || $text === '') {
+                    continue;
                 }
-                yield new ModelContentBlockDeltaEvent([
-                    "type" => "textDelta",
-                    "text" => $content,
-                ]);
+                if ($openType !== $type) {
+                    if ($openType !== null) {
+                        yield new ModelContentBlockStopEvent();
+                    }
+                    yield new ModelContentBlockStartEvent();
+                    $openType = $type;
+                }
+                yield new ModelContentBlockDeltaEvent(['type' => $type, 'text' => $text]);
             }
 
             foreach (
                 $this->toolCallsFromMessage($message) as $index => $toolCall
             ) {
-                if ($textOpen) {
+                if ($openType !== null) {
                     yield new ModelContentBlockStopEvent();
-                    $textOpen = false;
+                    $openType = null;
                 }
                 $toolUse = true;
                 yield from $this->emitToolCall($toolCall, (string) $index);
             }
+            if (($event['done'] ?? false) === true) {
+                break;
+            }
         }
 
-        if ($textOpen) {
+        if ($openType !== null) {
             yield new ModelContentBlockStopEvent();
         }
+        $stopReason = match (true) {
+            $toolUse => StopReason::ToolUse,
+            in_array($lastEvent['done_reason'] ?? null, ['length', 'max_tokens'], true) => StopReason::MaxTokens,
+            default => StopReason::EndTurn,
+        };
         yield new ModelMessageStopEvent(
-            $toolUse ? StopReason::ToolUse : StopReason::EndTurn,
+            $stopReason,
             $this->extractAdditionalResponseFields($lastEvent),
         );
         yield from $this->emitOllamaMetadata($lastEvent, $started);

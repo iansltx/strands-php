@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Models;
 
+use Strands\Agent\CancellationSignal;
 use Strands\Support\Json;
 
 final class ProviderStreamDecoder
@@ -100,22 +101,36 @@ final class ProviderStreamDecoder
      */
     public static function jsonLines(string $body): array
     {
-        $normalized = str_replace(["\r\n", "\r"], "\n", trim($body));
-        if ($normalized === "") {
-            return [];
-        }
+        return iterator_to_array(self::streamJsonLines([$body]), false);
+    }
 
-        $events = [];
-        foreach (explode("\n", $normalized) as $line) {
-            $line = trim($line);
-            if ($line === "" || $line === "[DONE]") {
-                continue;
+    /**
+     * @param iterable<string> $chunks
+     * @return \Generator<int, array<string, mixed>>
+     */
+    public static function streamJsonLines(iterable $chunks, ?CancellationSignal $signal = null): \Generator
+    {
+        $pending = '';
+        foreach ($chunks as $chunk) {
+            $lines = preg_split('/\r\n|\r|\n/', $pending . $chunk);
+            if ($lines === false) {
+                throw new \RuntimeException('Could not split provider JSON lines.');
             }
-
-            $events[] = Json::decodeObject($line);
+            $pending = array_pop($lines) ?? '';
+            foreach ($lines as $line) {
+                if ($signal?->isCancelled()) {
+                    return;
+                }
+                $line = trim($line);
+                if ($line !== '' && $line !== '[DONE]') {
+                    yield Json::decodeObject($line);
+                }
+            }
         }
-
-        return $events;
+        $pending = trim($pending);
+        if ($pending !== '' && $pending !== '[DONE]' && !$signal?->isCancelled()) {
+            yield Json::decodeObject($pending);
+        }
     }
 
     public static function isSingleJsonDocument(string $body): bool

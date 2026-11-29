@@ -181,14 +181,23 @@ final class AnthropicModel extends Model
             $body['compaction']['instructions'] = $options->instructions;
         }
         $response = $this->sendRequest('/v1/messages', $this->withBeta($body, AnthropicCompaction::BETA));
-        $raw = $response->getBody()->getContents();
-        if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($raw, $response->getHeaderLine('Content-Type'))) {
-            $data = AnthropicCompaction::assemble($this->bedrockEvents($raw));
-        } elseif (ProviderStreamDecoder::isSse($raw)) {
-            $data = AnthropicCompaction::assemble(ProviderStreamDecoder::sseEvents($raw));
-        } else {
-            $data = Json::decodeObject($raw);
-            $this->throwIfProviderErrorResponse($data, 'anthropic');
+        $signal = $options->cancellationSignal;
+        $stream = new ProviderResponseStream($response, $signal);
+        try {
+            if ($this->bedrockClient !== null && $stream->isAwsEventStream()) {
+                $data = AnthropicCompaction::assemble($this->bedrockEvents($stream->awsEvents()));
+            } elseif ($stream->isSse()) {
+                $data = AnthropicCompaction::assemble($stream->sseEvents());
+            } else {
+                $raw = $stream->contents();
+                if ($signal?->isCancelled()) {
+                    return new SummarizeResult();
+                }
+                $data = Json::decodeObject($raw);
+                $this->throwIfProviderErrorResponse($data, 'anthropic');
+            }
+        } finally {
+            $stream->close();
         }
         $usage = is_array($data['usage'] ?? null) && $data['usage'] !== [] ? $this->compactionUsage($data['usage']) : null;
         if (($data['stop_reason'] ?? null) === 'compaction' && is_array($data['content'] ?? null)) {
@@ -314,7 +323,11 @@ final class AnthropicModel extends Model
         $signal = $options?->cancellationSignal;
         $stream = new ProviderResponseStream($response, $signal);
         try {
-            if ($this->bedrockClient === null && $stream->isSse()) {
+            if ($this->bedrockClient !== null && $stream->isAwsEventStream()) {
+                yield from $this->streamAnthropicEvents($this->bedrockEvents($stream->awsEvents()), $started);
+                return;
+            }
+            if ($stream->isSse()) {
                 yield from $this->streamAnthropicEvents($stream->sseEvents(), $started);
                 return;
             }
@@ -322,15 +335,6 @@ final class AnthropicModel extends Model
             if ($signal?->isCancelled()) {
                 return;
             }
-            if ($this->bedrockClient !== null && AwsEventStreamDecoder::shouldDecode($rawBody, $response->getHeaderLine('Content-Type'))) {
-                yield from $this->streamAnthropicEvents($this->bedrockEvents($rawBody), $started);
-                return;
-            }
-            if (ProviderStreamDecoder::isSse($rawBody)) {
-                yield from $this->streamAnthropicEvents(ProviderStreamDecoder::sseEvents($rawBody), $started);
-                return;
-            }
-
             $data = Json::decodeObject($rawBody);
             $this->throwIfProviderErrorResponse($data, 'anthropic');
             yield from $this->emitAnthropicResponse($data, $started);
@@ -449,10 +453,13 @@ final class AnthropicModel extends Model
         return $client->request('bedrock', $endpoint, 'POST', $path, $serialized, 'application/json', $headers, $stream);
     }
 
-    /** @return iterable<array{event: null, data: string}> */
-    private function bedrockEvents(string $body): iterable
+    /**
+     * @param iterable<string> $events
+     * @return iterable<array{event: null, data: string}>
+     */
+    private function bedrockEvents(iterable $events): iterable
     {
-        foreach (AwsEventStreamDecoder::streamEvents($body) as $encoded) {
+        foreach ($events as $encoded) {
             $event = Json::decodeObject($encoded);
             $bytes = $event['chunk']['bytes'] ?? null;
             if (is_string($bytes)) {

@@ -35,8 +35,7 @@ final class ProviderResponseStream
 
         $fields = ['event:', 'data:', 'id:', 'retry:', ':'];
         $bom = "\xef\xbb\xbf";
-        while (($chunk = $this->read()) !== null) {
-            $this->prefix .= $chunk;
+        do {
             $head = ltrim(str_starts_with($this->prefix, $bom) ? substr($this->prefix, 3) : $this->prefix);
             if (array_any($fields, static fn (string $field): bool => str_starts_with($head, $field))) {
                 return true;
@@ -44,9 +43,52 @@ final class ProviderResponseStream
             if (!str_starts_with($bom, $head) && !array_any($fields, static fn (string $field): bool => str_starts_with($field, $head))) {
                 return false;
             }
+        } while ($this->extendPrefix());
+
+        return false;
+    }
+
+    public function isAwsEventStream(): bool
+    {
+        if ($this->contentType === 'text/event-stream') {
+            return false;
+        }
+        while (strlen($this->prefix) < 12 && $this->extendPrefix()) {
+            // Read only enough to check the binary prelude.
+        }
+
+        return AwsEventStreamDecoder::hasPrelude($this->prefix)
+            || AwsEventStreamDecoder::shouldDecode($this->prefix, $this->contentType);
+    }
+
+    public function isJsonLines(bool $detect = false): bool
+    {
+        if (in_array($this->contentType, ['application/x-ndjson', 'application/ndjson'], true)) {
+            return true;
+        }
+        if ($detect && $this->contentType !== 'application/json') {
+            do {
+                $head = ltrim($this->prefix);
+                $lineLength = strcspn($head, "\r\n");
+                if ($lineLength < strlen($head)) {
+                    return ProviderStreamDecoder::isSingleJsonDocument(substr($head, 0, $lineLength));
+                }
+            } while ($this->extendPrefix());
         }
 
         return false;
+    }
+
+    /** @return \Generator<int, string> */
+    public function awsEvents(): \Generator
+    {
+        yield from AwsEventStreamDecoder::streamChunks($this->chunks(), $this->signal);
+    }
+
+    /** @return \Generator<int, array<string, mixed>> */
+    public function jsonLines(): \Generator
+    {
+        yield from ProviderStreamDecoder::streamJsonLines($this->chunks(), $this->signal);
     }
 
     /** @return \Generator<int, array{event: ?string, data: string}> */
@@ -60,6 +102,14 @@ final class ProviderResponseStream
             if ($payload !== '') {
                 yield ['event' => $event['event'] === '' ? null : $event['event'], 'data' => $payload];
             }
+        }
+    }
+
+    /** @return \Generator<int, string> */
+    public function ssePayloads(): \Generator
+    {
+        foreach ($this->sseEvents() as $event) {
+            yield $event['data'];
         }
     }
 
@@ -93,6 +143,17 @@ final class ProviderResponseStream
         } finally {
             $this->bridge?->close();
         }
+    }
+
+    private function extendPrefix(): bool
+    {
+        $chunk = $this->read();
+        if ($chunk === null) {
+            return false;
+        }
+        $this->prefix .= $chunk;
+
+        return true;
     }
 
     private function read(): ?string
