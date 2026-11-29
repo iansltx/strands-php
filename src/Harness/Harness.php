@@ -15,7 +15,10 @@ use Strands\Memory\MemoryManager;
 use Strands\Messages\ContentBlock;
 use Strands\Messages\ContentBlockFactory;
 use Strands\Models\Model;
+use Strands\MultiAgent\Spec\AgentSpec;
+use Strands\MultiAgent\Spec\Choice;
 use Strands\Plugins\Plugin;
+use Strands\Sandbox\NotASandboxLocalEnvironment;
 use Strands\Sandbox\Sandbox;
 use Strands\Session\SaveLatestStrategy;
 use Strands\Session\SessionManager;
@@ -30,6 +33,7 @@ use Strands\VendedPlugins\Todos;
 use Strands\VendedTools\Edit;
 use Strands\VendedTools\Read;
 use Strands\VendedTools\Shell;
+use Strands\VendedTools\Subagent;
 use Strands\VendedTools\WebFetch;
 use Strands\VendedTools\Write;
 
@@ -58,16 +62,76 @@ final class Harness
             webSearch: $selection['web_search'] !== false,
             caching: ($values['caching'] ?? true) !== false,
         );
-        $plugins = self::plugins($values, $options, $plugins);
+        $servers = $values['mcpServers'] ?? null;
+        $mcp = is_string($servers) || $servers instanceof \stdClass ? McpServers::load($servers) : [];
+
+        return self::assemble(
+            $options,
+            $model,
+            $selection,
+            [...$tools, ...$mcp],
+            $plugins,
+            $sandbox ?? new NotASandboxLocalEnvironment(),
+            $storage,
+        );
+    }
+
+    /**
+     * @param array<string, bool|\stdClass> $selection
+     * @param list<Tool|callable|AgentBase|McpClient> $tools
+     * @param list<Plugin> $consumerPlugins
+     * @param AgentSpec<mixed, mixed, mixed>|null $child
+     */
+    private static function assemble(
+        Options $options,
+        Model $model,
+        array $selection,
+        array $tools,
+        array $consumerPlugins,
+        Sandbox $sandbox,
+        ?Storage $storage = null,
+        ?AgentSpec $child = null,
+    ): Agent {
+        $values = $options->toArray();
+        $plugins = self::plugins($values, $options, $consumerPlugins);
         $builtins = self::builtinTools($selection);
+        $subagent = $selection['subagent'];
+        if ($subagent !== false) {
+            $depth = $subagent instanceof \stdClass ? ($subagent->maxDepth ?? null) : null;
+            $builtinNames = [...array_keys($builtins), 'subagent'];
+            $namedConsumerTools = array_map(static fn (Tool $tool): string => $tool->name(), array_filter(
+                $tools,
+                static fn (mixed $tool): bool => $tool instanceof Tool,
+            ));
+            $choices = array_values(array_unique([...$builtinNames, ...$namedConsumerTools]));
+            $builtins['subagent'] = Subagent::create(
+                builder: static function (AgentSpec $spec) use ($options, $model, $selection, $tools, $consumerPlugins, $sandbox): Agent {
+                    $childTools = $tools;
+                    $childSelection = $selection;
+                    if ($spec->tools !== null) {
+                        foreach ($childSelection as $name => $enabled) {
+                            if ($name !== 'web_search' && !in_array($name, $spec->tools, true)) {
+                                $childSelection[$name] = false;
+                            }
+                        }
+                        $childTools = array_values(array_filter($tools, static fn (mixed $tool): bool =>
+                            $tool instanceof McpClient || ($tool instanceof Tool && in_array($tool->name(), $spec->tools, true))));
+                    }
+
+                    return self::assemble($options, $model, $childSelection, $childTools, $consumerPlugins, $sandbox, child: $spec);
+                },
+                tools: new Choice($choices, multiple: true),
+                context: new Choice(['none', 'all', 'no_tools']),
+                maxDepth: is_int($depth) ? $depth : Defaults::DEFAULT_SUBAGENT_MAX_DEPTH,
+                description: Subagent::DESCRIPTION . ' Do not poll for progress or redo its work.',
+            );
+        }
         foreach ($tools as $tool) {
             if ($tool instanceof Tool && isset($builtins[$tool->name()])) {
                 throw new \InvalidArgumentException('A custom tool conflicts with an enabled built-in: ' . $tool->name());
             }
         }
-        $servers = $values['mcpServers'] ?? null;
-        $mcp = is_string($servers) || $servers instanceof \stdClass ? McpServers::load($servers) : [];
-        [$session, $sessionStorage] = self::session($options->session(), $storage);
+        [$session, $sessionStorage] = self::session($child === null ? $options->session() : false, $storage);
         $description = $values['description'] ?? null;
         $id = $values['id'] ?? 'agent';
         $maxIterations = $values['maxIterations'] ?? 20;
@@ -76,23 +140,25 @@ final class Harness
 
         return new Agent(new AgentConfig(
             $model,
-            tools: [...$tools, ...$mcp, ...array_values($builtins)],
-            systemPrompt: self::systemPrompt($options),
-            appState: $appState instanceof \stdClass ? get_object_vars($appState) : [],
-            modelState: $modelState instanceof \stdClass ? get_object_vars($modelState) : [],
+            tools: [...$tools, ...array_values($builtins)],
+            systemPrompt: $child === null ? self::systemPrompt($options) : Prompt::buildSystemPrompt(
+                is_string($child->instructions) ? $child->instructions : null,
+            ),
+            appState: $child === null && $appState instanceof \stdClass ? get_object_vars($appState) : [],
+            modelState: $child === null && $modelState instanceof \stdClass ? get_object_vars($modelState) : [],
             contextManager: self::context($values['contextManager'] ?? null),
             displayOutput: ($values['displayOutput'] ?? false) === true,
-            name: (string) $values['name'],
-            id: is_string($id) ? $id : 'agent',
-            description: is_string($description) ? $description : null,
+            name: $child->name ?? (string) $values['name'],
+            id: $child->name ?? (is_string($id) ? $id : 'agent'),
+            description: $child === null && is_string($description) ? $description : null,
             maxIterations: is_int($maxIterations) ? $maxIterations : 20,
             sessionManager: $session,
             plugins: $plugins,
             autoLoadSession: ($values['autoLoadSession'] ?? true) === true,
             autoSaveSession: ($values['autoSaveSession'] ?? true) === true,
             storage: $storage ?? $sessionStorage,
-            memoryManager: self::memory($options->memory()),
-            checkpointing: ($values['checkpointing'] ?? false) === true,
+            memoryManager: self::memory($options->memory(), readOnly: $child !== null),
+            checkpointing: $child === null && ($values['checkpointing'] ?? false) === true,
             sandbox: $sandbox,
         ));
     }
@@ -197,17 +263,17 @@ final class Harness
         return [new SnapshotSessionManager($id, $storage, SaveLatestStrategy::Message), $storage];
     }
 
-    private static function memory(bool|\stdClass|MemoryManager $option): ?MemoryManager
+    private static function memory(bool|\stdClass|MemoryManager $option, bool $readOnly = false): ?MemoryManager
     {
         if ($option instanceof MemoryManager) {
-            return $option;
+            return $readOnly ? null : $option;
         }
         if ($option === false) {
             return null;
         }
         $storage = new LocalFileStorage((string) ($option->dir ?? Defaults::DEFAULT_MEMORY_DIR));
 
-        return new MemoryManager([new FileMemoryStore('memory', $storage, extraction: true)]);
+        return new MemoryManager([new FileMemoryStore('memory', $storage, writable: !$readOnly, extraction: !$readOnly)]);
     }
 
     private static function context(mixed $value): ContextManagerConfig|string|false

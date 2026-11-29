@@ -294,6 +294,12 @@ final class Agent implements AgentBase
         return $this->sandbox;
     }
 
+    /** @internal */
+    public function callbackHandler(): CallbackHandler
+    {
+        return $this->callbackHandler;
+    }
+
     /**
      * Register a stage handler (Wrap by default), or an Input/Wrap/Output phase handler.
      *

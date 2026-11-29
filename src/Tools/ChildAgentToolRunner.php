@@ -26,26 +26,41 @@ final readonly class ChildAgentToolRunner
         $this->scope = $namespace . ':' . rawurlencode($context->toolUse->toolUseId) . ':';
     }
 
+    public function isResuming(): bool
+    {
+        return $this->scopedInterrupts() !== [];
+    }
+
+    /** @return list<Interrupt> */
+    private function scopedInterrupts(): array
+    {
+        $state = $this->context->interruptState;
+
+        return $state?->isActivated() === true ? array_values(array_filter(
+            $state->all(),
+            fn (Interrupt $interrupt): bool => str_starts_with($interrupt->id, $this->scope),
+        )) : [];
+    }
+
     /**
+     * @param string|list<ContentBlock> $input
      * @param callable(AgentResult): list<ContentBlock> $render
      * @return Generator<int, ToolStreamEvent, mixed, ToolResultBlock>
      */
     public function run(
         Agent $child,
-        string $input,
+        string|array $input,
         callable $render,
         bool $persistInterruptedTurn = true,
+        bool $propagateInvocationState = true,
     ): Generator {
         $state = $this->context->interruptState;
         $toolUse = $this->context->toolUse;
         $label = sprintf("Agent '%s'", $toolUse->name);
-        $parentInterrupts = $state?->isActivated() === true ? array_filter(
-            $state->all(),
-            fn (Interrupt $interrupt): bool => str_starts_with($interrupt->id, $this->scope),
-        ) : [];
+        $parentInterrupts = $this->scopedInterrupts();
 
         if ($parentInterrupts !== []) {
-            $saved = $state->childTurn($this->scope);
+            $saved = $state?->childTurn($this->scope);
             if ($saved !== null) {
                 $child->loadSnapshot(Snapshot::fromDict($saved));
             }
@@ -83,7 +98,9 @@ final readonly class ChildAgentToolRunner
         }
 
         $result = $stream->getReturn();
-        $this->context->invocationState->replace($result->invocationState);
+        if ($propagateInvocationState) {
+            $this->context->invocationState->replace($result->invocationState);
+        }
         if ($result->stopReason === StopReason::Interrupt && $result->interrupts !== []) {
             if ($state === null) {
                 throw new InterruptException($result->interrupts[0], array_slice($result->interrupts, 1));

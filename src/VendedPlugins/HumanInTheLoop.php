@@ -11,11 +11,10 @@ use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
 use Strands\Messages\ToolUseBlock;
 use Strands\Models\Model;
-use Strands\Plugins\Plugin;
-use Strands\Plugins\RuntimePlugin;
+use Strands\Plugins\InterventionPlugin;
 use Strands\Support\Json;
 
-final class HumanInTheLoop implements Plugin, RuntimePlugin
+final class HumanInTheLoop implements InterventionPlugin
 {
     private const DEFAULT_PLUGIN_NAME = "strands:human-in-the-loop";
     private const DEFAULT_TRUST_STATE_KEY = "hitl:trustedTools";

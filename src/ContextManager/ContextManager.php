@@ -21,6 +21,7 @@ use Strands\Models\Model;
 use Strands\Plugins\Plugin;
 use Strands\Plugins\RuntimePlugin;
 use Strands\Storage\Storage;
+use Strands\Tools\Tool;
 
 /**
  * Manages context reduction for an agent's conversation.
@@ -36,6 +37,9 @@ use Strands\Storage\Storage;
  */
 final class ContextManager implements Plugin, RuntimePlugin
 {
+    /** @var list<Tool> */
+    private array $registeredTools = [];
+
     public const AUTO_TRUNCATE_THRESHOLD = 1500;
 
     public const AGENTIC_TRUNCATE_THRESHOLD = 8000;
@@ -216,6 +220,7 @@ final class ContextManager implements Plugin, RuntimePlugin
     /** Register strategy hooks for proactive compression and overflow recovery. */
     public function initialize(Agent $agent): void
     {
+        $this->registeredTools = [];
         if (!$this->stashDisabled) {
             $storage = $this->stashExplicitStorage ?? $agent->storage();
             $this->stashIsDurable = !$storage->isEphemeral();
@@ -242,11 +247,11 @@ final class ContextManager implements Plugin, RuntimePlugin
         }
 
         if ($this->stash !== null && $this->enableRetrievalTool) {
-            $agent->toolRegistry()->add(RetrievalTool::create($this->stash));
+            $this->registeredTools[] = RetrievalTool::create($this->stash);
         }
 
         if ($this->preset === 'agentic') {
-            $agent->toolRegistry()->add(AgenticContextTools::all());
+            $this->registeredTools = [...$this->registeredTools, ...AgenticContextTools::all()];
             // On the invokeModel input stage (upstream `InvokeModelStage.Input`), not on a
             // BeforeModelCallEvent hook: the stage context carries a copy of the messages,
             // so the per-call block reaches the model without touching agent history, and
@@ -257,6 +262,7 @@ final class ContextManager implements Plugin, RuntimePlugin
                 ContextStatusInjection::create(),
             );
         }
+        $agent->toolRegistry()->add($this->registeredTools);
 
         foreach ($this->strategies as $strategy) {
             if ($strategy instanceof AgentAwareStrategy) {
@@ -298,6 +304,12 @@ final class ContextManager implements Plugin, RuntimePlugin
             $this->overflowRetries++;
             $event->retry = true;
         });
+    }
+
+    /** @return list<Tool> */
+    public function registeredTools(): array
+    {
+        return $this->registeredTools;
     }
 
     /**
