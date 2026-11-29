@@ -6,7 +6,6 @@ namespace Strands\Mcp;
 
 use Amp\Cancellation;
 use Amp\CancelledException;
-use Amp\DeferredFuture;
 use Amp\Process\Process;
 use Amp\Sync\LocalMutex;
 use Amp\TimeoutCancellation;
@@ -26,15 +25,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
     /** @var list<string> */
     private readonly array $arguments;
 
-    /**
-     * @var array<int, array{
-     *     reply: DeferredFuture<array<string, mixed>>,
-     *     deadline: McpResponseDeadline,
-     *     token: int|string|null,
-     *     onProgress: (\Closure(array<string, mixed>): void)|null
-     * }>
-     */
-    private array $pending = [];
+    private readonly McpPendingRequests $pending;
 
     /** @var list<array{method: string, params: array<string, mixed>}> */
     private array $notifications = [];
@@ -68,6 +59,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
         }
         $this->arguments = array_values($arguments);
         $this->writes = new LocalMutex();
+        $this->pending = new McpPendingRequests();
     }
 
     public function request(string $method, array $params = []): array
@@ -88,20 +80,14 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
         $id = $this->nextId++;
         try {
             $process = $this->start($cancellation);
-            $reply = new DeferredFuture();
             $metadata = $params['_meta'] ?? null;
             $progress = is_array($metadata) ? ($metadata['progressToken'] ?? null) : null;
-            $this->pending[$id] = [
-                'reply' => $reply,
-                'deadline' => $deadline,
-                'token' => is_int($progress) || is_string($progress) ? $progress : null,
-                'onProgress' => $options->onProgress,
-            ];
+            $reply = $this->pending->open($id, $deadline, $progress, $options);
             $this->writeFrame($process, [
                 'jsonrpc' => '2.0', 'id' => $id, 'method' => $method, 'params' => McpWireMessage::parameters($method, $params),
             ], $cancellation);
             try {
-                $message = $reply->getFuture()->await($cancellation);
+                $message = $reply->await($cancellation);
                 $cancellation->throwIfRequested();
             } catch (CancelledException $error) {
                 if ($options->cancellation?->isCancelled()) {
@@ -119,7 +105,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             }
             throw new McpConnectionException('Timed out waiting for MCP stdio response.', previous: $error);
         } finally {
-            unset($this->pending[$id]);
+            $this->pending->remove($id);
             $deadline->close();
         }
         if (is_array($message['error'] ?? null)) {
@@ -169,7 +155,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
         $this->process = null;
         $this->connectionError = null;
         $this->notifications = [];
-        $this->failPending(new McpConnectionException('Connection to the MCP server was closed.'));
+        $this->pending->fail(new McpConnectionException('Connection to the MCP server was closed.'));
         if ($previous !== null) {
             $previous->getStdin()->close();
             $previous->getStdout()->close();
@@ -260,7 +246,7 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             $transport = $owner->get();
             if ($transport !== null && $transport->process === $process) {
                 $transport->connectionError = $failure;
-                $transport->failPending($failure);
+                $transport->pending->fail($failure);
             }
         })->ignore();
     }
@@ -282,32 +268,14 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
             }
             return;
         }
-        $reply = is_int($id) ? ($this->pending[$id]['reply'] ?? null) : null;
-        if ($reply !== null && !$reply->isComplete()) {
-            $reply->complete($message);
-        }
+        $this->pending->resolve($message);
     }
 
     /** @param array<string, mixed> $params */
     private function receiveNotification(string $method, array $params): void
     {
-        if ($method === 'notifications/progress') {
-            $token = $params['progressToken'] ?? null;
-            $value = $params['progress'] ?? null;
-            if ((is_int($token) || is_string($token)) && (is_int($value) || is_float($value))) {
-                foreach ($this->pending as $pending) {
-                    if ($pending['token'] !== $token || $pending['reply']->isComplete()) {
-                        continue;
-                    }
-                    $pending['deadline']->progress();
-                    $callback = $pending['onProgress'];
-                    if ($callback !== null) {
-                        async(static fn () => $callback($params))->ignore();
-                        return;
-                    }
-                    break;
-                }
-            }
+        if ($method === 'notifications/progress' && $this->pending->progress($params)) {
+            return;
         }
         $this->notifications[] = ['method' => $method, 'params' => $params];
     }
@@ -351,18 +319,6 @@ final class StdioMcpTransport implements McpTransport, McpNotificationTransport,
         } finally {
             $lock->release();
         }
-    }
-
-    private function failPending(McpConnectionException $error): void
-    {
-        foreach ($this->pending as $pending) {
-            $reply = $pending['reply'];
-            if (!$reply->isComplete()) {
-                $reply->getFuture()->ignore();
-                $reply->error($error);
-            }
-        }
-        $this->pending = [];
     }
 
     private function cancelRemote(Process $process, int $id): void

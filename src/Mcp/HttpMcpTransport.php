@@ -24,7 +24,7 @@ class HttpMcpTransport implements
     McpServerNotificationTransport,
     McpRequestOptionsTransport
 {
-    private readonly ClientInterface $client;
+    protected readonly ClientInterface $client;
     private readonly ?McpOAuthTokenProvider $tokenProvider;
     private int $nextId = 1;
     private ?string $sessionId = null;
@@ -38,10 +38,10 @@ class HttpMcpTransport implements
 
     /** @param array<string, string> $headers */
     public function __construct(
-        private readonly string $endpoint,
+        protected readonly string $endpoint,
         ?ClientInterface $client = null,
         private readonly array $headers = [],
-        private readonly int $timeoutSeconds = 30,
+        protected readonly int $timeoutSeconds = 30,
         private readonly string $acceptHeader = 'application/json, text/event-stream',
         ?McpOAuthCredentials $credentials = null,
     ) {
@@ -158,7 +158,7 @@ class HttpMcpTransport implements
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */
-    private function transmit(array $payload, ?int $requestId, bool $expectsBody, McpRequestOptions $options): array
+    protected function transmit(array $payload, ?int $requestId, bool $expectsBody, McpRequestOptions $options): array
     {
         if ($options->cancellation?->isCancelled()) {
             throw new McpRequestCancelledException('The MCP request was cancelled.');
@@ -176,24 +176,14 @@ class HttpMcpTransport implements
             $cancellation->throwIfRequested();
             $transportTimeout = $options->maxTotalTimeoutMilliseconds
                 ?? ($options->resetTimeoutOnProgress ? 0 : $options->timeoutMilliseconds);
-            $promise = $this->client->requestAsync('POST', $this->endpoint, [
+            $sent = true;
+            $response = self::sendHttp($this->client, 'POST', $this->endpoint, [
                 'headers' => $headers, 'body' => Json::encode($payload), 'http_errors' => false,
                 'allow_redirects' => false, 'stream' => true,
                 'timeout' => $transportTimeout / 1_000,
                 'connect_timeout' => $options->timeoutMilliseconds / 1_000,
                 'read_timeout' => $options->timeoutMilliseconds / 1_000,
-            ]);
-            $sent = true;
-            $subscription = $cancellation->subscribe($promise->cancel(...));
-            try {
-                $response = $promise->wait();
-                $cancellation->throwIfRequested();
-            } finally {
-                $cancellation->unsubscribe($subscription);
-            }
-            if (!$response instanceof ResponseInterface) {
-                throw new McpConnectionException('The MCP HTTP client did not return a response.');
-            }
+            ], $cancellation);
             $body = $response->getBody();
             $status = $response->getStatusCode();
             if ($status === 404 && $this->sessionId !== null && ($headers['Mcp-Session-Id'] ?? null) === $this->sessionId) {
@@ -242,6 +232,30 @@ class HttpMcpTransport implements
         }
     }
 
+    /** @param array<string, mixed> $options */
+    protected static function sendHttp(
+        ClientInterface $client,
+        string $method,
+        string $endpoint,
+        array $options,
+        Cancellation $cancellation,
+    ): ResponseInterface {
+        $cancellation->throwIfRequested();
+        $promise = $client->requestAsync($method, $endpoint, $options);
+        $subscription = $cancellation->subscribe($promise->cancel(...));
+        try {
+            $response = $promise->wait();
+            $cancellation->throwIfRequested();
+        } finally {
+            $cancellation->unsubscribe($subscription);
+        }
+        if (!$response instanceof ResponseInterface) {
+            throw new McpConnectionException('The MCP HTTP client did not return a response.');
+        }
+
+        return $response;
+    }
+
     /**
      * @param array<string, mixed> $payload
      * @return array<string, string>
@@ -280,7 +294,7 @@ class HttpMcpTransport implements
      * @param array<string, string> ...$sets
      * @return array<string, string>
      */
-    private static function mergeHeaders(array ...$sets): array
+    protected static function mergeHeaders(array ...$sets): array
     {
         $headers = [];
         $names = [];
@@ -313,10 +327,10 @@ class HttpMcpTransport implements
         Cancellation $cancellation,
     ): array {
         if (str_contains(strtolower($response->getHeaderLine('Content-Type')), 'text/event-stream')) {
-            $chunks = $this->readChunks($body, $cancellation);
+            $chunks = self::readChunks($body, $cancellation);
         } else {
             $raw = '';
-            foreach ($this->readChunks($body, $cancellation) as $chunk) {
+            foreach (self::readChunks($body, $cancellation) as $chunk) {
                 $raw .= $chunk;
                 if (strlen($raw) > McpSseDecoder::MAX_EVENT_BYTES) {
                     throw new \UnexpectedValueException('MCP HTTP response is too large.');
@@ -360,7 +374,7 @@ class HttpMcpTransport implements
     }
 
     /** @return \Generator<int, string> */
-    private function readChunks(StreamInterface $body, Cancellation $cancellation): \Generator
+    protected static function readChunks(StreamInterface $body, Cancellation $cancellation): \Generator
     {
         while (true) {
             $cancellation->throwIfRequested();

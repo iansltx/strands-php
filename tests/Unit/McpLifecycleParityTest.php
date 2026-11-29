@@ -20,7 +20,6 @@ use Strands\Mcp\McpProtocolException;
 use Strands\Mcp\McpTaskExecutionConfig;
 use Strands\Mcp\McpToolFilter;
 use Strands\Mcp\McpTransport;
-use Strands\Mcp\SseMcpTransport;
 use Strands\Mcp\TransportMcpClient;
 use Strands\Messages\TextBlock;
 use Strands\Tests\Fixtures\RecordingMcpTransport;
@@ -283,7 +282,7 @@ final class McpLifecycleParityTest extends TestCase
         self::assertContains('mcp.task.completed', $events);
     }
 
-    public function testHttpAndSseTransportsDecodeJsonRpcResponses(): void
+    public function testStreamableHttpDecodesJsonAndSseResponses(): void
     {
         $mock = new MockHandler([
             new Response(
@@ -294,15 +293,14 @@ final class McpLifecycleParityTest extends TestCase
             new Response(
                 200,
                 ['Content-Type' => 'text/event-stream'],
-                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"mode\":\"sse\"}}\n\n",
+                "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"mode\":\"sse\"}}\n\n",
             ),
         ]);
         $client = new Client(['handler' => HandlerStack::create($mock)]);
 
         $http = new HttpMcpTransport('https://mcp.example/rpc', $client);
-        $sse = new SseMcpTransport('https://mcp.example/rpc', $client);
 
         self::assertSame(['ok' => true], $http->request('ping'));
-        self::assertSame(['mode' => 'sse'], $sse->request('ping'));
+        self::assertSame(['mode' => 'sse'], $http->request('ping'));
     }
 }

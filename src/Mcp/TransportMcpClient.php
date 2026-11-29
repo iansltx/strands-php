@@ -101,7 +101,7 @@ final class TransportMcpClient implements McpTaskClient
     private function negotiateSession(?float $deadline, ?McpCancellationToken $cancellation): McpInitializeResult
     {
         $this->legacySession = false;
-        if ($this->config->useServerDiscovery) {
+        if ($this->config->useServerDiscovery && !$this->transport instanceof SseMcpTransport) {
             try {
                 $discovered = $this->initializationRequest('server/discover', [], $deadline, $cancellation);
                 $versions = $discovered['supportedVersions'] ?? ($discovered['protocolVersions'] ?? []);
