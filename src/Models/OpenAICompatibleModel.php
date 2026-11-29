@@ -254,18 +254,24 @@ class OpenAICompatibleModel extends Model
 
         foreach ($messages as $message) {
             $messageContent = [];
+            $toolMedia = [];
             foreach ($message->content as $block) {
                 if ($block instanceof ToolResultBlock) {
                     foreach (
                         $this->formatToolResultMessages($block) as $toolMessage
                     ) {
-                        $formatted[] = $toolMessage;
+                        if (($toolMessage['role'] ?? null) === 'user') {
+                            $toolMedia[] = $toolMessage;
+                        } else {
+                            $formatted[] = $toolMessage;
+                        }
                     }
                     continue;
                 }
 
                 $messageContent[] = $block;
             }
+            array_push($formatted, ...$toolMedia);
 
             $toolUses = $message->toolUses();
             if ($message->role === Role::Assistant && $toolUses !== []) {
