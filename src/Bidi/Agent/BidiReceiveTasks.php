@@ -50,6 +50,7 @@ final class BidiReceiveTasks
         private readonly StateStore $invocationState,
         private readonly Cancellation $connectionCancellation,
         int $toolConcurrency,
+        private readonly ?BidiSessionTrace $trace = null,
     ) {
         if ($toolConcurrency < 1) {
             throw new \InvalidArgumentException('Bidi tool concurrency must be positive.');
@@ -80,6 +81,7 @@ final class BidiReceiveTasks
     private function read(Cancellation $task): void
     {
         $cancellation = new CompositeCancellation($task, $this->connectionCancellation, $this->failed->getCancellation());
+        $scope = $this->trace?->activate();
         try {
             while (($restart = $this->readConnection($cancellation)) !== null) {
                 $cancellation->throwIfRequested();
@@ -99,6 +101,7 @@ final class BidiReceiveTasks
                 $this->fail($error);
             } finally {
                 $this->readerDone = true;
+                $scope?->detach();
                 $this->finishQueue();
             }
         }
@@ -111,6 +114,7 @@ final class BidiReceiveTasks
         $timer = new BidiConnectionTimer($config, $cut, $this->offer(...), $this->agent->turnInProgress(...));
         $cancellation = new CompositeCancellation($session, $cut->getCancellation());
         $timer->arm();
+        $failure = null;
         try {
             foreach ($this->agent->model()->receive($cancellation) as $event) {
                 $cancellation->throwIfRequested();
@@ -125,6 +129,7 @@ final class BidiReceiveTasks
                 $timer->turnProgressed();
             }
         } catch (ConnectionTimeoutError $error) {
+            $failure = $error;
             if ($config->autoRestart && !$session->isRequested()) {
                 return new BidiConnectionRestartEvent('timeout', $error, $this->agent->turnInProgress());
             }
@@ -133,8 +138,12 @@ final class BidiReceiveTasks
             if (!$cut->isCancelled() || $session->isRequested()) {
                 throw $error;
             }
+        } catch (\Throwable $error) {
+            $failure = $error;
+            throw $error;
         } finally {
             $timer->close();
+            $this->trace?->endResponse($failure);
         }
 
         return $cut->isCancelled() && !$session->isRequested()
@@ -144,6 +153,7 @@ final class BidiReceiveTasks
 
     private function handleEvent(BidiOutputEvent $event): void
     {
+        $this->trace?->observe($event);
         $this->agent->observeTurn($event);
         if ($event instanceof BidiUsageEvent) {
             $this->agent->eventLoopMetrics()->updateUsage($event->normalizedUsage());
@@ -235,16 +245,31 @@ final class BidiReceiveTasks
     private function runTool(ToolUseBlock $use, Cancellation $cancellation): ToolResultBlock
     {
         $lock = $this->toolSlots->acquire();
+        $span = null;
+        $scope = null;
+        $result = null;
+        $failure = null;
         try {
             $cancellation->throwIfRequested();
+            $span = $this->trace?->tool($use);
+            $scope = $span?->activate();
             $events = $this->agent->toolExecutor()->stream($this->agent, $use, $this->invocationState);
             foreach ($events as $_event) {
                 $cancellation->throwIfRequested();
             }
 
-            return $events->getReturn();
+            $result = $events->getReturn();
+            return $result;
+        } catch (\Throwable $error) {
+            $failure = $error;
+            throw $error;
         } finally {
-            $lock->release();
+            $scope?->detach();
+            try {
+                $this->trace?->endTool($span, $result, $failure);
+            } finally {
+                $lock->release();
+            }
         }
     }
 
@@ -271,6 +296,7 @@ final class BidiReceiveTasks
 
     private function fail(\Throwable $error): void
     {
+        $this->trace?->noteFailure($error);
         if (!$this->queue->isComplete() && !$this->queue->isDisposed()) {
             $this->queue->error($error);
         }

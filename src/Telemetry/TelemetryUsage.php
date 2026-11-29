@@ -15,12 +15,7 @@ final class TelemetryUsage
             self::totalPromptTokens($usage, $usage->providerTotalTokens),
         );
         $span->setAttribute('gen_ai.usage.output_tokens', $usage->outputTokens);
-        $optIn = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
-        $latest = in_array(
-            'gen_ai_latest_experimental',
-            array_map(trim(...), explode(',', $optIn === false ? '' : $optIn)),
-            true
-        );
+        $latest = self::usesLatestConventions();
         if ($usage->cacheReadInputTokens !== null) {
             $span->setAttribute('gen_ai.usage.cache_read.input_tokens', $usage->cacheReadInputTokens);
             if (!$latest) {
@@ -33,6 +28,17 @@ final class TelemetryUsage
                 $span->setAttribute('gen_ai.usage.cache_write_input_tokens', $usage->cacheWriteInputTokens);
             }
         }
+    }
+
+    /** @internal */
+    public static function usesLatestConventions(): bool
+    {
+        $optIn = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
+        return in_array(
+            'gen_ai_latest_experimental',
+            array_map(trim(...), explode(',', $optIn === false ? '' : $optIn)),
+            true,
+        );
     }
 
     /**

@@ -13,7 +13,9 @@ use Generator;
 use Strands\Agent\CancellationToken;
 use Strands\Agent\StateStore;
 use Strands\Bidi\Hooks\BidiAfterConnectionRestartEvent;
+use Strands\Bidi\Hooks\BidiBargeInHookEvent;
 use Strands\Bidi\Hooks\BidiBeforeConnectionRestartEvent;
+use Strands\Bidi\Hooks\BidiResponseStopHookEvent;
 use Strands\Bidi\IO\InputStream;
 use Strands\Bidi\IO\OutputStream;
 use Strands\Bidi\Models\BidiModel;
@@ -46,6 +48,7 @@ use Strands\Session\SessionManager;
 use Strands\Session\SnapshotSessionManager;
 use Strands\Storage\Storage;
 use Strands\Support\Identifier;
+use Strands\Telemetry\Telemetry;
 
 /** An agent that exchanges typed model events and input concurrently over a live connection. */
 final class BidiAgent extends LocalBidiAgent
@@ -55,6 +58,7 @@ final class BidiAgent extends LocalBidiAgent
     private bool $awaitingResponse = false;
     private bool $responseActive = false;
     private ?BidiReceiveTasks $receiver = null;
+    private ?BidiSessionTrace $trace = null;
     private DeferredCancellation $connectionCancellation;
     private StateStore $invocationState;
     private readonly LocalMutex $sendLock;
@@ -92,6 +96,7 @@ final class BidiAgent extends LocalBidiAgent
         private readonly bool $autoSaveSession = true,
         ?SaveLatestStrategy $saveLatestOn = null,
         ?callable $snapshotTrigger = null,
+        private readonly ?Telemetry $telemetry = null,
     ) {
         if ($toolConcurrency < 1 || $toolConcurrency > 64) {
             throw new \InvalidArgumentException('Bidi tool concurrency must be between 1 and 64.');
@@ -149,7 +154,11 @@ final class BidiAgent extends LocalBidiAgent
             $this->awaitingResponse = true;
         } elseif ($event instanceof BidiBargeInEvent) {
             $this->responseActive = false;
-        } elseif ($event instanceof BidiResponseStopEvent || $event instanceof BidiConnectionRestartEvent) {
+            $this->dispatch(new BidiBargeInHookEvent($this));
+        } elseif ($event instanceof BidiResponseStopEvent) {
+            $this->resetTurn();
+            $this->dispatch(new BidiResponseStopHookEvent($this, $event->responseId));
+        } elseif ($event instanceof BidiConnectionRestartEvent) {
             $this->resetTurn();
         }
     }
@@ -207,18 +216,39 @@ final class BidiAgent extends LocalBidiAgent
             $connection = $this->connectionCancellation->getCancellation();
             $cancellation = $cancellation === null ? $connection : new CompositeCancellation($cancellation, $connection);
             $cancellation->throwIfRequested();
-            $this->model->start($this->systemPromptText(), $this->toolSpecs(), $this->messages(), $cancellation);
-            $cancellation->throwIfRequested();
+            $this->trace = new BidiSessionTrace($this->telemetry ?? Telemetry::current(), $this);
+            $this->startModel($cancellation);
             $this->started = true;
         } catch (\Throwable $error) {
+            $this->trace?->noteFailure($error);
             try {
                 $this->model->stop();
             } catch (\Throwable $cleanup) {
                 AggregateException::throwIfAny([$error, $cleanup]);
+            } finally {
+                $this->trace?->end();
+                $this->trace = null;
             }
             throw $error;
         } finally {
             $this->starting = false;
+        }
+    }
+
+    private function startModel(Cancellation $cancellation): void
+    {
+        $span = $this->trace?->connect($this->model->modelId());
+        $scope = $span?->activate();
+        $failure = null;
+        try {
+            $this->model->start($this->systemPromptText(), $this->toolSpecs(), $this->messages(), $cancellation);
+            $cancellation->throwIfRequested();
+        } catch (\Throwable $error) {
+            $failure = $error;
+            throw $error;
+        } finally {
+            $scope?->detach();
+            BidiSessionTrace::finish($span, $failure);
         }
     }
 
@@ -248,6 +278,7 @@ final class BidiAgent extends LocalBidiAgent
     private function sendContent(BidiMessage|AudioDelta $input, bool $recordInput): void
     {
         $lock = $this->sendLock->acquire();
+        $scope = $this->trace?->activate();
         try {
             if (!$this->started) {
                 throw new \LogicException('Start the Bidi connection before sending input.');
@@ -258,6 +289,7 @@ final class BidiAgent extends LocalBidiAgent
             }
             $this->model->send($input);
         } finally {
+            $scope?->detach();
             $lock->release();
         }
     }
@@ -267,7 +299,11 @@ final class BidiAgent extends LocalBidiAgent
     {
         $lock = $this->sendLock->acquire();
         $failure = null;
+        $span = null;
+        $scope = null;
         try {
+            $span = $this->trace?->restart($restart);
+            $scope = $span?->activate();
             $cancellation->throwIfRequested();
             $this->persistSession();
             $interrupts = $this->dispatch(new BidiBeforeConnectionRestartEvent($this, $restart));
@@ -294,9 +330,16 @@ final class BidiAgent extends LocalBidiAgent
             try {
                 $this->dispatch(new BidiAfterConnectionRestartEvent($this, $restart, $failure));
             } catch (\Throwable $error) {
-                AggregateException::throwIfAny($failure === null ? [$error] : [$failure, $error]);
+                $errors = $failure === null ? [$error] : [$failure, $error];
+                $failure ??= $error;
+                AggregateException::throwIfAny($errors);
             } finally {
-                $lock->release();
+                $scope?->detach();
+                try {
+                    BidiSessionTrace::finish($span, $failure);
+                } finally {
+                    $lock->release();
+                }
             }
         }
     }
@@ -314,6 +357,7 @@ final class BidiAgent extends LocalBidiAgent
                 $this->invocationState,
                 $this->connectionCancellation->getCancellation(),
                 $this->toolConcurrency,
+                $this->trace,
             );
             yield from $this->receiver->events($cancellation);
         } finally {
@@ -334,12 +378,23 @@ final class BidiAgent extends LocalBidiAgent
         $this->started = false;
         $this->cancellation->cancel();
         $this->connectionCancellation->cancel();
-        StopAll::run([
-            fn () => $this->receiver?->closePending(),
-            $this->model->stop(...),
-            $this->persistAfterInvocation(...),
-            fn () => $this->dispatch(new BidiAfterInvocationEvent($this)),
-        ]);
+        $trace = $this->trace;
+        $scope = $trace?->activate();
+        try {
+            StopAll::run([
+                fn () => $this->receiver?->closePending(),
+                $this->model->stop(...),
+                $this->persistAfterInvocation(...),
+                fn () => $this->dispatch(new BidiAfterInvocationEvent($this)),
+            ]);
+        } catch (\Throwable $error) {
+            $trace?->noteFailure($error);
+            throw $error;
+        } finally {
+            $this->trace = null;
+            $scope?->detach();
+            $trace?->end();
+        }
     }
 
     /** @internal Save the conversation before a provider connection is replaced. */
@@ -428,6 +483,9 @@ final class BidiAgent extends LocalBidiAgent
                 }
             }, $cancellation);
         } catch (\Throwable $error) {
+            if ($ownsConnection) {
+                $this->trace?->noteFailure($error);
+            }
             $errors[] = $error;
         } finally {
             try {
