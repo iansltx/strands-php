@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Tools;
 
+use Amp\Future;
 use Generator;
 use ReflectionFunction;
 use ReflectionFunctionAbstract;
@@ -136,6 +137,9 @@ final readonly class FunctionTool implements Tool
 
         try {
             $result = ($this->handler)($input, $context);
+            if ($result instanceof Future) {
+                $result = $result->await();
+            }
             if ($result instanceof Generator) {
                 $return = yield from $result;
                 $result = $return;

@@ -43,7 +43,7 @@ final readonly class AgentConfig
      *   reduction: a preset name ('auto', 'agentic'), a config, an existing instance, or
      *   false to disable. When set it owns context reduction and replaces the conversation
      *   manager with a no-op.
-     * @param list<HookProvider>|array<class-string, callable(object): void> $hooks
+     * @param list<HookProvider>|array<class-string, callable> $hooks
      * @param string|array<string, mixed>|null $structuredOutputSchema Default JSON Schema or DTO class-string.
      */
     public function __construct(

@@ -4,16 +4,18 @@ declare(strict_types=1);
 
 namespace Strands\MultiAgent;
 
+use Amp\Future;
+
 final class MultiAgentHookRegistry
 {
-    /** @var array<string, list<callable(MultiAgentEvent): void>> */
+    /** @var array<string, array<int, callable(MultiAgentEvent): mixed>> */
     private array $callbacks = [];
 
     /** @var array<string, MultiAgentPlugin> */
     private array $plugins = [];
 
     /**
-     * @param callable(MultiAgentEvent): void $callback
+     * @param callable(MultiAgentEvent): mixed $callback
      * @return callable(): void
      */
     public function add(string $eventType, callable $callback): callable
@@ -29,18 +31,9 @@ final class MultiAgentHookRegistry
         $index = array_key_last($this->callbacks[$eventType]);
 
         return function () use ($eventType, $index): void {
-            if (
-                $index === null ||
-                !isset($this->callbacks[$eventType][$index])
-            ) {
-                return;
+            if ($index !== null) {
+                unset($this->callbacks[$eventType][$index]);
             }
-
-            $callbacks = $this->callbacks[$eventType];
-            unset($callbacks[$index]);
-            /** @var list<callable(MultiAgentEvent): void> $callbacks */
-            $callbacks = array_values($callbacks);
-            $this->callbacks[$eventType] = $callbacks;
         };
     }
 
@@ -90,11 +83,14 @@ final class MultiAgentHookRegistry
     public function dispatch(MultiAgentEvent $event): void
     {
         foreach ($this->callbacksFor($event->type) as $callback) {
-            $callback($event);
+            $result = $callback($event);
+            if ($result instanceof Future) {
+                $result->await();
+            }
         }
     }
 
-    /** @return list<callable(MultiAgentEvent): void> */
+    /** @return list<callable(MultiAgentEvent): mixed> */
     private function callbacksFor(string $eventType): array
     {
         return array_merge(

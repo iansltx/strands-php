@@ -63,7 +63,7 @@ abstract class LocalBidiAgent implements LocalAgent
      * @param iterable<mixed> $tools
      * @param list<Message> $messages
      * @param string|list<ContentBlock>|null $systemPrompt
-     * @param array<class-string, callable(object): void|list<callable(object): void>> $hooks
+     * @param array<class-string, callable|list<callable>> $hooks
      * @param array<string, mixed> $state
      */
     public function __construct(
@@ -351,16 +351,12 @@ abstract class LocalBidiAgent implements LocalAgent
     /**
      * @template TEvent of object
      * @param class-string<TEvent> $eventClass
-     * @param callable(TEvent): void $callback
+     * @param callable(TEvent): mixed $callback
      * @return callable(): void
      */
     public function addHook(string $eventClass, callable $callback, int $order = HookOrder::DEFAULT): callable
     {
-        return $this->hooks->add($eventClass, static function (object $event) use ($eventClass, $callback): void {
-            if ($event instanceof $eventClass) {
-                $callback($event);
-            }
-        }, $order);
+        return $this->hooks->add($eventClass, $callback, $order);
     }
 
     /** @return list<Interrupt> */

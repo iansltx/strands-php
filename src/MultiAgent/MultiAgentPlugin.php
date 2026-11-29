@@ -37,7 +37,7 @@ interface MultiAgentPlugin
      * The event type may be `"*"` to receive every event, matching
      * {@see MultiAgentHookRegistry::add()}.
      *
-     * @return array<string, callable(MultiAgentEvent): void>
+     * @return array<string, callable(MultiAgentEvent): mixed>
      */
     public function hooks(): array;
 }

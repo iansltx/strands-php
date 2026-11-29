@@ -30,7 +30,7 @@ final class BidiAgent extends LocalBidiAgent
      * @param iterable<mixed> $tools
      * @param list<Message> $messages
      * @param string|list<ContentBlock>|null $systemPrompt
-     * @param array<class-string, callable(object): void|list<callable(object): void>> $hooks
+     * @param array<class-string, callable|list<callable>> $hooks
      * @param array<string, mixed> $state
      */
     public function __construct(

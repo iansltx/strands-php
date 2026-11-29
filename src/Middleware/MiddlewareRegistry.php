@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Middleware;
 
+use Amp\Future;
 use Generator;
 
 /**
@@ -28,16 +29,13 @@ use Generator;
  *   ``finally`` blocks) on destruction, so the composed chain needs no try/finally hygiene.
  *
  * Handler contracts (PHP):
- * - Input handlers: ``callable(mixed $context): mixed`` — pure, synchronous context
- *   transforms registered via {@see MiddlewareStage::input()} (upstream awaits awaitables;
- *   there is nothing to await here).
+ * - Input handlers transform the context or return a Future resolving to the transformed context.
  * - Wrap handlers: ``callable(mixed $context, callable $next): Generator`` — receive the
  *   context and a ``$next`` generator-producing callable, may yield/filter/inject events,
  *   short-circuit, and transform the chained return value. A pass-through wrap handler must
  *   propagate the delegated return explicitly (``return yield from $next($context);``) — a
  *   generator's implicit return value is ``null``, which would swallow the stage result.
- * - Output handlers: ``callable(MiddlewareResult $result): MiddlewareResult`` — receive and
- *   return the stage RESULT (the terminal's return value), never the streamed events.
+ * - Output handlers receive the stage result and return a MiddlewareResult or a Future settling to one.
  */
 final class MiddlewareRegistry
 {
@@ -49,7 +47,7 @@ final class MiddlewareRegistry
      *
      * Passing a bare {@see MiddlewareStage} registers the handler for the Wrap phase
      * (upstream parity). Input handlers are adapted into wrap-shaped layers: the adapted
-     * layer invokes the handler synchronously with the context and delegates the remaining
+     * layer invokes the handler with the context and delegates the remaining
      * chain to the transformed context, propagating the delegated return so the terminal's
      * stage result survives input-only chains. Output handlers are adapted so the layer
      * unwraps the chain's return value into a {@see MiddlewareResult}, passes it through the
@@ -58,7 +56,7 @@ final class MiddlewareRegistry
      *
      * @param callable $handler Handler shape depends on the phase:
      *   Input — ``callable(mixed $context): mixed``;
-     *   Output — ``callable(MiddlewareResult $result): MiddlewareResult``;
+     *   Output — ``callable(MiddlewareResult $result): MiddlewareResult|Future<MiddlewareResult>``;
      *   Wrap — ``callable(mixed $context, callable $next): Generator``.
      */
     public function addMiddleware(
@@ -193,7 +191,7 @@ final class MiddlewareRegistry
     }
 
     /**
-     * Adapt an Input handler (a synchronous context transform) into a wrap-shaped layer: the
+     * Adapt an Input handler into a wrap-shaped layer: the
      * adapted layer invokes the handler with the context and delegates the remaining chain
      * to the transformed context.
      *
@@ -202,12 +200,14 @@ final class MiddlewareRegistry
      * generator-return result encoding a non-propagating ``yield from`` would swallow the
      * stage result for input-only chains.
      *
-     * Upstream awaits awaitables returned by input handlers; PHP handlers are synchronous.
      */
     private function adaptInputHandler(callable $handler): callable
     {
         return static function (mixed $context, callable $next) use ($handler): Generator {
             $transformed = $handler($context);
+            if ($transformed instanceof Future) {
+                $transformed = $transformed->await();
+            }
 
             return yield from $next($transformed);
         };
@@ -232,6 +232,9 @@ final class MiddlewareRegistry
             $returned = yield from $next($context);
             $result = new MiddlewareResult($returned);
             $transformed = $handler($result);
+            if ($transformed instanceof Future) {
+                $transformed = $transformed->await();
+            }
             if (!$transformed instanceof MiddlewareResult) {
                 throw new \TypeError(
                     sprintf(

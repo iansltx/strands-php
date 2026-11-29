@@ -4,17 +4,18 @@ declare(strict_types=1);
 
 namespace Strands\Hooks;
 
+use Amp\Future;
 use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
 
 final class HookRegistry
 {
-    /** @var array<string, list<array{callback: callable(object): void, order: int, sequence: int}>> */
+    /** @var array<string, list<array{callback: callable, order: int, sequence: int}>> */
     private array $callbacks = [];
 
     private int $sequence = 0;
 
-    /** @param callable(object): void $callback */
+    /** A callback receives the registered event. Returned futures settle before the next hook. */
     public function add(
         string $eventClass,
         callable $callback,
@@ -45,7 +46,6 @@ final class HookRegistry
             foreach ($callbacks as $index => $registered) {
                 if ($registered["sequence"] === $entry["sequence"]) {
                     unset($callbacks[$index]);
-                    /** @var list<array{callback: callable(object): void, order: int, sequence: int}> $callbacks */
                     $callbacks = array_values($callbacks);
                     $this->callbacks[$eventClass] = $callbacks;
                     break;
@@ -54,7 +54,6 @@ final class HookRegistry
         };
     }
 
-    /** @param callable(object): void $callback */
     public function addCallback(
         string $eventClass,
         callable $callback,
@@ -74,7 +73,10 @@ final class HookRegistry
         $interrupts = [];
         foreach ($this->callbacksFor($event) as $callback) {
             try {
-                $callback($event);
+                $result = $callback($event);
+                if ($result instanceof Future) {
+                    $result->await();
+                }
             } catch (InterruptException $exception) {
                 $names = array_column($interrupts, null, 'name');
                 foreach ($exception->interrupts as $interrupt) {
@@ -93,7 +95,7 @@ final class HookRegistry
         return $interrupts;
     }
 
-    /** @return list<callable(object): void> */
+    /** @return list<callable> */
     private function callbacksFor(object $event): array
     {
         $entries = $this->callbacks[$event::class] ?? [];

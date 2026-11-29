@@ -502,7 +502,11 @@ final class Agent implements AgentBase, LocalAgent
         return $this->tools($recordDirectCalls);
     }
 
-    /** @param callable(object): void $callback */
+    /**
+     * Hooks receive the registered event. A returned Future settles before invocation continues.
+     *
+     * @return callable(): void
+     */
     public function addHook(
         string $eventClass,
         callable $callback,

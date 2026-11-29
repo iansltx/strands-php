@@ -269,7 +269,7 @@ final readonly class Graph implements MultiAgentOrchestrator
     }
 
     /**
-     * @param callable(MultiAgentEvent): void $callback
+     * @param callable(MultiAgentEvent): mixed $callback
      * @return callable(): void
      */
     public function addHook(string $eventType, callable $callback): callable

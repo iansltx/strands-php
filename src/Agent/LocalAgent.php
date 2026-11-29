@@ -98,7 +98,6 @@ interface LocalAgent
     ): void;
 
     /**
-     * @param callable(object): void $callback
      * @return callable(): void Unregister this callback.
      */
     public function addHook(string $eventClass, callable $callback, int $order = HookOrder::DEFAULT): callable;
