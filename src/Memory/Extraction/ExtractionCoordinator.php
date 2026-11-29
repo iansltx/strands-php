@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Memory\Extraction;
 
+use Amp\Future;
+use Strands\Agent\InvocationContext;
 use Strands\Messages\CitationsBlock;
 use Strands\Messages\CachePointBlock;
 use Strands\Messages\ContentBlock;
@@ -22,8 +24,13 @@ use Strands\Memory\AggregateMemoryException;
 use Strands\Memory\MemoryStore;
 use Strands\Memory\WritableMemoryStore;
 use Strands\Models\Model;
-use Strands\Telemetry\Span;
+use Strands\Telemetry\CurrentContext;
+use Strands\Telemetry\MemorySpans;
 use Strands\Telemetry\Telemetry;
+use Strands\Telemetry\TelemetryContext;
+
+use function Amp\async;
+use function Amp\Future\await;
 
 /**
  * Saves conversation messages to memory stores.
@@ -63,6 +70,9 @@ final class ExtractionCoordinator
     /** @var array<int, int> */
     private array $marks;
 
+    /** @var array<int, Future<bool>> */
+    private array $chains = [];
+
     /** @var array<int, int> */
     private array $consecutiveFailures = [];
 
@@ -99,13 +109,14 @@ final class ExtractionCoordinator
     }
 
     /**
-     * Save this store's unsaved messages now.
-     *
-     * A no-op when the store is backed off and this request is not a probe.
+     * Queue this store's next background save.
      */
-    public function schedule(MemoryStore $store): void
-    {
-        $this->process($store);
+    public function schedule(
+        MemoryStore $store,
+        ?InvocationContext $invocationContext = null,
+        ?TelemetryContext $origin = null,
+    ): void {
+        $this->enqueue($store, false, $invocationContext, $origin ?? CurrentContext::current());
     }
 
     /**
@@ -116,11 +127,7 @@ final class ExtractionCoordinator
      */
     public function process(MemoryStore $store): bool
     {
-        if (!$this->shouldAttempt($store)) {
-            return false;
-        }
-
-        return $this->extract($store);
+        return $this->enqueue($store, false, null, CurrentContext::current())->await();
     }
 
     /**
@@ -132,18 +139,43 @@ final class ExtractionCoordinator
     public function flush(): void
     {
         foreach ($this->stores as $store) {
-            $this->extract($store);
+            $this->enqueue($store, true, null, null);
         }
+        $this->awaitScheduled();
     }
 
-    /**
-     * Save the store's messages newer than its high-water mark.
-     *
-     * On failure the mark is rolled back so the batch retries next time.
-     * Returns whether a save was attempted.
-     */
-    private function extract(MemoryStore $store): bool
+    public function awaitScheduled(): void
     {
+        do {
+            $chains = $this->chains;
+            await($chains);
+        } while ($chains !== $this->chains);
+    }
+
+    /** @return Future<bool> */
+    private function enqueue(
+        MemoryStore $store,
+        bool $force,
+        ?InvocationContext $invocationContext,
+        ?TelemetryContext $origin,
+    ): Future {
+        $id = spl_object_id($store);
+        $previous = $this->chains[$id] ?? null;
+        $next = async(function () use ($store, $force, $previous, $invocationContext, $origin): bool {
+            $previous?->await();
+
+            return ($force || $this->shouldAttempt($store)) && $this->extract($store, $invocationContext, $origin);
+        });
+        $this->chains[$id] = $next;
+
+        return $next;
+    }
+
+    private function extract(
+        MemoryStore $store,
+        ?InvocationContext $invocationContext,
+        ?TelemetryContext $origin,
+    ): bool {
         $id = spl_object_id($store);
         $mark = $this->marks[$id] ?? -1;
         $fresh = array_values(array_filter(
@@ -156,32 +188,50 @@ final class ExtractionCoordinator
 
         $config = $this->configs[$id];
 
-        // Mark saved before saving so a scheduled save won't pick these up
-        // again; rolled back below on failure.
-        $this->marks[$id] = $fresh[count($fresh) - 1]->seq;
-
         $filtered = $this->filterMessages($fresh, $config->filter);
-
-        $span = $this->startExtractSpan($store, $config, count($fresh), count($filtered));
-
+        $telemetry = Telemetry::current();
+        $spans = new MemorySpans($telemetry);
+        $span = null;
+        try {
+            if ($telemetry->config->enabled) {
+                $span = $spans->startMemoryExtractSpan(
+                    $store->config()->name,
+                    count($filtered),
+                    count($fresh) - count($filtered),
+                    $config->extractor === null ? null : self::shortName($config->extractor),
+                    $origin,
+                );
+            }
+        } catch (\Throwable) {
+            // Span creation is independent of the save.
+        }
+        $scope = $span?->activate();
         $writeError = null;
         $entryCount = 0;
-        if ($filtered !== []) {
-            try {
-                $entryCount = $this->write($store, $filtered, $config->extractor);
+        try {
+            if ($filtered !== []) {
+                $entryCount = $this->write($store, $filtered, $config->extractor, $invocationContext);
                 // Successful write clears the failure streak and ends backoff. A
                 // fully filtered (empty) turn never touched the backend, so it
                 // leaves backoff state untouched.
                 $this->consecutiveFailures[$id] = 0;
                 unset($this->backoffCounters[$id]);
-            } catch (\Throwable $error) {
-                $writeError = $error;
-                $this->onSaveFailed($store, $mark, $error);
             }
+            // A sibling may finish while this save is in progress. Publish only
+            // committed marks so trimming cannot discard messages that need retry.
+            $this->marks[$id] = $fresh[array_key_last($fresh)]->seq;
+        } catch (\Throwable $error) {
+            $writeError = $error;
+            $this->onSaveFailed($store, $mark, $error);
+        } finally {
+            $scope?->detach();
+            $this->trim();
         }
-        $this->trim();
-
-        $this->endExtractSpan($span, $entryCount, $writeError);
+        try {
+            $spans->endMemoryExtractSpan($span, $writeError === null ? $entryCount : null, $writeError);
+        } catch (\Throwable) {
+            // Span export is independent of the save.
+        }
 
         return true;
     }
@@ -199,8 +249,12 @@ final class ExtractionCoordinator
      * @param list<BufferedMessage> $buffered
      * @return int the number of entries written (extracted facts, or raw messages)
      */
-    private function write(MemoryStore $store, array $buffered, ?Extractor $extractor): int
-    {
+    private function write(
+        MemoryStore $store,
+        array $buffered,
+        ?Extractor $extractor,
+        ?InvocationContext $invocationContext,
+    ): int {
         $messages = array_map(
             static fn(BufferedMessage $item): Message => $item->message,
             $buffered,
@@ -210,7 +264,7 @@ final class ExtractionCoordinator
             if (!$store instanceof WritableMemoryStore) {
                 throw new \LogicException('Extraction store lacks the add sink required for extracted entries.');
             }
-            $entries = $extractor->extract($messages, new ExtractorContext($this->defaultModel));
+            $entries = $extractor->extract($messages, new ExtractorContext($this->defaultModel, $invocationContext));
             $errors = [];
             foreach ($entries as $entry) {
                 try {
@@ -345,34 +399,6 @@ final class ExtractionCoordinator
             $this->pending,
             static fn(BufferedMessage $buffered): bool => $buffered->seq > $minMark,
         ));
-    }
-
-    private function startExtractSpan(
-        MemoryStore $store,
-        ResolvedExtractionConfig $config,
-        int $freshCount,
-        int $filteredCount,
-    ): Span {
-        $attributes = [
-            'memory.store.name' => $store->config()->name,
-            'memory.message.count' => $filteredCount,
-            'memory.message.filtered_count' => $freshCount - $filteredCount,
-        ];
-        if ($config->extractor !== null) {
-            $attributes['memory.extractor'] = self::shortName($config->extractor);
-        }
-
-        return Telemetry::current()->tracer->startSpan('memory.extract', $attributes);
-    }
-
-    private function endExtractSpan(Span $span, int $entryCount, ?\Throwable $error): void
-    {
-        if ($error === null) {
-            $span->setAttribute('memory.entry.count', $entryCount);
-        } else {
-            $span->recordException($error);
-        }
-        $span->end();
     }
 
     private static function shortName(object $value): string

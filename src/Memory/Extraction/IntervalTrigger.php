@@ -45,7 +45,7 @@ final class IntervalTrigger implements ExtractionTrigger
                 }
                 $count++;
                 if ($count % $turns === 0) {
-                    ($context->fire)();
+                    ($context->fire)($event);
                 }
             },
             HookOrder::SDK_LAST,

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Memory\Extraction;
 
+use Strands\Agent\InvocationContext;
 use Strands\Models\Model;
 
 /**
@@ -14,7 +15,9 @@ use Strands\Models\Model;
  */
 final readonly class ExtractorContext
 {
-    public function __construct(public ?Model $defaultModel = null)
-    {
+    public function __construct(
+        public ?Model $defaultModel = null,
+        public ?InvocationContext $invocationContext = null,
+    ) {
     }
 }

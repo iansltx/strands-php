@@ -23,9 +23,7 @@ final class InvocationTrigger implements ExtractionTrigger
     /**
      * Register an after-invocation callback that fires extraction.
      *
-     * Runs after the SDK's own after-invocation hooks so extraction sees the
-     * settled turn. The save runs against the buffered messages immediately in
-     * this port, so the hook never leaks store failures.
+     * Schedules extraction once the invocation has settled.
      */
     public function attach(ExtractionTriggerContext $context): void
     {
@@ -33,7 +31,7 @@ final class InvocationTrigger implements ExtractionTrigger
             AfterInvocationEvent::class,
             static function (object $event) use ($context): void {
                 if ($event instanceof AfterInvocationEvent) {
-                    ($context->fire)();
+                    ($context->fire)($event);
                 }
             },
             HookOrder::SDK_LAST,

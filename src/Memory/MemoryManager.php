@@ -13,6 +13,7 @@ use Strands\Memory\Extraction\ExtractionBinding;
 use Strands\Memory\Extraction\ExtractionCoordinator;
 use Strands\Memory\Extraction\ExtractionResolver;
 use Strands\Memory\Extraction\ExtractionTriggerContext;
+use Strands\Hooks\AfterInvocationEvent;
 use Strands\Messages\Role;
 use Strands\Models\Model;
 use Strands\Plugins\Plugin;
@@ -432,13 +433,17 @@ final class MemoryManager implements Plugin, RuntimePlugin, ToolProvider
         }
     }
 
-    /**
-     * Build a zero-arg fire callback bound to a specific store.
-     */
+    /** @return \Closure(?AfterInvocationEvent=): void */
     private function makeFire(ExtractionCoordinator $coordinator, MemoryStore $store): \Closure
     {
-        return static function () use ($coordinator, $store): void {
-            $coordinator->schedule($store);
+        return static function (?AfterInvocationEvent $event = null) use ($coordinator, $store): void {
+            $coordinator->schedule($store, $event?->invocationContext, $event?->telemetryContext);
         };
+    }
+
+    /** @internal Drain scheduled plugin writes when returning from a synchronous invocation. */
+    public function awaitScheduledExtraction(): void
+    {
+        $this->coordinator?->awaitScheduled();
     }
 }

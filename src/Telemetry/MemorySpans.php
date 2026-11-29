@@ -162,7 +162,7 @@ final readonly class MemorySpans
         ?string $extractor = null,
         ?TelemetryContext $agentSpanContext = null,
         array $customTraceAttributes = [],
-    ): Span {
+    ): ContextualSpan {
         $attributes = $this->attributes('memory.extract');
         $attributes['memory.store.name'] = $storeName;
         $attributes['memory.message.count'] = $messageCount;
@@ -176,7 +176,7 @@ final readonly class MemorySpans
         }
         $attributes = array_replace($attributes, $customTraceAttributes);
 
-        return CurrentContext::run(null, fn(): Span => $this->telemetry->startSpan('memory.extract', $attributes));
+        return CurrentContext::run(null, fn(): ContextualSpan => $this->telemetry->startSpan('memory.extract', $attributes));
     }
 
     public function endMemoryExtractSpan(?Span $span, ?int $entryCount = null, ?\Throwable $error = null): void

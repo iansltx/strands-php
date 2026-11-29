@@ -678,6 +678,11 @@ final class Agent implements AgentBase, LocalAgent
             return $call();
         } finally {
             $this->memoryManager?->flush();
+            foreach ($this->pluginRegistry->all() as $plugin) {
+                if ($plugin instanceof MemoryManager && $plugin !== $this->memoryManager) {
+                    $plugin->awaitScheduledExtraction();
+                }
+            }
         }
     }
 

@@ -10,6 +10,7 @@ use Strands\Models\Model;
 use Strands\Models\StreamOptions;
 use Strands\Support\Json;
 use Strands\Telemetry\Telemetry;
+use Strands\Telemetry\TelemetryUsage;
 
 /**
  * Model-backed Extractor that distills messages into discrete facts.
@@ -66,21 +67,32 @@ final class ModelExtractor implements Extractor
         if ($modelId !== null) {
             $attributes['gen_ai.request.model'] = $modelId;
         }
-        $span = $telemetry->tracer->startSpan('model.stream', $attributes);
+        $span = $telemetry->config->enabled ? $telemetry->startSpan('model.stream', $attributes) : null;
+        $scope = $span?->activate();
 
         try {
-            $aggregated = $model->streamAggregated([$prompt], new StreamOptions(systemPrompt: $this->systemPrompt));
+            $aggregated = $model->streamAggregated([$prompt], new StreamOptions(
+                systemPrompt: $this->systemPrompt,
+                invocationContext: $context?->invocationContext,
+            ));
             foreach ($aggregated as $event) {
                 // The aggregation itself accumulates the final assistant message.
             }
             $result = $aggregated->getReturn();
+            if ($result->metadata?->usage !== null) {
+                $usage = $result->metadata->usage;
+                $context?->invocationContext?->recordUsage($usage, $model->providerName(), $model->modelId());
+                if ($span !== null) {
+                    TelemetryUsage::record($span, $usage);
+                }
+            }
         } catch (\Throwable $error) {
-            $span->recordException($error);
-            $span->end();
+            $span?->recordException($error);
             throw $error;
+        } finally {
+            $scope?->detach();
+            $span?->end();
         }
-
-        $span->end();
 
         $text = '';
         foreach ($result->message->content as $block) {
