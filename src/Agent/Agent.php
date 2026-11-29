@@ -3107,7 +3107,7 @@ final class Agent implements AgentBase, LocalAgent
         ?InvokeOptions $options,
     ): ?StructuredOutputRequest {
         return StructuredOutputSchema::from(
-            $options?->structuredOutputSchema,
+            $options->structuredOutputSchema ?? $this->config->structuredOutputSchema,
             $options?->structuredOutputPrompt,
         );
     }

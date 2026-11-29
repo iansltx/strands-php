@@ -26,6 +26,20 @@ use Strands\Tests\Fixtures\ScriptedModel;
 
 final class StructuredOutputAndStatefulModelTest extends TestCase
 {
+    public function testInvocationSchemaOverridesTheAgentDefault(): void
+    {
+        $default = ['type' => 'object', 'required' => ['value'], 'properties' => ['value' => ['type' => 'integer']]];
+        $override = ['type' => 'object', 'required' => ['label'], 'properties' => ['label' => ['type' => 'string']]];
+        $model = new ScriptedModel([
+            Events::toolUse('structured_output', 'override', '{"label":"ready"}'),
+            Events::toolUse('structured_output', 'default', '{"value":42}'),
+        ]);
+        $agent = new Agent(new AgentConfig($model, structuredOutputSchema: $default));
+
+        self::assertSame(['label' => 'ready'], $agent->invoke('Label it', new InvokeOptions(structuredOutputSchema: $override))->structuredOutput);
+        self::assertSame(['value' => 42], $agent->invoke('Calculate')->structuredOutput);
+    }
+
     public function testStructuredOutputToolShortCircuitsToJsonMessage(): void
     {
         $model = new ScriptedModel([[

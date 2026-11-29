@@ -21,6 +21,7 @@ use Strands\MultiAgent\GraphRunResult;
 use Strands\MultiAgent\MultiAgentEvent;
 use Strands\MultiAgent\MultiAgentStatus;
 use Strands\MultiAgent\SharedContext;
+use Strands\Tools\StructuredOutputTool;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\MultiAgent\GraphParityFixtures;
 use Strands\Tests\Fixtures\MultiAgent\PersistentFakeOrchestrator;
@@ -98,6 +99,38 @@ final class UpstreamGraphParityTest extends TestCase
         self::assertStringContainsString("left analysis", $joinInput);
         self::assertStringContainsString("right analysis", $joinInput);
         self::assertSame("joined", $result->text());
+    }
+
+    public function testNestedGraphForwardsEachValidatedStructuredOutputAsText(): void
+    {
+        $schema = [
+            'type' => 'object', 'required' => ['category'], 'properties' => ['category' => ['type' => 'string']],
+        ];
+        $billing = new Agent(new AgentConfig(
+            model: new ScriptedModel([Events::toolUse(StructuredOutputTool::NAME, 'billing-1', '{"category":"billing"}')]),
+            structuredOutputSchema: $schema,
+        ));
+        $urgent = new Agent(new AgentConfig(
+            model: new ScriptedModel([Events::toolUse(StructuredOutputTool::NAME, 'urgent-1', '{"category":"urgent"}')]),
+            structuredOutputSchema: $schema,
+        ));
+        $inner = GraphBuilder::create()->addNode('billing', $billing)->addNode('urgent', $urgent)
+            ->startAt('billing')->entryPoint('urgent')->build();
+        $specialist = $this->agent('specialist', 'Handled');
+        $outer = GraphBuilder::create()->addNode('classify', $inner)->addNode('specialist', $specialist)
+            ->startAt('classify')->addEdge('classify', 'specialist')->build();
+
+        self::assertSame('Handled', $outer->run('Double charged')->text());
+        $input = $specialist->messages()[0];
+        $texts = [];
+        foreach ($input->content as $part) {
+            self::assertInstanceOf(TextBlock::class, $part);
+            $texts[] = $part->text;
+        }
+        self::assertSame([
+            'Original Task: Double charged', "\nInputs from previous nodes:", "\nFrom classify:",
+            '{"category":"billing"}', '{"category":"urgent"}',
+        ], $texts);
     }
 
     public function testGraphRunsMultipleEntryPointsAsConcurrentRoots(): void

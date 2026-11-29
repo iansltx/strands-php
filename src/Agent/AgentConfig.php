@@ -43,6 +43,7 @@ final readonly class AgentConfig
      *   false to disable. When set it owns context reduction and replaces the conversation
      *   manager with a no-op.
      * @param list<HookProvider>|array<class-string, callable(object): void> $hooks
+     * @param string|array<string, mixed>|null $structuredOutputSchema Default JSON Schema or DTO class-string.
      */
     public function __construct(
         public Model|string $model,
@@ -77,6 +78,7 @@ final readonly class AgentConfig
         public bool|BackgroundTasksConfig $backgroundTasks = false,
         public array $interventions = [],
         public bool $sortTools = false,
+        public string|array|null $structuredOutputSchema = null,
     ) {
     }
 }

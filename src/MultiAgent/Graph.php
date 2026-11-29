@@ -14,6 +14,7 @@ use Strands\Messages\TextBlock;
 use Strands\Models\Metrics;
 use Strands\Models\Usage;
 use Strands\Session\SnapshotSessionManager;
+use Strands\Support\Json;
 
 final readonly class Graph implements MultiAgentOrchestrator
 {
@@ -1166,7 +1167,9 @@ final readonly class Graph implements MultiAgentOrchestrator
         foreach ($dependencyTexts as $dependencyId => $source) {
             $nodeInput[] = new TextBlock("\nFrom " . $dependencyId . ":");
             foreach ($source->agentResults() as $agentResult) {
-                $nodeInput[] = new TextBlock("  - Agent: " . $agentResult->text());
+                $nodeInput[] = $agentResult->structuredOutput === null
+                    ? new TextBlock("  - Agent: " . $agentResult->text())
+                    : new TextBlock(Json::encode($agentResult->structuredOutput));
             }
         }
 
