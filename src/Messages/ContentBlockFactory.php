@@ -48,6 +48,14 @@ final class ContentBlockFactory
             return ToolResultBlock::fromArray($data);
         }
 
+        if (array_key_exists('toolReference', $data)) {
+            $reference = $data['toolReference'];
+            if (!is_array($reference) || !is_string($reference['name'] ?? null)) {
+                throw new \InvalidArgumentException('A tool reference requires a tool name.');
+            }
+            return new ToolReferenceBlock($reference['name']);
+        }
+
         if (
             array_key_exists("reasoningContent", $data) ||
             array_key_exists("reasoning", $data)

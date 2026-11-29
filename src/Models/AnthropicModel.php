@@ -24,6 +24,7 @@ use Strands\Messages\Role;
 use Strands\Messages\StopReason;
 use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
+use Strands\Messages\ToolReferenceBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
 use Strands\Messages\VideoBlock;
@@ -122,6 +123,7 @@ final class AnthropicModel extends Model
             reasoningProvider: 'anthropic',
             temporaryMessages: $known->capabilities->temporaryMessages ?? false,
             serverSideSummary: $known->capabilities->serverSideSummary ?? false,
+            deferredToolLoading: $known->capabilities->deferredToolLoading === 'native' ? 'native' : null,
         );
     }
 
@@ -520,11 +522,14 @@ final class AnthropicModel extends Model
         bool $countOnly = false,
     ): array {
         $options ??= new StreamOptions();
+        $deferred = $options->deferredTools !== [] && $this->modelInfo()->capabilities->deferredToolLoading === 'native'
+            ? $options->deferredTools : [];
+        $messages = ToolReferences::render($messages, $options->toolSpecs, $deferred);
         $maxTokens = $countOnly ? null : $this->resolvedMaxTokens();
         $body = Json::omitNull([
             "model" => $this->modelId(),
             "max_tokens" => $maxTokens,
-            "tools" => $this->formatTools($options),
+            "tools" => $this->formatTools($options, $deferred),
             "tool_choice" => $this->formatToolChoice($options),
             "stream" => $streaming ? true : null,
         ]);
@@ -918,6 +923,10 @@ final class AnthropicModel extends Model
     ): string|array {
         $content = [];
         foreach ($blocks as $block) {
+            if ($block instanceof ToolReferenceBlock) {
+                $content[] = ['type' => 'tool_reference', 'tool_name' => $block->name];
+                continue;
+            }
             if (
                 $block instanceof ToolUseBlock ||
                 $block instanceof ToolResultBlock
@@ -942,18 +951,39 @@ final class AnthropicModel extends Model
         return $content;
     }
 
-    /** @return list<array<string, mixed>>|null */
-    private function formatTools(?StreamOptions $options): ?array
+    /**
+     * @param list<string> $deferred
+     * @return list<array<string, mixed>>|null
+     */
+    private function formatTools(StreamOptions $options, array $deferred): ?array
     {
+        $deferredNames = array_fill_keys($deferred, true);
+        $loadable = [];
+        foreach ($options->toolSpecs as $spec) {
+            if (isset($deferredNames[$spec->name])) {
+                $loadable[] = '- ' . $spec->name . ': ' . $spec->description;
+            }
+        }
         $tools = [];
-        foreach ($options === null ? [] : $options->toolSpecs as $spec) {
-            $tools[] = ["name" => $spec->name, "description" => $spec->description,
-                "input_schema" => $this->strictToolsEnabled() ? $this->strictJsonSchema($spec->inputSchema) : $spec->inputSchema];
+        foreach ($options->toolSpecs as $spec) {
+            $description = $spec->description;
+            if ($spec->name === ToolReferences::LOADER && $loadable !== []) {
+                $description .= "\n\nTools you can load:\n" . implode("\n", $loadable);
+            }
+            $tool = [
+                'name' => $spec->name,
+                'description' => $description,
+                'input_schema' => $this->strictToolsEnabled() ? $this->strictJsonSchema($spec->inputSchema) : $spec->inputSchema,
+            ];
+            if (isset($deferredNames[$spec->name])) {
+                $tool['defer_loading'] = true;
+            }
+            $tools[] = $tool;
         }
         $native = $this->configValue("anthropicTools", "anthropic_tools", []);
         $params = $this->params();
         $serverTools = array_merge(is_array($native) ? $native : [], is_array($params["tools"] ?? null) ? $params["tools"] : []);
-        if ($options?->toolChoice === null || $options->toolChoice->type === "auto") {
+        if ($options->toolChoice === null || $options->toolChoice->type === "auto") {
             foreach ($serverTools as $tool) {
                 if (!is_array($tool) || !is_string($tool["type"] ?? null) || !is_string($tool["name"] ?? null)) {
                     throw new \InvalidArgumentException("Anthropic server tools require string type and name.");
@@ -964,8 +994,13 @@ final class AnthropicModel extends Model
         $cache = CacheConfig::from($this->configValue("cacheConfig", "cache_config"));
         $legacy = $this->configValue("cacheTools", "cache_tools");
         $enabled = $cache !== null && $cache->toolsTtl !== null ? $cache->toolsTtl !== false : (bool) $legacy;
-        if ($tools !== [] && $enabled) {
-            $tools[array_key_last($tools)]["cache_control"] = ($cache ?? new CacheConfig())->toAnthropicCacheControl($cache?->ttlForTools());
+        if ($enabled) {
+            for ($index = count($tools) - 1; $index >= 0; $index--) {
+                if (($tools[$index]['defer_loading'] ?? false) !== true) {
+                    $tools[$index]['cache_control'] = ($cache ?? new CacheConfig())->toAnthropicCacheControl($cache?->ttlForTools());
+                    break;
+                }
+            }
         }
 
         return $tools === [] ? null : $tools;

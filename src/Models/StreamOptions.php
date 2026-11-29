@@ -14,6 +14,7 @@ final readonly class StreamOptions
     /**
      * @param string|list<\Strands\Messages\ContentBlock>|null $systemPrompt
      * @param list<ToolSpec> $toolSpecs
+     * @param list<string> $deferredTools Tool names whose full schemas are loaded on demand.
      */
     public function __construct(
         public string|array|null $systemPrompt = null,
@@ -26,6 +27,7 @@ final readonly class StreamOptions
         public ?\Strands\Agent\CancellationSignal $cancellationSignal = null,
         public ?string $invocationId = null,
         public ?InvocationContext $invocationContext = null,
+        public array $deferredTools = [],
     ) {
     }
 
@@ -42,11 +44,15 @@ final readonly class StreamOptions
             cancellationSignal: $this->cancellationSignal,
             invocationId: $this->invocationId,
             invocationContext: $this->invocationContext,
+            deferredTools: $this->deferredTools,
         );
     }
 
-    /** @param list<ToolSpec> $toolSpecs */
-    public function withTools(array $toolSpecs, ?ToolChoice $toolChoice): self
+    /**
+     * @param list<ToolSpec> $toolSpecs
+     * @param list<string>|null $deferredTools Null retains the original deferred tools.
+     */
+    public function withTools(array $toolSpecs, ?ToolChoice $toolChoice, ?array $deferredTools = null): self
     {
         return new self(
             $this->systemPrompt,
@@ -59,6 +65,7 @@ final readonly class StreamOptions
             $this->cancellationSignal,
             $this->invocationId,
             $this->invocationContext,
+            $deferredTools ?? $this->deferredTools,
         );
     }
 }

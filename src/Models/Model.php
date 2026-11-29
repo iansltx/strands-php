@@ -238,6 +238,9 @@ abstract class Model
 
         return ModelInfo::merge(
             $base,
+            new ModelInfo(new ModelCapabilities(
+                deferredToolLoading: $base->capabilities->deferredToolLoading === 'unsupported' ? 'unsupported' : 'stubs',
+            )),
             new ModelInfo($this->providerCapabilities($base)),
             $override instanceof ModelInfo ? $override : null,
         );
@@ -358,6 +361,16 @@ abstract class Model
         array $messages,
         ?StreamOptions $options = null,
     ): Generator {
+        $deferral = $options !== null && $options->deferredTools !== []
+            ? $this->modelInfo()->capabilities->deferredToolLoading : null;
+        $messages = ToolReferences::render(
+            $messages,
+            $options->toolSpecs ?? [],
+            $deferral === 'native' ? $options->deferredTools : [],
+        );
+        if ($options !== null && $deferral === 'stubs') {
+            $options = ToolReferences::unopenedSpecs($options, hint: true);
+        }
         $messageRole = null;
         $contentBlocks = [];
         $accumulatedText = "";
