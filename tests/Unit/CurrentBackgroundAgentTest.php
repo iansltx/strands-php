@@ -83,7 +83,7 @@ final class CurrentBackgroundAgentTest extends TestCase
         $result = $agent->invoke('start');
 
         self::assertSame(['slow started', 'fast finished', 'slow finished'], $history);
-        self::assertSame(['slow', 'fast'], $seenByMiddleware);
+        self::assertEqualsCanonicalizing(['slow', 'fast'], $seenByMiddleware);
         self::assertSame([
             ['fast', ['text' => 'foreground answer']], ['slow', ['text' => 'background answer']],
         ], $settled);

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Strands\Agent;
 
+use Amp\Cancellation;
+use Amp\CancelledException;
 use Generator;
 use Strands\BackgroundTasks\BackgroundTasks;
 use Strands\BackgroundTasks\BackgroundTasksConfig;
@@ -67,6 +69,9 @@ use Strands\Models\StructuredOutputRequest;
 use Strands\Models\StructuredOutputSchema;
 use Strands\Models\StructuredOutputValidationResult;
 use Strands\Plugins\PluginRegistry;
+use Strands\Runtime\AmpCancellationSignal;
+use Strands\Runtime\CancellationBridge;
+use Strands\Runtime\CancellationScope;
 use Strands\Sandbox\NotASandboxLocalEnvironment;
 use Strands\Sandbox\Sandbox;
 use Strands\Support\Json;
@@ -263,7 +268,7 @@ final class Agent implements AgentBase, LocalAgent
             ($config->displayOutput
                 ? new PrintingCallbackHandler()
                 : new NullCallbackHandler());
-        $this->toolExecutor = $config->toolExecutor ?? new SequentialToolExecutor();
+        $this->toolExecutor = $config->toolExecutor ?? new ConcurrentToolExecutor();
         $this->interruptState = new InterruptState();
 
         if ($config->sessionManager instanceof LifecycleSessionManager) {
@@ -789,7 +794,6 @@ final class Agent implements AgentBase, LocalAgent
             }
         } catch (\Throwable $exception) {
             $error = $exception;
-            throw $exception;
         } finally {
             try {
                 if (!$this->invocationCleanupDispatched) {
@@ -818,6 +822,8 @@ final class Agent implements AgentBase, LocalAgent
                 $this->leaveInvocation($frame);
             }
         }
+
+        throw $error;
     }
 
     /**
@@ -946,7 +952,6 @@ final class Agent implements AgentBase, LocalAgent
             return $result;
         } catch (\Throwable $exception) {
             $error = $exception;
-            throw $exception;
         } finally {
             try {
                 if (!$this->invocationCleanupDispatched) {
@@ -975,6 +980,8 @@ final class Agent implements AgentBase, LocalAgent
                 $this->leaveInvocation($frame);
             }
         }
+
+        throw $error;
     }
 
     private function emit(object $event): object
@@ -1735,7 +1742,6 @@ final class Agent implements AgentBase, LocalAgent
             options: $pendingInvocation->options,
             structuredOutputRequest: $pendingInvocation->structuredOutputRequest,
             iteration: $pendingInvocation->iteration,
-            lastMessage: $pendingInvocation->lastMessage ?? $assistantMessage,
             structuredOutput: $pendingInvocation->structuredOutput,
             toolResults: $pendingInvocation->toolResults,
             structuredOutputRetry: $pendingInvocation->structuredOutputRetry,
@@ -2274,7 +2280,6 @@ final class Agent implements AgentBase, LocalAgent
                 options: $options,
                 structuredOutputRequest: $structuredOutputRequest,
                 iteration: $iteration,
-                lastMessage: $lastMessage,
                 structuredOutput: $structuredOutput,
                 structuredOutputRetry: $structuredOutputRetry,
             );
@@ -2382,12 +2387,10 @@ final class Agent implements AgentBase, LocalAgent
         ?InvokeOptions $options,
         ?StructuredOutputRequest $structuredOutputRequest,
         int $iteration,
-        Message $lastMessage,
         mixed $structuredOutput,
         array $toolResults = [],
         bool $structuredOutputRetry = false,
     ): Generator {
-        unset($lastMessage);
         $this->toolBatchSkipped = false;
 
         $beforeTools = new BeforeToolsEvent($this, $assistantMessage, $invocationState);
@@ -2413,22 +2416,42 @@ final class Agent implements AgentBase, LocalAgent
         }
 
         $completedResults = $toolResults;
-        $execute = function (
-            ToolUseBlock $toolUse,
+        $pendingInterrupts = [];
+        $parallelTools = count($toolUses) > 1 && $this->toolExecutor instanceof ConcurrentToolExecutor;
+        $interruptResult = function (
             int $index,
-            array $completedToolResults,
+            InterruptException $error
         ) use (
             $assistantMessage,
-            $toolUses,
+            $invocationState,
+            $structuredOutput,
+            &$pendingInterrupts,
+        ): AgentResult {
+            $pendingInterrupts[$index] = $error->interrupts;
+
+            return new AgentResult(
+                lastMessage: $assistantMessage,
+                stopReason: StopReason::Interrupt,
+                messages: $this->messages,
+                invocationState: $invocationState->all(),
+                structuredOutput: $structuredOutput,
+                interrupts: $error->interrupts,
+                metrics: $this->eventLoopMetrics,
+                invocationContext: $this->activeInvocationContext,
+            );
+        };
+        $execute = function (
+            ToolUseBlock $toolUse,
+            int $index
+        ) use (
             $registry,
             $invocationState,
-            $options,
-            $structuredOutputRequest,
-            $iteration,
-            $structuredOutput,
-            $structuredOutputRetry,
+            $interruptResult,
+            $parallelTools,
             &$completedResults,
         ): Generator {
+            $toolScope = $parallelTools ? CancellationScope::current() : null;
+            $toolSignal = $toolScope === null ? null : new AmpCancellationSignal($toolScope);
             while (true) {
                 if ($this->isCancelled()) {
                     $result = new ToolResultBlock($toolUse->toolUseId, 'error', [new TextBlock('Tool execution cancelled')]);
@@ -2443,55 +2466,39 @@ final class Agent implements AgentBase, LocalAgent
                     $toolUse,
                     $selectedTool,
                     $invocationState,
+                    cancellationSignal: $toolSignal,
                 );
                 $beforeToolStartedAt = $this->eventLoopMetrics->now();
-                $interrupts = $this->hooks->dispatch($beforeToolCall);
+                $interrupts = $this->dispatchToolCallHooks($beforeToolCall, $toolScope);
                 if ($interrupts !== []) {
-                    $this->registerInterrupts(
-                        $interrupts,
-                        new PendingInvocation(
-                            stage: 'before_tool_call',
-                            snapshot: $this->captureSnapshot(),
-                            options: $options,
-                            invocationState: $invocationState->all(),
-                            iteration: $iteration,
-                            structuredOutputRequest: $structuredOutputRequest,
-                            lastMessage: $assistantMessage,
-                            structuredOutput: $structuredOutput,
-                            toolResults: array_values($completedToolResults),
-                            remainingToolUses: array_values(array_slice($toolUses, $index)),
-                            invocationContext: $this->activeInvocationContext,
-                            structuredOutputRetry: $structuredOutputRetry,
-                        ),
-                    );
+                    $error = new InterruptException($interrupts[0], array_slice($interrupts, 1));
+                    $interrupted = $interruptResult($index, $error);
                     $this->closeInterruptedToolAttempt(
                         $toolUse,
                         $selectedTool,
                         $invocationState,
-                        new InterruptException($interrupts[0]),
+                        $error,
                         $beforeToolStartedAt,
+                        cancellation: $toolScope,
                     );
-                    yield $this->interruptEvent();
 
-                    return new AgentResult(
-                        lastMessage: $assistantMessage,
-                        stopReason: StopReason::Interrupt,
-                        messages: $this->messages,
-                        invocationState: $invocationState->all(),
-                        structuredOutput: $structuredOutput,
-                        interrupts: $this->interruptState->unanswered(),
-                        metrics: $this->eventLoopMetrics,
-                        invocationContext: $this->activeInvocationContext,
-                    );
+                    return $interrupted;
                 }
 
                 $effectiveToolUse = $beforeToolCall->toolUse;
-                $effectiveTool = $beforeToolCall->selectedTool;
-                if (!$effectiveTool instanceof Tool) {
-                    $effectiveTool = $effectiveToolUse->name !== $toolUse->name
-                        ? $registry->get($effectiveToolUse->name)
-                        : $selectedTool;
+                if ($effectiveToolUse->toolUseId !== $toolUse->toolUseId) {
+                    $effectiveToolUse = new ToolUseBlock(
+                        $effectiveToolUse->name,
+                        $toolUse->toolUseId,
+                        $effectiveToolUse->input,
+                        $effectiveToolUse->reasoningSignature,
+                    );
                 }
+                $effectiveTool = $beforeToolCall->selectedTool;
+                if ($effectiveToolUse->name !== $toolUse->name && ($effectiveTool === null || $effectiveTool === $selectedTool)) {
+                    $effectiveTool = $registry->get($effectiveToolUse->name);
+                }
+                $effectiveTool ??= $effectiveToolUse->name === $toolUse->name ? $selectedTool : null;
 
                 $cancel = $beforeToolCall->cancel !== false
                     ? $beforeToolCall->cancel
@@ -2534,26 +2541,21 @@ final class Agent implements AgentBase, LocalAgent
                     } elseif ($route?->error !== null) {
                         $result = new ToolResultBlock($effectiveToolUse->toolUseId, 'error', [new TextBlock($route->error)]);
                     } else {
-                        $result = yield from $this->invokeResolvedTool($effectiveToolUse, $effectiveTool, $invocationState);
+                        $result = yield from $this->invokeResolvedTool(
+                            $effectiveToolUse,
+                            $effectiveTool,
+                            $invocationState,
+                            foregroundCancellation: $toolSignal,
+                        );
                     }
+                } catch (CancelledException $error) {
+                    if (!$this->isCancelled()) {
+                        throw $error;
+                    }
+                    $cancelMessage = 'Tool execution cancelled';
+                    $result = new ToolResultBlock($effectiveToolUse->toolUseId, 'error', [new TextBlock($cancelMessage)], $error);
                 } catch (InterruptException $exception) {
-                    $this->registerInterrupts(
-                        $exception->interrupts,
-                        new PendingInvocation(
-                            stage: 'before_tool_call',
-                            snapshot: $this->captureSnapshot(),
-                            options: $options,
-                            invocationState: $invocationState->all(),
-                            iteration: $iteration,
-                            structuredOutputRequest: $structuredOutputRequest,
-                            lastMessage: $assistantMessage,
-                            structuredOutput: $structuredOutput,
-                            toolResults: array_values($completedToolResults),
-                            remainingToolUses: array_values(array_slice($toolUses, $index)),
-                            invocationContext: $this->activeInvocationContext,
-                            structuredOutputRetry: $structuredOutputRetry,
-                        ),
-                    );
+                    $interrupted = $interruptResult($index, $exception);
                     $this->closeInterruptedToolAttempt(
                         $effectiveToolUse,
                         $effectiveTool,
@@ -2561,19 +2563,10 @@ final class Agent implements AgentBase, LocalAgent
                         $exception,
                         $toolStartedAt,
                         $toolTrace,
+                        $toolScope,
                     );
-                    yield $this->interruptEvent();
 
-                    return new AgentResult(
-                        lastMessage: $assistantMessage,
-                        stopReason: StopReason::Interrupt,
-                        messages: $this->messages,
-                        invocationState: $invocationState->all(),
-                        structuredOutput: $structuredOutput,
-                        interrupts: $this->interruptState->unanswered(),
-                        metrics: $this->eventLoopMetrics,
-                        invocationContext: $this->activeInvocationContext,
-                    );
+                    return $interrupted;
                 }
 
                 $afterToolCall = new AfterToolCallEvent(
@@ -2586,12 +2579,15 @@ final class Agent implements AgentBase, LocalAgent
                     $cancelMessage,
                     $cancel !== false ? null : $this->eventLoopMetrics->now() - $toolStartedAt,
                 );
-                $afterToolInterrupts = $this->hooks->dispatch($afterToolCall);
+                $afterToolInterrupts = $this->dispatchToolCallHooks($afterToolCall, $toolScope);
                 $this->assertNoUnexpectedInterrupts(
                     $afterToolInterrupts,
                     'afterToolCall',
                 );
                 $result = $afterToolCall->result;
+                if ($result->toolUseId !== $toolUse->toolUseId) {
+                    $result = new ToolResultBlock($toolUse->toolUseId, $result->status, $result->content, $result->error);
+                }
                 $this->eventLoopMetrics->addToolUsage(
                     $effectiveToolUse,
                     $this->eventLoopMetrics->now() - $toolStartedAt,
@@ -2612,6 +2608,7 @@ final class Agent implements AgentBase, LocalAgent
             }
         };
 
+        $results = null;
         try {
             if ($beforeTools->cancel !== false || $this->isCancelled()) {
                 $this->toolBatchSkipped = $this->isCancelled();
@@ -2624,29 +2621,60 @@ final class Agent implements AgentBase, LocalAgent
                     yield new AgentEvent('toolResult', $result->toArray());
                 }
                 $results = $completedResults;
+            } elseif ($this->toolExecutor instanceof ConcurrentToolExecutor) {
+                $results = yield from $this->toolExecutor->execute($toolUses, $toolResults, $execute, $this->currentCancellationSignal());
             } else {
                 $results = yield from $this->toolExecutor->execute($toolUses, $toolResults, $execute);
             }
         } finally {
-            $afterTools = new AfterToolsEvent($this, new Message(Role::User, $completedResults), $invocationState);
-            $afterInterrupts = $this->hooks->dispatch($afterTools);
-            $this->assertNoUnexpectedInterrupts($afterInterrupts, 'afterTools');
+            $orderedResults = self::orderToolResults($assistantMessage, is_array($results) ? $results : $completedResults);
+            $afterTools = new AfterToolsEvent($this, new Message(Role::User, $orderedResults), $invocationState);
+            ksort($pendingInterrupts);
+            $interrupts = array_merge(...$pendingInterrupts) ?: ($results instanceof AgentResult ? $results->interrupts : []);
+            try {
+                $afterInterrupts = $this->hooks->dispatch($afterTools);
+                $this->assertNoUnexpectedInterrupts($afterInterrupts, 'afterTools');
+            } finally {
+                if ($interrupts !== []) {
+                    $completedIds = array_fill_keys(array_column($orderedResults, 'toolUseId'), true);
+                    $remaining = array_values(array_filter(
+                        $toolUses,
+                        static fn (ToolUseBlock $toolUse): bool => !isset($completedIds[$toolUse->toolUseId]),
+                    ));
+                    $this->registerInterrupts($interrupts, new PendingInvocation(
+                        stage: 'before_tool_call',
+                        snapshot: $this->captureSnapshot(),
+                        options: $options,
+                        invocationState: $invocationState->all(),
+                        iteration: $iteration,
+                        structuredOutputRequest: $structuredOutputRequest,
+                        lastMessage: $assistantMessage,
+                        structuredOutput: $structuredOutput,
+                        toolResults: $orderedResults,
+                        remainingToolUses: $remaining,
+                        invocationContext: $this->activeInvocationContext,
+                        structuredOutputRetry: $structuredOutputRetry,
+                    ));
+                }
+            }
         }
 
-        if ($results instanceof AgentResult) {
+        if ($interrupts !== [] || $results instanceof AgentResult) {
+            yield $this->interruptEvent();
+
             return $this->finalizeResult($assistantMessage, StopReason::Interrupt, $invocationState, $structuredOutput);
         }
 
         if (
             $structuredOutputRequest !== null && !$this->isCancelled()
             && $this->structuredOutputToolIds($assistantMessage) !== []
-            && $this->structuredOutputMessage($assistantMessage, $results) === null
+            && $this->structuredOutputMessage($assistantMessage, $orderedResults) === null
         ) {
             $this->activeInvocationContext?->recordStructuredOutputFailure();
         }
 
         if ($afterTools->endTurn !== false && $afterTools->endTurn !== []) {
-            yield $this->appendMessageEvent(new Message(Role::User, $results), $invocationState);
+            yield $this->appendMessageEvent(new Message(Role::User, $orderedResults), $invocationState);
             $endTurn = $afterTools->endTurn;
             $finalMessage = Message::assistant($endTurn === true ? 'Turn ended early by hook after tool execution' : $endTurn);
             yield $this->appendMessageEvent($finalMessage, $invocationState);
@@ -2654,7 +2682,38 @@ final class Agent implements AgentBase, LocalAgent
             return $this->finalizeResult($finalMessage, StopReason::EndTurn, $invocationState, $structuredOutput);
         }
 
+        return $orderedResults;
+    }
+
+    /**
+     * @param list<ToolResultBlock> $results
+     * @return list<ToolResultBlock>
+     */
+    private static function orderToolResults(Message $assistantMessage, array $results): array
+    {
+        $positions = array_flip(array_column($assistantMessage->toolUses(), 'toolUseId'));
+        usort($results, static fn (ToolResultBlock $left, ToolResultBlock $right): int =>
+            ($positions[$left->toolUseId] ?? PHP_INT_MAX) <=> ($positions[$right->toolUseId] ?? PHP_INT_MAX));
+
         return $results;
+    }
+
+    /** @return list<Interrupt> */
+    private function dispatchToolCallHooks(BeforeToolCallEvent|AfterToolCallEvent $event, ?Cancellation $scope): array
+    {
+        $bridge = $scope === null && $this->invocationCancellation !== null && $this->toolExecutor instanceof ConcurrentToolExecutor
+            ? new CancellationBridge($this->invocationCancellation) : null;
+        try {
+            return $this->hooks->dispatch($event, $scope ?? $bridge?->cancellation());
+        } catch (CancelledException $error) {
+            if (!$this->isCancelled()) {
+                throw $error;
+            }
+
+            return [];
+        } finally {
+            $bridge?->close();
+        }
     }
 
     private function closeInterruptedToolAttempt(
@@ -2664,13 +2723,14 @@ final class Agent implements AgentBase, LocalAgent
         InterruptException $exception,
         float $startedAt,
         ?Trace $trace = null,
+        ?Cancellation $cancellation = null,
     ): void {
         $duration = $this->eventLoopMetrics->now() - $startedAt;
         $trace ??= new Trace(sprintf('Tool %s', $toolUse->name), startTime: $startedAt);
         // Pair the attempt's hooks before suspension, but never publish this placeholder
         // as a completed result or honor retry: the pending tool must still resume.
         try {
-            $interrupts = $this->hooks->dispatch(new AfterToolCallEvent(
+            $interrupts = $this->dispatchToolCallHooks(new AfterToolCallEvent(
                 $this,
                 $toolUse,
                 new ToolResultBlock($toolUse->toolUseId, 'error', [], $exception),
@@ -2678,7 +2738,7 @@ final class Agent implements AgentBase, LocalAgent
                 $invocationState,
                 error: $exception,
                 duration: $duration,
-            ));
+            ), $cancellation);
             $this->assertNoUnexpectedInterrupts($interrupts, 'afterToolCall');
         } finally {
             $this->eventLoopMetrics->addToolUsage($toolUse, $duration, $trace, false);
@@ -2696,10 +2756,11 @@ final class Agent implements AgentBase, LocalAgent
         ?TaskExecution $task = null,
         ?ToolContext $nested = null,
         ?\Closure $allowNestedTool = null,
+        ?CancellationSignal $foregroundCancellation = null,
     ): Generator {
         $interruptState = $task->interruptState ?? $nested->interruptState
             ?? ($nested === null ? $this->interruptState : new InterruptState());
-        $cancelSignal = $task ?? $nested->cancellationSignal ?? $this->currentCancellationSignal();
+        $cancelSignal = $task ?? $nested->cancellationSignal ?? $foregroundCancellation ?? $this->currentCancellationSignal();
         $invocationContext = $task !== null ? $task->invocationContext : ($nested === null ? $this->activeInvocationContext : $nested->invocationContext);
         $terminal = function (mixed $context) use ($interruptState, $cancelSignal, $invocationContext, $task, $allowNestedTool): Generator {
             if (!$context instanceof ExecuteToolContext) {

@@ -12,6 +12,7 @@ use Strands\Agent\Agent;
 use Strands\Agent\AgentConfig;
 use Strands\Agent\CancellationToken;
 use Strands\Agent\InvokeOptions;
+use Strands\Agent\SequentialToolExecutor;
 use Strands\Hooks\AfterInvocationEvent;
 use Strands\Hooks\AfterToolCallEvent;
 use Strands\Hooks\BeforeToolCallEvent;
@@ -83,7 +84,7 @@ final class UpstreamAgentCancellationTest extends TestCase
             self::assertTrue($context->cancellationSignal->isCancelled());
             return 'cancelled';
         });
-        $agent = new Agent(new AgentConfig(new ScriptedModel([$batch]), tools: [$tool]));
+        $agent = new Agent(new AgentConfig(new ScriptedModel([$batch]), tools: [$tool], toolExecutor: new SequentialToolExecutor()));
         $result = $agent->invoke('work');
         self::assertSame(StopReason::Cancelled, $result->stopReason);
         self::assertSame(1, $calls);

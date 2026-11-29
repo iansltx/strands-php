@@ -19,6 +19,8 @@ use Strands\Messages\ContentBlock;
 use Strands\Messages\JsonBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\Runtime\CancellationBridge;
+use Strands\Runtime\CancellationScope;
 
 final readonly class FunctionTool implements Tool
 {
@@ -138,7 +140,13 @@ final readonly class FunctionTool implements Tool
         try {
             $result = ($this->handler)($input, $context);
             if ($result instanceof Future) {
-                $result = $result->await();
+                $scope = CancellationScope::current();
+                $bridge = $scope === null && $context->cancellationSignal !== null ? new CancellationBridge($context->cancellationSignal) : null;
+                try {
+                    $result = $result->await($scope ?? $bridge?->cancellation());
+                } finally {
+                    $bridge?->close();
+                }
             }
             if ($result instanceof Generator) {
                 $return = yield from $result;

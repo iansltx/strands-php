@@ -14,6 +14,7 @@ use Strands\Agent\AgentResult;
 use Strands\Agent\CancellationToken;
 use Strands\Agent\ConcurrentInvocationMode;
 use Strands\Agent\InvokeOptions;
+use Strands\Agent\SequentialToolExecutor;
 use Strands\Agent\StateStore;
 use Strands\Hooks\AfterInvocationEvent;
 use Strands\Hooks\AfterModelCallEvent;
@@ -231,7 +232,7 @@ final class CurrentAgentStopTest extends TestCase
         $agent = new Agent(new AgentConfig(new ScriptedModel([self::batch(
             ['finish', 'one', '{"message":"first"}'],
             ['finish', 'two', '{"message":"second"}'],
-        )]), tools: [$finish]));
+        )]), tools: [$finish], toolExecutor: new SequentialToolExecutor()));
         $result = $agent->invoke('go');
         self::assertSame('second', $result->text());
         self::assertFalse($result->cancelSignalSet);
@@ -251,7 +252,7 @@ final class CurrentAgentStopTest extends TestCase
             ['stop', 'one', '{"message":"cooperative message"}'],
             ['abort', 'two', '{}'],
             ['abort', 'three', '{}'],
-        )]), tools: [new StopTool(), $abort]));
+        )]), tools: [new StopTool(), $abort], toolExecutor: new SequentialToolExecutor()));
         $agent->addHook(AfterToolCallEvent::class, static function (object $event): void {
             self::assertInstanceOf(AfterToolCallEvent::class, $event);
             $event->retry = $event->toolUse->name === 'abort';

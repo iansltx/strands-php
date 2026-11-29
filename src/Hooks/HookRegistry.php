@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Strands\Hooks;
 
+use Amp\Cancellation;
 use Amp\Future;
 use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
@@ -68,14 +69,14 @@ final class HookRegistry
     }
 
     /** @return list<Interrupt> */
-    public function dispatch(object $event): array
+    public function dispatch(object $event, ?Cancellation $cancellation = null): array
     {
         $interrupts = [];
         foreach ($this->callbacksFor($event) as $callback) {
             try {
                 $result = $callback($event);
                 if ($result instanceof Future) {
-                    $result->await();
+                    $result->await($cancellation);
                 }
             } catch (InterruptException $exception) {
                 $names = array_column($interrupts, null, 'name');
