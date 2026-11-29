@@ -127,6 +127,7 @@ final class OllamaModel extends Model
         array $messages,
         ?StreamOptions $options,
     ): array {
+        $messages = ModelRequest::withoutUnknownContent($messages);
         $formatted = [];
         if (is_string($options?->systemPrompt)) {
             $formatted[] = [

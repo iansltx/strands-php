@@ -219,11 +219,13 @@ final class OpenAIResponsesModel extends Model
         $explicitCache = false;
         $input = [];
         if (!$nativeInput) {
+            $trailing = max(0, $options->dynamicTrailingBlocks ?? 0);
+            $messages = ModelRequest::withoutUnknownContent($messages, $trailing);
             if ($cachePoints && $cache->messagesTtl !== false) {
                 [$input, $explicitCache] = $this->formatCacheableMessages(
                     $messages,
                     $modelId,
-                    max(0, $options->dynamicTrailingBlocks ?? 0),
+                    $trailing,
                     $cache->messagesTtl,
                 );
             } else {

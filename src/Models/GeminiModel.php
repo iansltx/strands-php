@@ -235,7 +235,7 @@ final class GeminiModel extends Model
     {
         $contents = [];
         $toolNames = [];
-        foreach ($messages as $message) {
+        foreach (ModelRequest::withoutUnknownContent($messages) as $message) {
             $parts = [];
             foreach ($message->content as $block) {
                 if ($block instanceof ToolUseBlock) {

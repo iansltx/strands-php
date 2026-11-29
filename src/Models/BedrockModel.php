@@ -855,6 +855,7 @@ final class BedrockModel extends Model
      */
     private function formatMessages(array $messages, int $dynamicTrailingBlocks = 0, int $systemCachePoints = 0): array
     {
+        $messages = ModelRequest::withoutUnknownContent($messages, $dynamicTrailingBlocks);
         $formatted = [];
         $lastUserTextIndex = $this->guardrailLatestMessage()
             ? $this->findLastUserTextMessageIndex($messages)

@@ -60,10 +60,10 @@ final readonly class SessionMessage implements \JsonSerializable
             $data["redact_message"] ?? ($data["redactMessage"] ?? null);
 
         return new self(
-            message: self::messageArray($message),
+            message: Message::fromSavedArray(self::messageArray($message)),
             messageId: (int) ($data["message_id"] ?? ($data["messageId"] ?? 0)),
             redactMessage: is_array($redactMessage)
-                ? self::messageArray($redactMessage)
+                ? Message::fromSavedArray(self::messageArray($redactMessage))
                 : null,
             createdAt: self::stringOrNull(
                 $data["created_at"] ?? ($data["createdAt"] ?? null),
@@ -171,7 +171,7 @@ final readonly class SessionMessage implements \JsonSerializable
             $normalized["metadata"] = $metadata;
         }
 
-        $trackingId = $message['tracking_id'] ?? ($message['id'] ?? null);
+        $trackingId = $message['tracking_id'] ?? $message['trackingId'] ?? $message['id'] ?? null;
         if (is_string($trackingId)) {
             $normalized['tracking_id'] = $trackingId;
         }

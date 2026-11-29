@@ -196,7 +196,7 @@ final class SummarizingConversationManager implements ConversationManager
         if (is_array($summaryMessage)) {
             /** @var array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>} $message */
             $message = $summaryMessage;
-            $this->summaryMessage = Message::fromArray($message);
+            $this->summaryMessage = Message::fromSavedArray($message);
         } elseif ($this->summary !== null) {
             $this->summaryMessage = $this->messageFromSummaryText(
                 $this->summary,

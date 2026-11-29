@@ -90,19 +90,30 @@ final readonly class Message implements \JsonSerializable
         return $this->toArray();
     }
 
-    /** @param array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string, id?: string} $data */
+    /** @param array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string, trackingId?: string, id?: string} $data */
     public static function fromArray(array $data): self
+    {
+        return self::hydrate($data, null);
+    }
+
+    /** @param array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string, trackingId?: string, id?: string} $data */
+    public static function fromSavedArray(array $data, bool $warn = true): self
+    {
+        return self::hydrate($data, $warn);
+    }
+
+    /** @param array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string, trackingId?: string, id?: string} $data */
+    private static function hydrate(array $data, ?bool $warn): self
     {
         return new self(
             role: Role::from($data["role"]),
             content: array_map(
-                static fn(
-                    array $block,
-                ): ContentBlock => ContentBlockFactory::fromArray($block),
+                $warn === null ? ContentBlockFactory::fromArray(...) : static fn (array $block): ContentBlock =>
+                    ContentBlockFactory::fromSavedArray($block, $warn),
                 $data["content"],
             ),
             metadata: $data["metadata"] ?? null,
-            trackingId: $data["tracking_id"] ?? ($data["id"] ?? null),
+            trackingId: $data["tracking_id"] ?? $data['trackingId'] ?? $data['id'] ?? null,
         );
     }
 

@@ -143,7 +143,7 @@ final readonly class PendingInvocation
             invocationState: self::optionalArray($data['invocationState'] ?? null) ?? [],
             iteration: $iteration,
             structuredOutputRequest: $request === null ? null : self::restoreRequest($request),
-            lastMessage: $lastMessage === null ? null : Message::fromArray($lastMessage),
+            lastMessage: $lastMessage === null ? null : Message::fromSavedArray($lastMessage),
             structuredOutput: $data['structuredOutput'] ?? null,
             toolResults: self::restoreToolBlocks($data['toolResults'] ?? [], ToolResultBlock::class),
             remainingToolUses: self::restoreToolBlocks($data['remainingToolUses'] ?? [], ToolUseBlock::class),
@@ -233,7 +233,7 @@ final readonly class PendingInvocation
             return $input;
         }
         if (is_array($input) && array_is_list($input)) {
-            return array_map(static fn (mixed $block): ContentBlock => ContentBlockFactory::fromArray(
+            return array_map(static fn (mixed $block): ContentBlock => ContentBlockFactory::fromSavedArray(
                 self::optionalArray($block) ?? throw new SnapshotException('Invalid pending invocation content.'),
             ), $input);
         }

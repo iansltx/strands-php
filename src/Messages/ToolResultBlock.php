@@ -47,12 +47,25 @@ final readonly class ToolResultBlock implements ContentBlock
     /** @param array{toolResult: array<string, mixed>} $data */
     public static function fromArray(array $data): self
     {
+        return self::hydrate($data, null);
+    }
+
+    /** @param array{toolResult: array<string, mixed>} $data */
+    public static function fromSavedArray(array $data, bool $warn = true): self
+    {
+        return self::hydrate($data, $warn);
+    }
+
+    /** @param array{toolResult: array<string, mixed>} $data */
+    private static function hydrate(array $data, ?bool $warn): self
+    {
         $toolResult = $data['toolResult'];
         $content = [];
         foreach (($toolResult['content'] ?? []) as $blockData) {
             if (is_array($blockData)) {
                 /** @var array<string, mixed> $blockData */
-                $content[] = ContentBlockFactory::fromArray($blockData);
+                $content[] = $warn === null ? ContentBlockFactory::fromArray($blockData)
+                    : ContentBlockFactory::fromSavedArray($blockData, $warn);
             }
         }
 

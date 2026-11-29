@@ -698,6 +698,7 @@ final class AnthropicModel extends Model
      */
     private function formatMessages(array $messages, int $dynamicTrailingBlocks, bool $currentApi): array
     {
+        $messages = ModelRequest::withoutUnknownContent($messages, $dynamicTrailingBlocks);
         if ($this->supportsCompaction()) {
             $messages = AnthropicCompaction::fromLatest($messages);
         }

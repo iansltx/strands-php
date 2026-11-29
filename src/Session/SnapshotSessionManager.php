@@ -761,11 +761,7 @@ final class SnapshotSessionManager implements LifecycleSessionManager, MultiAgen
     private function decode(string $data): Snapshot
     {
         try {
-            $decoded = SessionCodec::decode(Json::decodeObject($data));
-            if (!is_array($decoded)) {
-                throw new SnapshotException('Snapshot payload must be an object.');
-            }
-            return Snapshot::fromArray($decoded);
+            return Snapshot::fromArray(SessionCodec::decodeSavedJson($data));
         } catch (\Throwable $exception) {
             throw new SnapshotException('Invalid stored session snapshot.', 0, $exception);
         }

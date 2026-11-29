@@ -423,7 +423,7 @@ final readonly class FileSessionManager implements
             );
         }
 
-        return Snapshot::fromArray(Json::decodeObject($contents));
+        return Snapshot::fromArray(SessionCodec::decodeSavedJson($contents));
     }
 
     /** @return list<string> */
@@ -607,7 +607,7 @@ final readonly class FileSessionManager implements
             );
         }
 
-        return Json::decodeObject($contents);
+        return SessionCodec::decodeSavedJson($contents);
     }
 
     private function ensureDirectory(string $directory): void

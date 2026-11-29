@@ -15,6 +15,7 @@ use Strands\Messages\Role;
 use Strands\Messages\SummaryBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
+use Strands\Messages\UnknownBlock;
 use Strands\Messages\VideoBlock;
 use Strands\Support\Media;
 
@@ -38,6 +39,7 @@ final class ModelRequest
      */
     public static function prepare(Model $model, array $messages, int &$dynamicTrailingBlocks = 0): array
     {
+        $messages = self::withoutUnknownContent($messages, $dynamicTrailingBlocks);
         $capabilities = null;
         $latestUser = null;
         for ($index = count($messages) - 1; $index >= 0; $index--) {
@@ -89,6 +91,54 @@ final class ModelRequest
         }
 
         return $messages;
+    }
+
+    /**
+     * @param list<Message> $messages
+     * @return list<Message>
+     */
+    public static function withoutUnknownContent(array $messages, int &$dynamicTrailingBlocks = 0): array
+    {
+        if ($dynamicTrailingBlocks > 0) {
+            foreach (array_reverse($messages) as $message) {
+                if ($message->role === Role::User) {
+                    $tail = array_slice($message->content, -$dynamicTrailingBlocks);
+                    $dynamicTrailingBlocks -= count(array_filter($tail, static fn (ContentBlock $block): bool => $block instanceof UnknownBlock));
+                    break;
+                }
+            }
+        }
+        foreach ($messages as $index => $message) {
+            $content = self::withoutUnknownBlocks($message->content);
+            if ($content !== $message->content) {
+                $messages[$index] = new Message($message->role, $content, $message->metadata, $message->trackingId);
+            }
+        }
+
+        return $messages;
+    }
+
+    /**
+     * @param list<ContentBlock> $blocks
+     * @return list<ContentBlock>
+     */
+    private static function withoutUnknownBlocks(array $blocks): array
+    {
+        $content = [];
+        foreach ($blocks as $block) {
+            if ($block instanceof UnknownBlock) {
+                continue;
+            }
+            if ($block instanceof ToolResultBlock) {
+                $items = self::withoutUnknownBlocks($block->content);
+                if ($items !== $block->content) {
+                    $block = new ToolResultBlock($block->toolUseId, $block->status, $items, $block->error);
+                }
+            }
+            $content[] = $block;
+        }
+
+        return $content === [] && $blocks !== [] ? [new TextBlock('[unsupported content omitted]')] : $content;
     }
 
     private static function mediaForModel(

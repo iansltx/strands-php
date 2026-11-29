@@ -78,7 +78,7 @@ final readonly class BackgroundTask implements \JsonSerializable
                 if (!is_array($block)) {
                     throw new \InvalidArgumentException('Invalid background task result content.');
                 }
-                $blocks[] = ContentBlockFactory::fromArray($block);
+                $blocks[] = ContentBlockFactory::fromSavedArray($block);
             }
         }
         $error = $data['error'] ?? null;

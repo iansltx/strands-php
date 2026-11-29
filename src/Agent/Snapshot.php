@@ -565,7 +565,7 @@ final readonly class Snapshot implements \JsonSerializable
                 continue;
             }
             /** @var array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>} $message */
-            $hydrated[] = Message::fromArray($message);
+            $hydrated[] = Message::fromSavedArray($message);
         }
 
         return $hydrated;

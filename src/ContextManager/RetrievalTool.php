@@ -229,7 +229,7 @@ final class RetrievalTool
             }
             try {
                 /** @var array<string, mixed> $value */
-                $entries[] = ContentBlockFactory::fromArray($value);
+                $entries[] = ContentBlockFactory::fromSavedArray($value);
             } catch (InvalidArgumentException | \ValueError) {
                 // Ignore older entries whose content type is unavailable.
             }
@@ -251,7 +251,7 @@ final class RetrievalTool
             }
             try {
                 /** @var array{role: string, content: list<array<string, mixed>>, metadata?: array<string, mixed>, tracking_id?: string} $value */
-                $messages[] = Message::fromArray($value);
+                $messages[] = Message::fromSavedArray($value);
             } catch (InvalidArgumentException | \ValueError | \TypeError) {
                 return [];
             }

@@ -6,8 +6,34 @@ namespace Strands\Messages;
 
 final class ContentBlockFactory
 {
+    private const array KEYS = [
+        'text', 'json', 'injected', 'summary', 'toolUse', 'toolResult', 'toolReference', 'reasoningContent',
+        'reasoning', 'cachePoint', 'guardContent', 'image', 'audio', 'video', 'document', 'citationsContent', 'citations',
+    ];
+
     /** @param array<string, mixed> $data */
     public static function fromArray(array $data): ContentBlock
+    {
+        return self::hydrate($data, null);
+    }
+
+    /** @param array<string, mixed> $data */
+    public static function fromSavedArray(array $data, bool $warn = true): ContentBlock
+    {
+        return self::hydrate($data, $warn);
+    }
+
+    /**
+     * @internal
+     * @param array<array-key, mixed> $data
+     */
+    public static function recognizes(array $data): bool
+    {
+        return array_intersect(self::KEYS, array_keys($data)) !== [];
+    }
+
+    /** @param array<string, mixed> $data */
+    private static function hydrate(array $data, ?bool $warn): ContentBlock
     {
         if (array_key_exists("text", $data)) {
             $offloaded = $data['offloaded'] ?? null;
@@ -56,7 +82,7 @@ final class ContentBlockFactory
 
         if (array_key_exists("toolResult", $data)) {
             /** @var array{toolResult: array<string, mixed>} $data */
-            return ToolResultBlock::fromArray($data);
+            return $warn === null ? ToolResultBlock::fromArray($data) : ToolResultBlock::fromSavedArray($data, $warn);
         }
 
         if (array_key_exists('toolReference', $data)) {
@@ -113,6 +139,13 @@ final class ContentBlockFactory
             return CitationsBlock::fromArray($data);
         }
 
-        throw new \InvalidArgumentException("Unknown content block data.");
+        if ($warn === null) {
+            throw new \InvalidArgumentException('Unknown content block data.');
+        }
+        if ($warn) {
+            error_log('Saved content block kept in history and omitted from model requests. Block keys: ' . implode(', ', array_keys($data)));
+        }
+
+        return new UnknownBlock($data);
     }
 }

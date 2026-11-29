@@ -167,6 +167,11 @@ class OpenAICompatibleModel extends Model
         array $messages,
         ?StreamOptions $options,
     ): array {
+        $trailing = $options === null ? 0 : $options->dynamicTrailingBlocks;
+        $messages = ModelRequest::withoutUnknownContent($messages, $trailing);
+        if ($options !== null && $trailing !== $options->dynamicTrailingBlocks) {
+            $options = $options->withDynamicTrailingBlocks($trailing);
+        }
         $body = Json::omitNull([
             "model" => $this->modelId(),
             "messages" => $this->formatMessages($messages, $options),

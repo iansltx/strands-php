@@ -889,7 +889,7 @@ final class Agent implements AgentBase, LocalAgent
         );
         $dynamicTrailingBlocks = $options->dynamicTrailingBlocks;
         $messages = ModelRequest::prepare($model, $messages, $dynamicTrailingBlocks);
-        if ($dynamicTrailingBlocks > $options->dynamicTrailingBlocks) {
+        if ($dynamicTrailingBlocks !== $options->dynamicTrailingBlocks) {
             $options = $options->withDynamicTrailingBlocks($dynamicTrailingBlocks);
         }
         $result = yield from (new CancellationAwareModelStream($model))->streamAggregated(

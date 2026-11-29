@@ -43,7 +43,7 @@ final readonly class OffloadedContent implements \JsonSerializable
         return array_map(
             static fn(
                 array $block,
-            ): ContentBlock => ContentBlockFactory::fromArray($block),
+            ): ContentBlock => ContentBlockFactory::fromSavedArray($block),
             $this->content,
         );
     }
