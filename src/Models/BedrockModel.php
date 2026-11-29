@@ -91,14 +91,7 @@ final class BedrockModel extends Model
         array $additionalConfig = [],
         #[\SensitiveParameter] ?string $apiKey = null,
     ) {
-        parent::__construct(
-            [
-                "modelId" => $modelId,
-                "useNativeTokenCount" =>
-                    $additionalConfig["useNativeTokenCount"] ??
-                    ($additionalConfig["use_native_token_count"] ?? true),
-            ] + $additionalConfig,
-        );
+        parent::__construct(['modelId' => $modelId] + $additionalConfig);
         $this->guardrail = self::resolveGuardrailConfig($this->config);
         $this->region = $this->validateRegion(AwsCredentialProvider::region($region, 'us-west-2'));
         if ($apiKey === null && $accessKeyId === null && $secretAccessKey === null) {
@@ -197,7 +190,7 @@ final class BedrockModel extends Model
             !$this->configBool(
                 "useNativeTokenCount",
                 "use_native_token_count",
-                true,
+                false,
             )
         ) {
             return parent::countTokens($messages, $options);
@@ -206,7 +199,7 @@ final class BedrockModel extends Model
         try {
             $body = Json::encode([
                 "input" => [
-                    "converse" => $this->formatRequest($messages, $options),
+                    "converse" => array_intersect_key($this->formatRequest($messages, $options), array_flip(['messages', 'system', 'toolConfig'])),
                 ],
             ]);
             $path =
@@ -219,10 +212,14 @@ final class BedrockModel extends Model
             ]);
             $data = Json::decodeObject((string) $response->getBody());
 
-            return (int) ($data["inputTokens"] ?? ($data["tokenCount"] ?? 0));
+            $count = $data['inputTokens'] ?? $data['tokenCount'] ?? null;
+            if (is_int($count) && $count >= 0) {
+                return $count;
+            }
         } catch (\Throwable) {
-            return parent::countTokens($messages, $options);
         }
+
+        return parent::countTokens($messages, $options);
     }
 
     /**

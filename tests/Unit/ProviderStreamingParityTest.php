@@ -17,6 +17,7 @@ use Strands\Models\AnthropicModel;
 use Strands\Models\BedrockModel;
 use Strands\Models\CacheConfig;
 use Strands\Models\GeminiModel;
+use Strands\Models\LlamaCppModel;
 use Strands\Models\OllamaModel;
 use Strands\Models\OpenAICompatibleModel;
 use Strands\Models\OpenAIModel;
@@ -292,28 +293,42 @@ final class ProviderStreamingParityTest extends TestCase
         self::assertSame("priority", $this->requestJson($history[0])["service_tier"]);
     }
 
-    public function testNativeCountTokenHooksUseProviderEndpoints(): void
+    public function testNativeTokenCountingRequiresOptInAndFallsBackOnProviderError(): void
     {
-        $anthropic = new AnthropicModel(
-            apiKey: "anthropic-key",
-            client: $this->mockClient([new Response(200, [], '{"input_tokens":42}')]),
-        );
-        self::assertSame(42, $anthropic->countTokens([Message::user("hi")]));
+        $history = [];
+        $client = $this->mockClient([
+            new Response(200, [], '{"input_tokens":42}'), new Response(400),
+            new Response(200, [], '{"totalTokens":7}'), new Response(400),
+            new Response(200, [], '{"inputTokens":9}'), new Response(400),
+            new Response(200, [], '{"input_tokens":13}'), new Response(400),
+            new Response(200, [], '{"tokens":[11,22,33]}'), new Response(400),
+        ], $history);
+        $models = [
+            [new AnthropicModel(apiKey: 'anthropic-key', client: $client), '/v1/messages/count_tokens', 42],
+            [new GeminiModel(apiKey: 'google-key', client: $client), '/v1beta/models/gemini-2.5-flash:countTokens', 7],
+            [new BedrockModel('anthropic.claude-test', region: 'us-west-2', client: $client, apiKey: 'test-key'), '/model/anthropic.claude-test/count-tokens', 9],
+            [new OpenAIResponsesModel(client: $client), '/v1/responses/input_tokens', 13],
+            [new LlamaCppModel(client: $client), '/tokenize', 3],
+        ];
+        $messages = [Message::user('Count input tokens.')];
+        foreach ($models as $index => [$model, $path, $count]) {
+            $estimated = $model->countTokens($messages);
+            self::assertGreaterThan(0, $estimated);
+            self::assertCount($index * 2, $history);
 
-        $gemini = new GeminiModel(
-            apiKey: "google-key",
-            client: $this->mockClient([new Response(200, [], '{"totalTokens":7}')]),
-        );
-        self::assertSame(7, $gemini->countTokens([Message::user("hi")]));
+            $model->updateConfig(['use_native_token_count' => true]);
+            self::assertSame($count, $model->countTokens($messages));
+            self::assertSame($estimated, $model->countTokens($messages));
+            self::assertSame($path, $history[$index * 2]['request']->getUri()->getPath());
 
-        $bedrock = new BedrockModel(
-            modelId: "anthropic.claude-test",
-            region: "us-west-2",
-            accessKeyId: "AKIAEXAMPLE",
-            secretAccessKey: "secret",
-            client: $this->mockClient([new Response(200, [], '{"inputTokens":9}')]),
-        );
-        self::assertSame(9, $bedrock->countTokens([Message::user("hi")]));
+            $model->updateConfig(['use_native_token_count' => false]);
+            self::assertSame($estimated, $model->countTokens($messages));
+        }
+        self::assertCount(10, $history);
+        self::assertSame(['model', 'messages'], array_keys($this->requestJson($history[0])));
+        self::assertSame(['messages'], array_keys($this->requestJson($history[4])['input']['converse']));
+        self::assertSame(['model', 'input'], array_keys($this->requestJson($history[6])));
+        self::assertSame(['messages'], array_keys($this->requestJson($history[8])));
     }
 
     /**

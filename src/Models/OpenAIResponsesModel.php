@@ -115,6 +115,28 @@ final class OpenAIResponsesModel extends Model
         return true;
     }
 
+    /** @param list<Message> $messages */
+    public function countTokens(array $messages, ?StreamOptions $options = null): int
+    {
+        if ($this->configBool('useNativeTokenCount', 'use_native_token_count')) {
+            try {
+                $body = array_intersect_key($this->responsesRequest($messages, $options), array_flip(['model', 'input', 'instructions', 'tools']));
+                $response = $this->client->request('POST', $this->requestPath . '/input_tokens', [
+                    'headers' => $this->requestHeaders(),
+                    'json' => $body,
+                ]);
+                $payload = Json::decodeObject((string) $response->getBody());
+                $count = $payload['input_tokens'] ?? null;
+                if (is_int($count) && $count >= 0) {
+                    return $count;
+                }
+            } catch (\Throwable) {
+            }
+        }
+
+        return parent::countTokens($messages, $options);
+    }
+
     protected function providerCapabilities(ModelInfo $known): ModelCapabilities
     {
         return new ModelCapabilities(
@@ -164,12 +186,7 @@ final class OpenAIResponsesModel extends Model
     /** @param array<string, mixed> $body */
     private function requestWithReasoningFallback(array $body): ResponseInterface
     {
-        $headers = ['Content-Type' => 'application/json'];
-        $token = $this->bearerToken();
-        if ($token !== null) {
-            $headers['Authorization'] = 'Bearer ' . $token;
-        }
-        $options = ['headers' => $headers, 'json' => $body];
+        $options = ['headers' => $this->requestHeaders(), 'json' => $body];
         if (($body['stream'] ?? false) === true) {
             $options['stream'] = true;
         }
@@ -196,6 +213,18 @@ final class OpenAIResponsesModel extends Model
 
             return $this->client->request('POST', $path, $options);
         }
+    }
+
+    /** @return array<string, string> */
+    private function requestHeaders(): array
+    {
+        $headers = ['Content-Type' => 'application/json'];
+        $token = $this->bearerToken();
+        if ($token !== null) {
+            $headers['Authorization'] = 'Bearer ' . $token;
+        }
+
+        return $headers;
     }
 
     /**
@@ -309,17 +338,6 @@ final class OpenAIResponsesModel extends Model
         }
 
         return array_replace($native, $extra);
-    }
-
-    private static function systemText(?StreamOptions $options): ?string
-    {
-        $system = $options?->systemPrompt;
-        if (!is_array($system)) {
-            return $system;
-        }
-        $text = array_filter($system, static fn (ContentBlock $block): bool => $block instanceof TextBlock);
-
-        return $text === [] ? null : implode('', array_map(static fn (TextBlock $block): string => $block->text, $text));
     }
 
     /**

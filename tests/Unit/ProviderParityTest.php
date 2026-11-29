@@ -9,18 +9,71 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\WithEnvironmentVariable;
 use PHPUnit\Framework\TestCase;
+use Strands\Harness\ModelResolver;
+use Strands\Messages\CachePointBlock;
 use Strands\Messages\Message;
+use Strands\Messages\TextBlock;
 use Strands\Models\LiteLLMModel;
 use Strands\Models\LlamaApiModel;
 use Strands\Models\LlamaCppModel;
 use Strands\Models\MistralModel;
 use Strands\Models\OllamaModel;
+use Strands\Models\OpenAIModel;
 use Strands\Models\SageMakerModel;
+use Strands\Models\StreamOptions;
 use Strands\Models\WriterModel;
+use Strands\Support\Json;
 
 final class ProviderParityTest extends TestCase
 {
+    /** @return iterable<string, array{string, array<string, mixed>, string}> */
+    public static function textSystemPromptProviders(): iterable
+    {
+        yield 'Chat Completions' => ['chat', ['choices' => [['message' => ['content' => 'ok']]]], 'first second'];
+        yield 'Gemini' => ['gemini', ['candidates' => [['content' => ['parts' => [['text' => 'ok']]]]]], 'first second'];
+        yield 'SageMaker' => ['sagemaker', ['generated_text' => 'ok'], "first \nsecond"];
+        yield 'Ollama' => ['ollama', ['message' => ['content' => 'ok']], "first \nsecond"];
+    }
+
+    /** @param array<string, mixed> $response */
+    #[DataProvider('textSystemPromptProviders')]
+    #[WithEnvironmentVariable('GOOGLE_API_KEY', 'test-key')]
+    public function testTextOnlyProvidersPreserveStructuredSystemPromptText(string $provider, array $response, string $text): void
+    {
+        $history = [];
+        $client = $this->mockClient([new Response(200, [], Json::encode($response))], $history);
+        $model = match ($provider) {
+            'chat' => new OpenAIModel(client: $client),
+            'gemini' => ModelResolver::resolve('google/gemini-3.5-flash', effort: 'low', client: $client),
+            'ollama' => new OllamaModel(client: $client),
+            'sagemaker' => new SageMakerModel(
+                'test-endpoint',
+                region: 'us-east-1',
+                accessKeyId: 'test-key',
+                secretAccessKey: 'test-secret',
+                client: $client,
+                additionalConfig: ['streaming' => false],
+            ),
+            default => throw new \InvalidArgumentException('Unknown test model.'),
+        };
+        $options = new StreamOptions(systemPrompt: [new TextBlock('first '), new CachePointBlock(), new TextBlock('second')]);
+        iterator_to_array($model->stream([Message::user('go')], $options), false);
+
+        $body = Json::decodeObject((string) $history[0]['request']->getBody());
+        if ($provider === 'gemini') {
+            self::assertSame(['parts' => [['text' => $text]]], $body['systemInstruction']);
+            self::assertSame(['thinkingLevel' => 'LOW'], $body['generationConfig']['thinkingConfig']);
+        } else {
+            self::assertSame(['role' => 'system', 'content' => $text], $body['messages'][0]);
+            if ($provider === 'sagemaker') {
+                self::assertSame($text, $body['system']);
+            }
+        }
+    }
+
     public function testOpenAICompatibleProvidersParseChatCompletions(): void
     {
         $history = [];

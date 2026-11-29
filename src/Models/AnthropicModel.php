@@ -73,14 +73,7 @@ final class AnthropicModel extends Model
         array $additionalConfig = [],
         ?BedrockInvokeModelConfig $bedrock = null,
     ) {
-        parent::__construct(
-            [
-                "modelId" => $modelId,
-                "useNativeTokenCount" =>
-                    $additionalConfig["useNativeTokenCount"] ??
-                    ($additionalConfig["use_native_token_count"] ?? true),
-            ] + $additionalConfig,
-        );
+        parent::__construct(['modelId' => $modelId] + $additionalConfig);
         if ($bedrock !== null) {
             if ($apiKey !== null) {
                 throw new ConfigurationException('Bedrock InvokeModel cannot use an Anthropic API key.');
@@ -250,7 +243,7 @@ final class AnthropicModel extends Model
             $this->bedrockClient !== null || !$this->configBool(
                 "useNativeTokenCount",
                 "use_native_token_count",
-                true,
+                false,
             )
         ) {
             return parent::countTokens($messages, $options);
@@ -258,14 +251,18 @@ final class AnthropicModel extends Model
 
         try {
             $body = $this->anthropicRequest($messages, $options, false, countOnly: true);
-            unset($body["max_tokens"], $body["stream"]);
+            $body = array_intersect_key($body, array_flip(['model', 'messages', 'tools', 'tool_choice', 'system', 'extra_headers']));
             $response = $this->sendRequest("/v1/messages/count_tokens", $body);
             $data = Json::decodeObject((string) $response->getBody());
 
-            return (int) ($data["input_tokens"] ?? 0);
+            $count = $data['input_tokens'] ?? null;
+            if (is_int($count) && $count >= 0) {
+                return $count;
+            }
         } catch (\Throwable) {
-            return parent::countTokens($messages, $options);
         }
+
+        return parent::countTokens($messages, $options);
     }
 
     /**

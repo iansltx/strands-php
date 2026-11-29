@@ -94,6 +94,17 @@ abstract class Model
         return $this->config;
     }
 
+    protected static function systemText(?StreamOptions $options, string $separator = ''): ?string
+    {
+        $system = $options?->systemPrompt;
+        if (!is_array($system)) {
+            return $system;
+        }
+        $text = array_filter($system, static fn (ContentBlock $block): bool => $block instanceof TextBlock);
+
+        return $text === [] ? null : implode($separator, array_map(static fn (TextBlock $block): string => $block->text, $text));
+    }
+
     protected function configValue(
         string $primaryKey,
         ?string $secondaryKey = null,

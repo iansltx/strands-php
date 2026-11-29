@@ -158,10 +158,9 @@ final class OllamaModel extends Model
         $messages = ModelRequest::withoutUnknownContent($messages);
         $formatted = [];
         $skipped = new SkippedProviderContent();
-        $systemPrompt = $options?->systemPrompt;
-        if ($options?->structuredOutput !== null) {
-            $systemPrompt = $options->structuredOutput->schemaInstructions($systemPrompt);
-        }
+        $systemPrompt = $options?->structuredOutput === null
+            ? self::systemText($options, "\n")
+            : $options->structuredOutput->schemaInstructions($options->systemPrompt);
         if (is_string($systemPrompt)) {
             $formatted[] = [
                 "role" => "system",

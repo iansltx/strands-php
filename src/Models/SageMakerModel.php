@@ -143,7 +143,7 @@ final class SageMakerModel extends Model
             "tool_choice" =>
                 $toolSpecs === [] ? null : $this->formatToolChoice($options),
             "stream" => $this->streamingEnabled(),
-            "system" => $options?->systemPrompt,
+            "system" => self::systemText($options, "\n"),
             "service_tier" => $this->configValue("serviceTier", "service_tier"),
         ]);
 
@@ -218,10 +218,11 @@ final class SageMakerModel extends Model
     ): array {
         $messages = ModelRequest::withoutUnknownContent($messages);
         $formatted = [];
-        if (is_string($options?->systemPrompt)) {
+        $system = self::systemText($options, "\n");
+        if ($system !== null) {
             $formatted[] = [
                 "role" => "system",
-                "content" => $options->systemPrompt,
+                "content" => $system,
             ];
         }
 

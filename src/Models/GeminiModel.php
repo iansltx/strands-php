@@ -36,14 +36,7 @@ final class GeminiModel extends Model
         ?ClientInterface $client = null,
         array $additionalConfig = [],
     ) {
-        parent::__construct(
-            [
-                "modelId" => $modelId,
-                "useNativeTokenCount" =>
-                    $additionalConfig["useNativeTokenCount"] ??
-                    ($additionalConfig["use_native_token_count"] ?? true),
-            ] + $additionalConfig,
-        );
+        parent::__construct(['modelId' => $modelId] + $additionalConfig);
         $apiKey ??=
             getenv("GOOGLE_API_KEY") !== false
                 ? (string) getenv("GOOGLE_API_KEY")
@@ -83,7 +76,7 @@ final class GeminiModel extends Model
             !$this->configBool(
                 "useNativeTokenCount",
                 "use_native_token_count",
-                true,
+                false,
             )
         ) {
             return parent::countTokens($messages, $options);
@@ -96,14 +89,14 @@ final class GeminiModel extends Model
                 ["json" => ["contents" => $this->formatContents($messages)]],
             );
             $data = Json::decodeObject((string) $response->getBody());
-            $native =
-                (int) ($data["totalTokens"] ?? ($data["total_tokens"] ?? 0));
-            $extra = parent::countTokens([], $options);
-
-            return $native + $extra;
+            $native = $data['totalTokens'] ?? $data['total_tokens'] ?? null;
+            if (is_int($native) && $native >= 0) {
+                return $native + parent::countTokens([], $options);
+            }
         } catch (\Throwable) {
-            return parent::countTokens($messages, $options);
         }
+
+        return parent::countTokens($messages, $options);
     }
 
     /**
@@ -180,9 +173,10 @@ final class GeminiModel extends Model
             "tools" => $this->formatTools($options),
             "toolConfig" => $this->formatToolConfig($options),
         ]);
-        if (is_string($options?->systemPrompt)) {
+        $system = self::systemText($options);
+        if ($system !== null && trim($system) !== '') {
             $body["systemInstruction"] = [
-                "parts" => [["text" => $options->systemPrompt]],
+                "parts" => [["text" => $system]],
             ];
         }
 
@@ -204,7 +198,7 @@ final class GeminiModel extends Model
     /** @return array<string, mixed> */
     private function generationConfig(?StreamOptions $options): array
     {
-        $config = $this->params();
+        $config = array_replace($this->configArray('generationConfig', 'generation_config'), $this->params());
         if ($options?->structuredOutput instanceof StructuredOutputRequest) {
             $config = array_replace(
                 $config,

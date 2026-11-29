@@ -315,7 +315,7 @@ final class CurrentThinkingBindingTest extends TestCase
             $this->error('anthropic'), $this->success('anthropic', false), new Response(200, [], '{"input_tokens":17}'),
         ], ['Anthropic-Beta' => 'client-beta']), [
             'thinking' => ['type' => 'adaptive'], 'extra_headers' => ['X-Request' => 'preserved'],
-        ]);
+        ], overrides: ['useNativeTokenCount' => true]);
         $this->consume($model);
         self::assertSame(17, $model->countTokens([Message::user('Hello')]));
         self::assertSame('/v1/messages/count_tokens', $requests[2]->getUri()->getPath());

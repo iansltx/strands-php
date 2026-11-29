@@ -252,10 +252,11 @@ class OpenAICompatibleModel extends Model
         $formatted = [];
         $skipped = new SkippedProviderContent();
         $reportSkips = !$this instanceof LiteLLMModel;
-        if (is_string($options?->systemPrompt)) {
+        $system = self::systemText($options);
+        if ($system !== null) {
             $formatted[] = [
                 "role" => "system",
-                "content" => $options->systemPrompt,
+                "content" => $system,
             ];
         }
 

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Strands\Models;
 
 use GuzzleHttp\ClientInterface;
+use Strands\Messages\Message;
+use Strands\Support\Json;
 
 final class LlamaCppModel extends OpenAICompatibleModel
 {
@@ -39,6 +41,25 @@ final class LlamaCppModel extends OpenAICompatibleModel
         array $additionalConfig = [],
     ) {
         parent::__construct($modelId, $baseUri, null, null, $client, $additionalConfig);
+    }
+
+    /** @param list<Message> $messages */
+    public function countTokens(array $messages, ?StreamOptions $options = null): int
+    {
+        if ($this->configBool('useNativeTokenCount', 'use_native_token_count')) {
+            try {
+                $body = array_intersect_key($this->chatCompletionRequest($messages, $options), ['messages' => true, 'tools' => true]);
+                $response = $this->client->request('POST', '/tokenize', ['json' => $body]);
+                $payload = Json::decodeObject((string) $response->getBody());
+                $tokens = $payload['tokens'] ?? null;
+                if (is_array($tokens) && array_is_list($tokens)) {
+                    return count($tokens);
+                }
+            } catch (\Throwable) {
+            }
+        }
+
+        return parent::countTokens($messages, $options);
     }
 
     /**
