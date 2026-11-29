@@ -32,6 +32,14 @@ use Strands\Support\Media;
 
 final class AnthropicModel extends Model
 {
+    private const CURRENT_API_VERSION = '2026-10-21';
+
+    private const BEDROCK_API_VERSION = 'bedrock-2023-05-31';
+
+    private const TURN_SCOPED_SYSTEM_BETA = 'mid-conversation-system-clear-at-2026-08-21';
+
+    private const array SAMPLING_PARAMETERS = ['temperature', 'top_k', 'top_p'];
+
     /** @var list<string> */
     private const TEXT_DOCUMENT_FORMATS = [
         "txt",
@@ -321,11 +329,7 @@ final class AnthropicModel extends Model
     {
         $headers = [
             "x-api-key" => $this->apiKey,
-            "anthropic-version" => (string) $this->configValue(
-                "anthropicVersion",
-                "anthropic_version",
-                "2023-06-01",
-            ),
+            "anthropic-version" => $this->defaultApiVersion(),
             "content-type" => "application/json",
         ];
         $betas = $this->configArray("betas");
@@ -340,6 +344,31 @@ final class AnthropicModel extends Model
         }
 
         return $headers;
+    }
+
+    private function defaultApiVersion(): string
+    {
+        $version = $this->configValue('anthropicVersion', 'anthropic_version');
+        if (is_string($version)) {
+            return $version;
+        }
+        $clientHeaders = $this->client->getConfig('headers');
+        foreach (is_array($clientHeaders) ? $clientHeaders : [] as $name => $value) {
+            if (strtolower((string) $name) === 'anthropic-version') {
+                return self::headerVersion($value) ?? self::CURRENT_API_VERSION;
+            }
+        }
+
+        return self::CURRENT_API_VERSION;
+    }
+
+    private static function headerVersion(mixed $value): ?string
+    {
+        if (is_array($value)) {
+            $value = end($value);
+        }
+
+        return is_string($value) ? $value : null;
     }
 
     /** @param array<string, mixed> $body */
@@ -375,7 +404,7 @@ final class AnthropicModel extends Model
         }
         $path = '/model/' . rawurlencode($modelId) . '/' . ($stream ? 'invoke-with-response-stream' : 'invoke');
         unset($body['model'], $body['stream']);
-        $body['anthropic_version'] ??= 'bedrock-2023-05-31';
+        $body['anthropic_version'] ??= self::BEDROCK_API_VERSION;
         $header = $anthropicHeaders['anthropic-beta'] ?? null;
         if (is_string($header) && $header !== '') {
             $existing = is_array($body['anthropic_beta'] ?? null) ? $body['anthropic_beta'] : [];
@@ -495,7 +524,6 @@ final class AnthropicModel extends Model
         $body = Json::omitNull([
             "model" => $this->modelId(),
             "max_tokens" => $maxTokens,
-            "messages" => $this->formatMessages($messages, $options->dynamicTrailingBlocks),
             "tools" => $this->formatTools($options),
             "tool_choice" => $this->formatToolChoice($options),
             "stream" => $streaming ? true : null,
@@ -530,6 +558,7 @@ final class AnthropicModel extends Model
         foreach (
             [
                 "temperature" => "temperature",
+                "topK" => "top_k",
                 "topP" => "top_p",
                 "stopSequences" => "stop_sequences",
             ] as $configKey => $requestKey
@@ -543,7 +572,20 @@ final class AnthropicModel extends Model
             }
         }
 
-        $merged = $this->mergeProviderRequestFields($body);
+        $merged = $this->requestFields($body);
+        $currentApi = $this->usesCurrentApiVersion($merged);
+        if ($currentApi) {
+            $sampling = array_intersect(self::SAMPLING_PARAMETERS, array_keys($merged));
+            if ($sampling !== []) {
+                throw new ConfigurationException(
+                    'Anthropic API versions from ' . self::CURRENT_API_VERSION . ' reject ' . implode(', ', $sampling)
+                    . '. Remove these parameters or pin anthropicVersion to 2023-06-01.',
+                );
+            }
+        }
+        if (!array_key_exists('messages', $merged)) {
+            $merged['messages'] = $this->formatMessages($messages, $options->dynamicTrailingBlocks, $currentApi);
+        }
         if ($maxTokens !== null) {
             $merged["max_tokens"] = $maxTokens;
         }
@@ -554,14 +596,53 @@ final class AnthropicModel extends Model
             unset($merged["tools"]);
         }
 
-        if (($body['messages'][0]['content'][0]['type'] ?? null) === 'compaction') {
+        if (($merged['messages'][0]['content'][0]['type'] ?? null) === 'compaction') {
             $merged = $this->withBeta($merged, AnthropicCompaction::BETA);
+        }
+        foreach (is_array($merged['messages']) ? $merged['messages'] : [] as $message) {
+            if (is_array($message) && array_key_exists('clear_at', $message)) {
+                $merged = $this->withBeta($merged, self::TURN_SCOPED_SYSTEM_BETA);
+                break;
+            }
         }
         if ($this->dropStaleThinkingModelId !== null && $this->dropStaleThinkingModelId === $this->modelId()) {
             $merged = $this->requestWithDropBlock($merged) ?? $merged;
         }
 
         return $merged;
+    }
+
+    /**
+     * @param array<string, mixed> $body
+     * @return array<string, mixed>
+     */
+    private function requestFields(array $body): array
+    {
+        $merged = $this->mergeProviderRequestFields($body);
+        $extra = $merged['extra_body'] ?? null;
+        unset($merged['extra_body']);
+        if (!is_array($extra)) {
+            return $merged;
+        }
+        $conflicts = array_intersect(self::SAMPLING_PARAMETERS, array_keys($merged), array_keys($extra));
+        if ($conflicts !== []) {
+            throw new ConfigurationException(
+                'Anthropic sampling parameters were set both directly and in extra_body: ' . implode(', ', $conflicts),
+            );
+        }
+
+        return array_replace($merged, $extra);
+    }
+
+    /** @param array<string, mixed> $request */
+    private function usesCurrentApiVersion(array $request): bool
+    {
+        $version = $this->bedrockClient === null
+            ? self::headerVersion($this->headers($request)['anthropic-version'])
+            : ($request['anthropic_version'] ?? self::BEDROCK_API_VERSION);
+
+        return is_string($version) && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $version) === 1
+            && strcmp($version, self::CURRENT_API_VERSION) >= 0;
     }
 
     private function resolvedMaxTokens(): int
@@ -582,7 +663,7 @@ final class AnthropicModel extends Model
      * @param list<Message> $messages
      * @return list<array<string, mixed>>
      */
-    private function formatMessages(array $messages, int $dynamicTrailingBlocks = 0): array
+    private function formatMessages(array $messages, int $dynamicTrailingBlocks, bool $currentApi): array
     {
         if ($this->supportsCompaction()) {
             $messages = AnthropicCompaction::fromLatest($messages);
@@ -615,6 +696,9 @@ final class AnthropicModel extends Model
                     continue;
                 }
                 if (($block instanceof ImageBlock || $block instanceof DocumentBlock) && isset($block->source["location"])) {
+                    continue;
+                }
+                if ($currentApi && $message->role === Role::Assistant && $block instanceof DocumentBlock) {
                     continue;
                 }
                 $formattedBlock = $this->formatContentBlock($block);

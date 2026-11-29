@@ -128,7 +128,7 @@ final class HttpModelTest extends TestCase
         self::assertSame("I will call a tool.", $result->message->text());
         self::assertSame("weather", $result->message->toolUses()[0]->name);
         self::assertSame(
-            "2023-06-01",
+            "2026-10-21",
             $history[0]["request"]->getHeaderLine("anthropic-version"),
         );
     }
