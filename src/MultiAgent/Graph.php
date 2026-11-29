@@ -22,6 +22,7 @@ use Strands\Runtime\CancellationBridge;
 use Strands\Runtime\ExecutionDeadline;
 use Strands\Session\SnapshotSessionManager;
 use Strands\Support\Json;
+use Strands\Telemetry\CurrentContext;
 
 final readonly class Graph implements MultiAgentOrchestrator
 {
@@ -64,6 +65,7 @@ final readonly class Graph implements MultiAgentOrchestrator
      * @param list<GraphEdge> $edges
      * @param list<string> $entryNodeIds
      * @phpstan-param list<string> $entryNodeIds
+     * @param array<string, bool|int|float|string|null> $traceAttributes
      */
     public function __construct(
         array $nodes,
@@ -80,6 +82,7 @@ final readonly class Graph implements MultiAgentOrchestrator
         ?SharedContext $sharedContext = null,
         array $entryNodeIds = [],
         private readonly ?SnapshotSessionManager $sessionManager = null,
+        private array $traceAttributes = [],
     ) {
         if ($nodes === []) {
             throw new \InvalidArgumentException(
@@ -310,6 +313,20 @@ final readonly class Graph implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
+        return yield from CurrentContext::isolateStream(MultiAgentTelemetry::stream(
+            'invoke_graph',
+            $input,
+            $this->traceAttributes,
+            $this->streamInvocation($input, $options),
+        ));
+    }
+
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @return Generator<int, object, mixed, GraphRunResult>
+     */
+    private function streamInvocation(string|ContentBlock|array $input, ?InvokeOptions $options): Generator
+    {
         $responses = ExecutionSupport::interruptResponses($input);
         $invocationState =
             ExecutionSupport::mergeInvocationState($options, []);

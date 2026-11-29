@@ -18,6 +18,7 @@ use Strands\Hooks\BeforeInvocationEvent;
 use Strands\Interrupt\Interrupt;
 use Strands\Interrupt\InterruptException;
 use Strands\Messages\Message;
+use Strands\Messages\TextBlock;
 use Strands\Models\Model;
 use Strands\Models\ModelContentBlockDeltaEvent;
 use Strands\Models\ModelStreamEvent;
@@ -28,11 +29,113 @@ use Strands\MultiAgent\MultiAgentEvent;
 use Strands\MultiAgent\MultiAgentStatus;
 use Strands\MultiAgent\Swarm;
 use Strands\Runtime\CancellationBridge;
+use Strands\Telemetry\CurrentContext;
+use Strands\Telemetry\InMemoryTracer;
+use Strands\Telemetry\SpanRecord;
+use Strands\Telemetry\Telemetry;
+use Strands\Telemetry\TelemetryConfig;
+use Strands\Telemetry\TelemetryContext;
+use Strands\Telemetry\TelemetryPlugin;
 use Strands\Tests\Fixtures\Events;
 use Strands\Tests\Fixtures\ScriptedModel;
 
 final class CurrentMultiAgentRuntimeTest extends TestCase
 {
+    /** @return iterable<string, array{bool, string, string, bool}> */
+    public static function tracingModes(): iterable
+    {
+        yield 'legacy graph' => [false, '', 'gen_ai.user.message', false];
+        yield 'modern swarm' => [true, 'gen_ai_latest_experimental', 'gen_ai.client.inference.operation.details', false];
+        yield 'modern graph using span attributes' => [false, 'gen_ai_latest_experimental,gen_ai_span_attributes_only', '', true];
+    }
+
+    #[DataProvider('tracingModes')]
+    public function testOrchestratorTraceParentsAndRedactsChildExecution(bool $swarm, string $conventions, string $eventName, bool $attributesOnly): void
+    {
+        $previous = Telemetry::current();
+        $oldConventions = getenv('OTEL_SEMCONV_STABILITY_OPT_IN');
+        $oldEndpoint = getenv('OTEL_EXPORTER_OTLP_ENDPOINT');
+        putenv('OTEL_SEMCONV_STABILITY_OPT_IN=' . $conventions);
+        putenv('OTEL_EXPORTER_OTLP_ENDPOINT');
+        $tracer = new InMemoryTracer();
+        $telemetry = Telemetry::create(new TelemetryConfig(unredactedAttributes: []), $tracer);
+        Telemetry::setGlobal($telemetry);
+        $parent = TelemetryContext::create();
+        $scope = CurrentContext::activate($parent);
+        try {
+            $agent = new Agent(new AgentConfig(new ScriptedModel([Events::text('done')]), plugins: [new TelemetryPlugin($telemetry)]));
+            $attributes = ['team' => 'evaluation'];
+            $orchestrator = $swarm
+                ? new Swarm(['child' => $agent], traceAttributes: $attributes)
+                : GraphBuilder::create()->addNode('child', $agent)->traceAttributes($attributes)->build();
+            foreach ($orchestrator->stream([new TextBlock('private input')]) as $_event) {
+                self::assertSame($parent, CurrentContext::current());
+            }
+
+            $spans = [];
+            foreach ($tracer->spans() as $span) {
+                $spans[$span->name] = $span;
+            }
+            $operation = $swarm ? 'invoke_swarm' : 'invoke_graph';
+            $outer = $spans[$operation];
+            $child = $spans['invoke_agent'];
+            self::assertNotNull($outer->context);
+            self::assertNotNull($child->context);
+            self::assertSame($operation, $outer->attributes['gen_ai.operation.name']);
+            self::assertSame('evaluation', $outer->attributes['team']);
+            self::assertSame($parent->spanId, $outer->context->parentSpanId);
+            self::assertSame($outer->context->spanId, $child->context->parentSpanId);
+            self::assertSame($parent->traceId, $child->context->traceId);
+            if ($attributesOnly) {
+                self::assertSame([], $outer->events);
+                self::assertSame('[REDACTED]', $outer->attributes['gen_ai.input.messages']);
+            } else {
+                $attribute = $conventions === '' ? 'content' : 'gen_ai.input.messages';
+                self::assertSame($eventName, $outer->events[0]->name);
+                self::assertSame('[REDACTED]', $outer->events[0]->attributes[$attribute]);
+            }
+        } finally {
+            $scope->detach();
+            Telemetry::setGlobal($previous);
+            putenv($oldConventions === false ? 'OTEL_SEMCONV_STABILITY_OPT_IN' : 'OTEL_SEMCONV_STABILITY_OPT_IN=' . $oldConventions);
+            putenv($oldEndpoint === false ? 'OTEL_EXPORTER_OTLP_ENDPOINT' : 'OTEL_EXPORTER_OTLP_ENDPOINT=' . $oldEndpoint);
+        }
+    }
+
+    public function testClosingAndFailingAnOrchestratorStreamEndsTheTrace(): void
+    {
+        $previous = Telemetry::current();
+        $tracer = new InMemoryTracer();
+        Telemetry::setGlobal(Telemetry::create(tracer: $tracer));
+        $agent = new Agent(new AgentConfig(new ScriptedModel([Events::text('unused')])));
+        $graph = GraphBuilder::create()->addNode('child', $agent)->build();
+        try {
+            $stream = $graph->stream('start');
+            $stream->rewind();
+            unset($stream);
+
+            $error = new \RuntimeException('failed hook');
+            $graph->addHook('multiAgentBeforeInvocation', static function () use ($error): never {
+                throw $error;
+            });
+            try {
+                $graph->run('start');
+                self::fail('Expected the hook error.');
+            } catch (\RuntimeException $caught) {
+                self::assertSame($error, $caught);
+            }
+
+            $spans = $tracer->spans();
+            self::assertSame(['invoke_graph', 'invoke_graph'], array_map(static fn (SpanRecord $span): string => $span->name, $spans));
+            self::assertSame('GeneratorClosed', $spans[0]->attributes['strands.cancellation.type']);
+            self::assertSame([], $spans[0]->exceptions);
+            self::assertSame('failed hook', $spans[1]->exceptions[0]->message);
+            self::assertNull(CurrentContext::current());
+        } finally {
+            Telemetry::setGlobal($previous);
+        }
+    }
+
     public function testFastSiblingStreamsAndFinishesWhileTheFirstIsWaiting(): void
     {
         /** @var DeferredFuture<null> $started */

@@ -18,6 +18,7 @@ use Strands\Messages\ContentBlock;
 use Strands\Runtime\CancellationBridge;
 use Strands\Runtime\ExecutionDeadline;
 use Strands\Session\SnapshotSessionManager;
+use Strands\Telemetry\CurrentContext;
 use Strands\Tools\FunctionTool;
 use Strands\Tools\ToolContext;
 
@@ -73,6 +74,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
      * @param (callable(SwarmMemberResult, SwarmContext): ?SwarmHandoff)|null $handoffDecider
      * @param list<MultiAgentPlugin> $plugins Orchestrator-level plugins, initialized once per swarm
      *     rather than once per member or per invocation.
+     * @param array<string, bool|int|float|string|null> $traceAttributes
      */
     public function __construct(
         array $agents,
@@ -95,6 +97,7 @@ final readonly class Swarm implements MultiAgentOrchestrator
         ?int $maxIterations = null,
         array $plugins = [],
         private readonly ?SnapshotSessionManager $sessionManager = null,
+        private array $traceAttributes = [],
     ) {
         if ($agents === []) {
             throw new \InvalidArgumentException(
@@ -292,6 +295,20 @@ final readonly class Swarm implements MultiAgentOrchestrator
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
+        return yield from CurrentContext::isolateStream(MultiAgentTelemetry::stream(
+            'invoke_swarm',
+            $input,
+            $this->traceAttributes,
+            $this->streamInvocation($input, $options),
+        ));
+    }
+
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>> $input
+     * @return Generator<int, object, mixed, SwarmResult>
+     */
+    private function streamInvocation(string|ContentBlock|array $input, ?InvokeOptions $options): Generator
+    {
         $responses = ExecutionSupport::interruptResponses($input);
         // Lifecycle hooks run before the run consumes restored state, mirroring upstream
         // `5d5ffd2b`: the before-invocation event is dispatched before the orchestrator reads

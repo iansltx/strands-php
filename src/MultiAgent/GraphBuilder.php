@@ -38,6 +38,9 @@ final class GraphBuilder
 
     private ?SnapshotSessionManager $sessionManager = null;
 
+    /** @var array<string, bool|int|float|string|null> */
+    private array $traceAttributes = [];
+
     public static function create(): self
     {
         return new self();
@@ -253,6 +256,14 @@ final class GraphBuilder
         return $this;
     }
 
+    /** @param array<string, bool|int|float|string|null> $attributes */
+    public function traceAttributes(array $attributes): self
+    {
+        $this->traceAttributes = $attributes;
+
+        return $this;
+    }
+
     public function build(): Graph
     {
         if ($this->nodes === []) {
@@ -282,6 +293,7 @@ final class GraphBuilder
             sharedContext: $this->sharedContext,
             entryNodeIds: $this->entryNodeIds,
             sessionManager: $this->sessionManager,
+            traceAttributes: $this->traceAttributes,
         );
     }
 

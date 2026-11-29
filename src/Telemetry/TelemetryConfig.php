@@ -15,6 +15,8 @@ final readonly class TelemetryConfig
     public bool $usageOnModelSpansOnly;
     public bool $useLatestInvocationTokens;
     public bool $latestGenAiConventions;
+
+    public bool $spanAttributesOnly;
     public bool $includeToolDefinitions;
 
     /**
@@ -35,6 +37,9 @@ final readonly class TelemetryConfig
         $this->usageOnModelSpansOnly = in_array('gen_ai_usage_on_model_spans_only', $flags, true);
         $this->useLatestInvocationTokens = in_array('gen_ai_use_latest_invocation_tokens', $flags, true);
         $this->latestGenAiConventions = in_array('gen_ai_latest_experimental', $flags, true);
+        $endpoint = getenv('OTEL_EXPORTER_OTLP_ENDPOINT');
+        $this->spanAttributesOnly = in_array('gen_ai_span_attributes_only', $flags, true) ||
+            (is_string($endpoint) && str_contains(strtolower($endpoint), 'langfuse'));
         $this->includeToolDefinitions = in_array('gen_ai_tool_definitions', $flags, true);
         if ($unredactedAttributes === null) {
             foreach ($flags as $token) {
