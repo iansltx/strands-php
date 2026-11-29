@@ -11,11 +11,15 @@ use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
 use PHPUnit\Framework\TestCase;
 use Strands\Messages\CachePointBlock;
+use Strands\Messages\DocumentBlock;
+use Strands\Messages\ImageBlock;
+use Strands\Messages\JsonBlock;
 use Strands\Messages\Message;
 use Strands\Messages\ReasoningBlock;
 use Strands\Messages\TextBlock;
 use Strands\Messages\ToolResultBlock;
 use Strands\Messages\ToolUseBlock;
+use Strands\Messages\VideoBlock;
 use Strands\Models\GeminiModel;
 use Strands\Support\Json;
 
@@ -81,6 +85,61 @@ final class UpstreamProviderGeminiTest extends TestCase
         self::assertSame('dG9vbA==', $body['contents'][0]['parts'][1]['thoughtSignature']);
         self::assertSame('lookup', $body['contents'][1]['parts'][0]['functionResponse']['name']);
         self::assertSame('call-1', $body['contents'][1]['parts'][0]['functionResponse']['id']);
+        self::assertSame(['output' => [['text' => 'result']]], $body['contents'][1]['parts'][0]['functionResponse']['response']);
+        self::assertArrayNotHasKey('parts', $body['contents'][1]['parts'][0]['functionResponse']);
+    }
+
+    public function testToolResultsPreserveTypedOutputOrderAndUseUniqueInlineMediaReferences(): void
+    {
+        $history = [];
+        $stack = HandlerStack::create(new MockHandler([new Response(200, [], '{"candidates":[]}')]));
+        $stack->push(Middleware::history($history));
+        $model = new GeminiModel('key', client: new Client(['handler' => $stack]));
+        $image = new ImageBlock('png', ['bytes' => "\x89PNG"]);
+        iterator_to_array($model->stream([
+            Message::assistant([
+                new ToolUseBlock('lookup', 'call-1', []),
+                new ToolUseBlock('charts', 'call-2', []),
+            ]),
+            Message::user([
+                new ToolResultBlock('call-1', 'success', [
+                    new TextBlock('first'),
+                    $image,
+                    new DocumentBlock('image-1.png', 'txt', ['text' => 'a text document']),
+                    new JsonBlock(['ok' => true]),
+                    $image,
+                    new DocumentBlock('', 'pdf', ['bytes' => '%PDF']),
+                    new ImageBlock('png', ['url' => 'https://example.test/chart.png']),
+                    new DocumentBlock('remote.pdf', 'pdf', ['location' => ['uri' => 's3://example/file']]),
+                    new VideoBlock('mp4', ['bytes' => 'video']),
+                    new TextBlock('last'),
+                ]),
+                new ToolResultBlock('call-2', 'success', [$image]),
+            ]),
+        ]));
+        $body = Json::decodeObject((string) $history[0]['request']->getBody());
+        $toolParts = $body['contents'][1]['parts'];
+        self::assertCount(2, $toolParts);
+        $result = $toolParts[0]['functionResponse'];
+        self::assertSame('lookup', $result['name']);
+        self::assertSame('call-1', $result['id']);
+        self::assertSame([
+            ['text' => 'first'],
+            ['$ref' => 'image.png'],
+            ['$ref' => 'image-1.png'],
+            ['json' => ['ok' => true]],
+            ['$ref' => 'image-2.png'],
+            ['$ref' => 'document.pdf'],
+            ['text' => 'last'],
+        ], $result['response']['output']);
+        self::assertSame([
+            ['inlineData' => ['data' => base64_encode("\x89PNG"), 'mimeType' => 'image/png', 'displayName' => 'image.png']],
+            ['inlineData' => ['data' => base64_encode('a text document'), 'mimeType' => 'text/plain', 'displayName' => 'image-1.png']],
+            ['inlineData' => ['data' => base64_encode("\x89PNG"), 'mimeType' => 'image/png', 'displayName' => 'image-2.png']],
+            ['inlineData' => ['data' => base64_encode('%PDF'), 'mimeType' => 'application/pdf', 'displayName' => 'document.pdf']],
+        ], $result['parts']);
+        self::assertSame('charts', $toolParts[1]['functionResponse']['name']);
+        self::assertSame([['$ref' => 'image.png']], $toolParts[1]['functionResponse']['response']['output']);
     }
 
     /** @param list<array<string, mixed>> $payloads */

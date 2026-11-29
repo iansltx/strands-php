@@ -415,59 +415,64 @@ final class GeminiModel extends Model
     private function formatGeminiToolResultParts(ToolResultBlock $block): array
     {
         $parts = [];
-        $text = "";
+        $output = [];
+        $displayNames = [];
         foreach ($block->content as $contentBlock) {
             if ($contentBlock instanceof TextBlock) {
-                $text .= $contentBlock->text;
+                $output[] = ['text' => $contentBlock->text];
                 continue;
             }
 
             if ($contentBlock instanceof JsonBlock) {
-                $text .= Json::encode($contentBlock->json);
+                $output[] = ['json' => $contentBlock->json];
                 continue;
             }
 
             if ($contentBlock instanceof ImageBlock) {
-                array_push(
-                    $parts,
-                    ...$this->formatGeminiImageParts($contentBlock),
-                );
+                $bytes = $contentBlock->source['bytes'] ?? null;
+                $name = 'image.' . $contentBlock->format;
+                $fallback = 'image/' . strtolower($contentBlock->format);
+            } elseif ($contentBlock instanceof DocumentBlock) {
+                $bytes = $contentBlock->source['bytes'] ?? $this->geminiDocumentText($contentBlock);
+                $name = $contentBlock->name !== '' ? $contentBlock->name : 'document.' . $contentBlock->format;
+                $fallback = 'application/' . strtolower($contentBlock->format);
+            } else {
                 continue;
             }
 
-            if ($contentBlock instanceof DocumentBlock) {
-                array_push(
-                    $parts,
-                    ...$this->formatGeminiDocumentParts($contentBlock),
-                );
+            if ($bytes === null) {
                 continue;
             }
 
-            if ($contentBlock instanceof VideoBlock) {
-                array_push(
-                    $parts,
-                    ...$this->formatGeminiVideoParts($contentBlock),
-                );
-                continue;
+            $displayName = $name;
+            if (isset($displayNames[$displayName])) {
+                $dot = strrpos($name, '.');
+                $base = $dot > 0 ? substr($name, 0, $dot) : $name;
+                $extension = $dot > 0 ? substr($name, $dot) : '';
+                for ($suffix = 1; isset($displayNames[$displayName]); ++$suffix) {
+                    $displayName = $base . '-' . $suffix . $extension;
+                }
             }
+            $displayNames[$displayName] = true;
 
-            $text .= Json::encode($contentBlock->toArray());
+            $output[] = ['$ref' => $displayName];
+            $parts[] = ['inlineData' => [
+                'data' => Media::encodeBase64($bytes),
+                'mimeType' => Media::mimeTypeForFormat($contentBlock->format, $fallback),
+                'displayName' => $displayName,
+            ]];
         }
 
-        $parts[] = [
-            "functionResponse" => [
-                "name" => $block->toolUseId,
-                "id" => $block->toolUseId,
-                "response" => [
-                    "content" =>
-                        $text === "" && count($parts) > 0
-                            ? "Tool returned media content."
-                            : $text,
-                ],
-            ],
+        $functionResponse = [
+            'name' => $block->toolUseId,
+            'id' => $block->toolUseId,
+            'response' => ['output' => $output],
         ];
+        if ($parts !== []) {
+            $functionResponse['parts'] = $parts;
+        }
 
-        return $parts;
+        return [['functionResponse' => $functionResponse]];
     }
 
     private function geminiDocumentText(DocumentBlock $block): ?string
