@@ -78,6 +78,7 @@ use Strands\Storage\Storage;
 use Strands\Storage\InMemoryStorage;
 use Strands\Storage\LocalFileStorage;
 use Strands\Storage\NamespacedStorage;
+use Strands\Telemetry\CurrentContext;
 use Strands\Telemetry\EventLoopMetrics;
 use Strands\Telemetry\Trace;
 use Strands\Tools\StructuredOutputTool;
@@ -564,6 +565,17 @@ final class Agent implements AgentBase, LocalAgent
         string|ContentBlock|array $input,
         ?InvokeOptions $options = null,
     ): Generator {
+        return CurrentContext::isolateStream($this->streamInvocation($input, $options));
+    }
+
+    /**
+     * @param string|ContentBlock|list<ContentBlock|array<string, mixed>>|array{checkpointResume: array<string, mixed>} $input
+     * @return Generator<int, object, mixed, AgentResult>
+     */
+    private function streamInvocation(
+        string|ContentBlock|array $input,
+        ?InvokeOptions $options,
+    ): Generator {
         if ($this->interruptState->isActivated()) {
             throw new ConfigurationException(
                 'Agent is waiting for interrupt responses. Call resume() to continue.',
@@ -696,6 +708,20 @@ final class Agent implements AgentBase, LocalAgent
         ?CancellationSignal $cancellationSignal = null,
         ?InvocationContext $invocationContext = null,
         ?array $tools = null,
+    ): Generator {
+        return CurrentContext::isolateStream($this->streamResumption($responses, $cancellationSignal, $invocationContext, $tools));
+    }
+
+    /**
+     * @param array<string, mixed>|list<array{interruptId: string, response: mixed}> $responses
+     * @param list<Tool|callable|AgentBase|iterable<mixed>>|null $tools
+     * @return Generator<int, object, mixed, AgentResult>
+     */
+    private function streamResumption(
+        array $responses,
+        ?CancellationSignal $cancellationSignal,
+        ?InvocationContext $invocationContext,
+        ?array $tools,
     ): Generator {
         if (!$this->interruptState->isActivated()) {
             throw new ConfigurationException('Agent is not waiting for interrupt responses.');

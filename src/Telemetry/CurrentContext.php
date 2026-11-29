@@ -51,6 +51,77 @@ final class CurrentContext
         }
     }
 
+    /**
+     * Preserve a new stream's scopes across each suspension while callers run with their own scopes.
+     *
+     * @internal
+     * @template TKey
+     * @template TValue
+     * @template TSend
+     * @template TReturn
+     * @param \Generator<TKey, TValue, TSend, TReturn> $stream
+     * @return \Generator<TKey, TValue, TSend, TReturn>
+     */
+    public static function isolateStream(\Generator $stream): \Generator
+    {
+        $inside = self::stack();
+        $started = false;
+        $sent = null;
+        $thrown = null;
+        try {
+            while (true) {
+                $outside = self::stack();
+                self::store($inside);
+                try {
+                    if (!$started) {
+                        $started = true;
+                    } elseif ($thrown !== null) {
+                        $stream->throw($thrown);
+                        $thrown = null;
+                    } else {
+                        $stream->send($sent);
+                    }
+                    if (!$stream->valid()) {
+                        return $stream->getReturn();
+                    }
+                    $key = $stream->key();
+                    $event = $stream->current();
+                } finally {
+                    $inside = self::stack();
+                    self::store($outside);
+                }
+                try {
+                    $sent = yield from self::suspend($key, $event);
+                } catch (\Throwable $error) {
+                    $thrown = $error;
+                }
+            }
+        } finally {
+            $outside = self::stack();
+            self::store($inside);
+            try {
+                // Early closure can execute the source generator's cleanup hooks.
+                unset($stream);
+            } finally {
+                self::store($outside);
+            }
+        }
+    }
+
+    /**
+     * @template TKey
+     * @template TValue
+     * @param TKey $key
+     * @param TValue $event
+     * @return \Generator<TKey, TValue, mixed, mixed>
+     * @throws \Throwable An exception injected by the stream consumer.
+     * @phpstan-ignore throws.unusedType (Generator::throw injects the exception at the suspended yield.)
+     */
+    private static function suspend(mixed $key, mixed $event): \Generator
+    {
+        return yield $key => $event;
+    }
+
     /** @return list<TelemetryScope> */
     private static function stack(): array
     {
